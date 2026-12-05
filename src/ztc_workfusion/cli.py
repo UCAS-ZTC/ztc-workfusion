@@ -7,6 +7,7 @@
   python -m ztc_workfusion.cli cancel    <job_id> [--reason TEXT]
   python -m ztc_workfusion.cli resolve   <job_id> [--note TEXT]       # mark a failed terminal job resolved
   python -m ztc_workfusion.cli audit     <job_id> [--reverify] [--max-bytes 16000]  # supervisor's evidence view
+  python -m ztc_workfusion.cli origins   [--backfill] [--state-dir DIR]  # list/backfill submitting Claude session
 
 `wait` is meant to run as a background Bash task: Claude Code re-invokes the coordinator when it
 exits, so waiting for a Gemini job costs no coordinator turns at all.
@@ -71,8 +72,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_audit.add_argument("job_id")
     p_audit.add_argument("--reverify", action="store_true", help="re-run the cross-checks now (servers too)")
     p_audit.add_argument("--max-bytes", type=int, default=16000)
+    p_origins = sub.add_parser("origins")
+    p_origins.add_argument("--backfill", action="store_true",
+                           help="fill missing claude_session by streaming Claude transcripts")
     # also accept --state-dir after the subcommand
-    for p in (p_wait, p_supervise, p_status, p_list, p_cancel, p_resolve, p_audit):
+    for p in (p_wait, p_supervise, p_status, p_list, p_cancel, p_resolve, p_audit, p_origins):
         p.add_argument("--state-dir", dest="state_dir_sub", default=None)
     args = parser.parse_args(argv)
 
@@ -137,6 +141,19 @@ def main(argv: Optional[list[str]] = None) -> int:
         a = mgr.audit(args.job_id, reverify=args.reverify)
         sys.stdout.write(format_audit(a, max(2000, args.max_bytes)))
         return 2 if a.get("error") else 0
+    if args.cmd == "origins":
+        for row in mgr.list_origins(backfill=args.backfill):
+            jid = row["job_id"]
+            sid = row.get("session_id")
+            title = row.get("title")
+            if sid:
+                clean_title = " ".join(str(title).split()) if isinstance(title, str) and title.strip() else ""
+                label = f"{sid} | {clean_title}" if clean_title else str(sid)
+                sys.stdout.write(f"{jid} -> {label}\n")
+            else:
+                sys.stdout.write(f"{jid} -> (none)\n")
+        sys.stdout.flush()
+        return 0
     return 1
 
 

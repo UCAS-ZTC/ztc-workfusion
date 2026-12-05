@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
+from . import claude_origin
 from .agy_runner import build_prompt_document, normalize_fuse_mode, probe_agy_version
 from .config import FUSE_MIN_TIMEOUT_S, LOCAL_ENV_STATE, PACKAGE_ROOT, WorkfusionConfig, read_mcp_timeout
 from .diagnostics import DEFAULT_DIAG_MAX_BYTES, bound_diagnostics
@@ -23,8 +24,8 @@ from .guardrails import load_rules
 from .jobstore import (RUNNER_START_GRACE_S, SUPERVISOR_ACTIONS, JobFiles, JobStore,
                        agy_version_warning, append_supervisor_decision, is_failed_terminal_job,
                        new_job_id, pending_predecessor, read_resolution, read_status,
-                       report_outcome_for, runner_alive, session_queue_entry, write_resolution,
-                       write_status)
+                       report_outcome_for, runner_alive, session_queue_entry, utc_timestamp,
+                       write_resolution, write_status)
 from .models import JobStatus, is_terminal_value
 from .process_utils import kill_if_same, kill_process_tree, truncate_json_payload, utf8_size
 from .runner import write_full_result
@@ -32,6 +33,57 @@ from .session_store import SessionStore
 from .verify import load_evidence, number_evidence, verify_report
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def _detect_claude_session_record() -> Optional[dict[str, Any]]:
+    """Best-effort snapshot of the calling Claude Code session for job records. Never raises."""
+    try:
+        info = claude_origin.find_claude_session()
+        if not isinstance(info, dict):
+            return None
+        sid = info.get("session_id")
+        if not isinstance(sid, str) or not sid.strip():
+            return None
+        sid = sid.strip()
+        try:
+            title = claude_origin.session_title(sid)
+        except Exception:  # noqa: BLE001
+            title = None
+        return {
+            "session_id": sid,
+            "title": title,
+            "pid": info.get("pid"),
+            "detected_at": utc_timestamp(),
+        }
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _probe_claude_session_health() -> Optional[dict[str, Any]]:
+    """Best-effort session probe for health_check: `find_claude_session()` fields plus `title`."""
+    try:
+        info = claude_origin.find_claude_session()
+        if not isinstance(info, dict):
+            return None
+        sid = info.get("session_id")
+        if not isinstance(sid, str) or not sid.strip():
+            return None
+        out = dict(info)
+        try:
+            out["title"] = claude_origin.session_title(sid.strip())
+        except Exception:  # noqa: BLE001
+            out["title"] = None
+        return out
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _valid_claude_session(value: Any) -> Optional[dict[str, Any]]:
+    if isinstance(value, dict):
+        sid = value.get("session_id")
+        if isinstance(sid, str) and sid.strip():
+            return value
+    return None
 
 
 class JobManager:
@@ -55,6 +107,13 @@ class JobManager:
     def _files(self, job_id: str) -> Optional[JobFiles]:
         job_dir = self.store.job_dir(job_id)
         return JobFiles(job_dir) if job_dir and job_dir.is_dir() else None
+
+    def _claude_session_for(self, job_id: str, st: dict[str, Any]) -> Optional[dict[str, Any]]:
+        cs = _valid_claude_session(st.get("claude_session"))
+        if cs is not None:
+            return cs
+        idx = self.store.read_entry(job_id)
+        return _valid_claude_session(idx.get("claude_session")) if idx is not None else None
 
     def _cli_prefix(self) -> str:
         py = Path(self.config.python_exe).as_posix()
@@ -237,6 +296,7 @@ class JobManager:
             ),
             encoding="utf-8", newline="\n",
         )
+        claude_session = await asyncio.to_thread(_detect_claude_session_record)
         created_ns = time.time_ns()
         now = round(created_ns / 1e9, 2)
         spec = {
@@ -244,13 +304,15 @@ class JobManager:
             "workspace_dir": str(ws), "session_key": key, "read_only": bool(read_only),
             "ssh_hosts": list(hosts), "fuse_review": fuse_mode,
             "fuse_review_focus": fuse_review_focus, "created_at": now,
-            "created_ns": created_ns, "runtime": self._runtime(),
+            "created_ns": created_ns, "claude_session": claude_session,
+            "runtime": self._runtime(),
         }
         atomic_write_json(files.spec, spec)
         write_status(files, {"job_id": job_id, "status": JobStatus.QUEUED.value, "title": spec["task_title"],
                              "model": chosen_model, "session_key": key, "read_only": bool(read_only),
-                             "created_at": now, "resumes": 0, "job_dir": str(files.dir)})
-        self.store.register(job_id, files.dir, spec["task_title"])
+                             "created_at": now, "resumes": 0, "claude_session": claude_session,
+                             "job_dir": str(files.dir)})
+        self.store.register(job_id, files.dir, spec["task_title"], claude_session=claude_session)
         entry = session_queue_entry(self.config.locks_dir, key, created_ns, job_id) if key else None
         if entry is not None:  # FIFO position among this session's turns
             atomic_write_json(entry, {"job_id": job_id, "job_dir": str(files.dir)})
@@ -294,6 +356,8 @@ class JobManager:
             "next_step": ("Run wait_command with Bash run_in_background=true; you are notified with the "
                           "compact result when the job ends. Do not poll in a loop."),
         }
+        if claude_session is not None:
+            res["claude_session"] = claude_session
         if warnings:
             res["warnings"] = warnings
         return res
@@ -326,6 +390,9 @@ class JobManager:
                         "job_dir": str(files.dir)}
             else:
                 full = dict(full)
+            cs = self._claude_session_for(job_id, st)
+            if cs is not None:
+                full["claude_session"] = cs
             res_info = read_resolution(files)
             if res_info is not None:
                 full["resolution"] = res_info
@@ -335,6 +402,7 @@ class JobManager:
             "status": st.get("status"),
             "title": st.get("title"),
             "model": st.get("model"),
+            "claude_session": self._claude_session_for(job_id, st),
             "elapsed_seconds": round(time.time() - float(st.get("started_at") or st.get("created_at") or time.time()), 1),
             "last_progress_at": st.get("last_progress_at"),
             "resumes": st.get("resumes"),
@@ -583,6 +651,9 @@ class JobManager:
                 "minutes": round((end - start) / 60, 1) if start else None,
                 "tool_calls": st.get("tool_calls", 0),
             }
+            cs = self._claude_session_for(jid, st)
+            if cs is not None:
+                row["claude_session"] = cs
             alert = st.get("stall_alert")
             if (not is_terminal_value(st.get("status"))
                     and isinstance(alert, dict)
@@ -595,6 +666,67 @@ class JobManager:
             if len(rows) >= limit:
                 break
         return {"jobs": rows}
+
+    def list_origins(self, *, backfill: bool = False) -> list[dict[str, Any]]:
+        """Return `[{"job_id", "session_id", "title"}]` newest first; optionally backfill missing origins
+        from Claude Code transcripts under `<claude_config_dir>/projects/*/*.jsonl`."""
+        ids = list(reversed(self.store.all_ids()))
+        if not ids:
+            return []
+        records: dict[str, tuple[Optional[JobFiles], Optional[dict[str, Any]], Optional[dict[str, Any]]]] = {}
+        missing: list[str] = []
+        for jid in ids:
+            idx = self.store.read_entry(jid)
+            files = self._files(jid)
+            st = read_status(files) if files is not None else {}
+            st_cs = _valid_claude_session(st.get("claude_session"))
+            idx_cs = _valid_claude_session(idx.get("claude_session")) if idx is not None else None
+            cs = st_cs or idx_cs
+            records[jid] = (files, st_cs, cs)
+            if cs is None:
+                missing.append(jid)
+            elif backfill and st_cs is None and idx_cs is not None and files is not None and not runner_alive(files):
+                try:
+                    st_now = read_status(files)
+                    if st_now and _valid_claude_session(st_now.get("claude_session")) is None:
+                        st_now["claude_session"] = dict(idx_cs)
+                        write_status(files, st_now)
+                except OSError:
+                    pass
+        if backfill and missing:
+            matched = claude_origin.find_job_origins_in_transcripts(missing)
+            now_iso = utc_timestamp()
+            for jid, sid in matched.items():
+                title = claude_origin.session_title(sid)
+                rec = {
+                    "session_id": sid,
+                    "title": title,
+                    "pid": None,
+                    "detected_at": now_iso,
+                }
+                try:
+                    self.store.update_claude_session(jid, rec)
+                except OSError:
+                    pass
+                files, _, _ = records[jid]
+                if files is not None and not runner_alive(files):
+                    try:
+                        st_now = read_status(files)
+                        if st_now and _valid_claude_session(st_now.get("claude_session")) is None:
+                            st_now["claude_session"] = dict(rec)
+                            write_status(files, st_now)
+                    except OSError:
+                        pass
+                records[jid] = (files, rec, rec)
+        out: list[dict[str, Any]] = []
+        for jid in ids:
+            _, _, cs = records[jid]
+            out.append({
+                "job_id": jid,
+                "session_id": cs.get("session_id") if cs is not None else None,
+                "title": cs.get("title") if cs is not None else None,
+            })
+        return out
 
     def resolve_job(self, job_id: str, note: str = "", by: str = "coordinator") -> tuple[bool, dict[str, Any]]:
         """Mark a failed terminal job as resolved (<job_dir>/resolution.json). Returns (ok, payload)."""
@@ -723,6 +855,7 @@ class JobManager:
             res["workspace_has_GEMINI_md"] = (Path(ws) / "GEMINI.md").is_file()
         res["active_jobs"] = self.list_jobs(limit=20, active_only=True)["jobs"]
         res["saved_sessions"] = len(self.sessions.list_all())
+        res["claude_session"] = await asyncio.to_thread(_probe_claude_session_health)
         if deep and agy_ok:
             rc, out, err = await self._run(argv + ["models"], 90)
             listed = [m for m in self.config.allowed_models if m in out]

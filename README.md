@@ -138,6 +138,7 @@ Claude Code ──MCP stdio──> ztc-workfusion server（无状态，只读写
 | `stall_alert` | 最近一次停滞告警详情 `{id, state, last_progress_at, raised_at, idle_seconds, activity, diagnostics}`（`state` 为 `open` / `acked` / `cleared` / `nudged` / `cancelled` / `stalled`；`diagnostics` 控制在 ~3 KB 内，进展恢复后保留供展示） |
 | `supervisor_log` | 最近 10 条已执行的监督决策 `[{id, action, by, note, at}]` |
 | `agy_version` | 本任务运行时使用的 `agy --version`（每个 runner 启动缓存一次） |
+| `claude_session` | 提交本任务的 Claude Code 对话信息 `{"session_id", "title", "pid", "detected_at"}`（未检测到时为 `null`）。提交时沿父进程链读取 `<config_dir>/sessions/<pid>.json` 与对话记录标题（优先取最后一条 `custom-title`，其次最后一条 `ai-title`，否则首条用户消息前 40 个字符），并同步写入 `spec.json` 与 `<state_dir>/jobs/<job_id>.json`；runner 运行期间最多每 5 分钟及任务结束时刷新一次 `title`（按文件路径、大小、修改时间缓存）。`wf_list_jobs`、`wf_poll_task`、`wait` 输出和 `status.json` 均会暴露该字段 |
 | `active_tool` / `waiting_for` | 正在执行的工具调用 / 正在等待的东西（会话锁、并发槽、结果核对） |
 | `tool_calls` / `tool_errors` | 工具调用次数 / 失败次数 |
 | `tokens` | 累计 token 数，取 agy 每个回复步骤 `usage` 中输入、输出和缓存读取之和 |
@@ -169,16 +170,15 @@ uv run pytest -q          # 用模拟的 agy，不花 Gemini 额度，也不连�
 ```
 
 ### 2. 在 Claude Code 里注册（推荐项目级）
-在你的研究项目根目录（Claude Code 的工作目录）放一个 `.mcp.json`，以 [`.mcp.example.json`](.mcp.example.json) 为模板：
+在你的研究项目根目录（Claude Code 的工作目录）放一个 `.mcp.json`，以 [`.mcp.example.json`](.mcp.example.json) 为模板，**直接运行虚拟环境里的 Python**（Linux / macOS 路径为 `<repo>/.venv/bin/python`）：
 ```json
 {
   "mcpServers": {
     "ztc-workfusion": {
-      "command": "C:/path/to/uv.exe",
-      "args": ["--directory", "D:/tools/ztc-workfusion", "run", "--offline", "--quiet", "ztc-workfusion"],
+      "command": "<repo>/.venv/Scripts/python.exe",
+      "args": ["-m", "ztc_workfusion.server"],
       "env": {
         "PYTHONUTF8": "1",
-        "UV_LINK_MODE": "copy",
         "ZTC_WF_DEFAULT_WORKSPACE": "D:/research/my-project",
         "ZTC_WF_ALLOWED_SSH_HOSTS": "<GPU_HOST>[,<BOARD_HOST>]",
         "ZTC_WF_DEFAULT_SSH_HOSTS": "<GPU_HOST>",
@@ -188,7 +188,9 @@ uv run pytest -q          # 用模拟的 agy，不花 Gemini 额度，也不连�
   }
 }
 ```
-如需连接远程服务器，请在 `env` 里配置 `ZTC_WF_ALLOWED_SSH_HOSTS`（允许的 SSH 别名白名单）、`ZTC_WF_DEFAULT_SSH_HOSTS`（任务未指定主机时的默认主机，不设时默认取白名单第一项）和 `ZTC_WF_GQ_ROOT`（服务器上的 gq 队列根目录；不用 gq 时留空或设为 `off`）。以上均留空时，服务默认仅允许本地任务并关闭 gq 队列核对。
+> **为什么不推荐用 `uv run ... ztc-workfusion` 启动 MCP？** 同时打开多个 Claude Code 对话时，只要项目版本号有变化，`uv run` 就会尝试重新安装入口启动程序（`.exe`）。在 Windows 上，该 `.exe` 会被其他对话正在运行的 MCP 服务占用锁定，导致新开的对话启动失败并报 `"Connection closed"`。直接调用 `.venv/Scripts/python.exe -m ztc_workfusion.server`（POSIX 为 `.venv/bin/python`）即可避免锁文件冲突。每次修改依赖后，在没有 Claude Code 对话打开时（或先关闭所有对话）运行一次 `uv sync` 即可；日常开发和跑测试仍继续使用 `uv sync --dev` / `uv run pytest -q`。
+
+把 `<repo>` 替换成本仓库的绝对路径（例如 `D:/tools/ztc-workfusion`）。如需连接远程服务器，请在 `env` 里配置 `ZTC_WF_ALLOWED_SSH_HOSTS`（允许的 SSH 别名白名单）、`ZTC_WF_DEFAULT_SSH_HOSTS`（任务未指定主机时的默认主机，不设时默认取白名单第一项）和 `ZTC_WF_GQ_ROOT`（服务器上的 gq 队列根目录；不用 gq 时留空或设为 `off`）。以上均留空时，服务默认仅允许本地任务并关闭 gq 队列核对。
 
 这些与本机有关的值（主机别名、服务器路径）也可以写进仓库根目录的 `local.env`（已在 `.gitignore` 里，不会上传），每行一个 `KEY=VALUE`，以 `#` 开头的行是注释：
 
@@ -240,6 +242,7 @@ powershell -ExecutionPolicy Bypass -File setup\sync_cv_skills_to_agy.ps1
 - `fuse_mcp_registered`
 - `fuse_timeout_ok`
 - `workspace_has_GEMINI_md`
+- `claude_session`（当前 MCP 服务进程识别到的 Claude Code 对话 `session_id`、`pid`、`cwd`、`entrypoint`、`name` 及 `title`，用来确认来源识别生效）
 
 > **隐私提示**：代码或论文未公开时，请在 Antigravity 的设置里关闭"使用交互数据改进模型"一类的选项。
 
@@ -290,12 +293,12 @@ wf_submit_task({
 |---|---|
 | `wf_submit_task` | 提交任务，立即返回 `job_id` 和 `wait_command`（无墙钟超时，受停滞告警协议与 3 任务并发上限保护）。参数如下：<br>• `task_title`、`task_spec`：任务标题和任务书；<br>• `workspace_dir`：工作目录，默认取 `ZTC_WF_DEFAULT_WORKSPACE`；<br>• `model`：`gemini-4-neon-xhigh`（非琐碎工程任务）或 `gemini-4-neon-high`（默认，小型机械修改）；<br>• `session_key`：工作流名，用来续接对话；<br>• `read_only`：只读任务；<br>• `ssh_hosts`：省略（`None`）时使用 `ZTC_WF_DEFAULT_SSH_HOSTS`；传 `[]` 表示纯本地任务（禁止 SSH）；其余主机须在 `ZTC_WF_ALLOWED_SSH_HOSTS` 内；<br>• `fuse_review`：`auto`（默认）、`required` 或 `off`；<br>• `fuse_review_focus`：审核重点 |
 | `wf_supervise_task` | 对运行中/排队中的任务下发监督决策（写入 `supervisor.json`，严格执行一次）：`action` 为 `wait`（确认并继续等待 `minutes` 分钟，默认 30，到期仍无进展发新 id 告警）、`nudge`（终止本地 `agy` 进程树并续接同一对话，可附 `message` 注入续接提示词）或 `cancel`（取消任务）。终态任务会明确拒绝 |
-| `wf_poll_task` | 查看状态或最终结果（默认立即返回，最多等 600 秒；运行中含 `stall_alert` / `supervisor_log`，终态若已销项则附带 `resolution`）。一般用不到，优先用后台 `wait_command` |
+| `wf_poll_task` | 查看状态或最终结果（默认立即返回，最多等 600 秒；含 `claude_session`，运行中含 `stall_alert` / `supervisor_log`，终态若已销项则附带 `resolution`）。一般用不到，优先用后台 `wait_command` |
 | `wf_cancel_task` | 取消任务：结束本地的 agy / PowerShell / ssh 进程树。**agent 已经在服务器上启动的作业不会停**，结果里的 `launch_commands` 会列出它们 |
 | `wf_audit_task` | 主管抽查：从作业自己的事件流（而不是回执）列出核对结果、每个数字在原始输出里出现的那一行、实际的审核调用次数、写过的文件、每条命令的全文。`reverify=true` 时重新到服务器核对 |
-| `wf_list_jobs` | 列出最近的任务（MCP 重启后也能看到；若已销项则附带 `resolution`） |
+| `wf_list_jobs` | 列出最近的任务（MCP 重启后也能看到；附带 `claude_session`，若已销项则附带 `resolution`） |
 | `wf_manage_sessions` | 列出或重置 `session_key` 与 agy 对话的对应关系 |
-| `wf_health_check` | 本地自检，不花 Gemini 额度；`deep=true` 时另外运行 `agy models` 和 `ssh <host> hostname` |
+| `wf_health_check` | 本地自检，不花 Gemini 额度（包含当前服务检测到的 `claude_session`）；`deep=true` 时另外运行 `agy models` 和 `ssh <host> hostname` |
 
 ## 命令行
 
@@ -308,8 +311,9 @@ python -m ztc_workfusion.cli list      [--limit 10] [--active]
 python -m ztc_workfusion.cli cancel    <job_id> [--reason TEXT]
 python -m ztc_workfusion.cli resolve   <job_id> [--note TEXT]             # 给失败的已结束任务写入 resolution.json
 python -m ztc_workfusion.cli audit     <job_id> [--reverify] [--max-bytes 16000]
+python -m ztc_workfusion.cli origins   [--backfill] [--state-dir DIR]      # 列出/回填各任务对应的 Claude 对话
 ```
-安装后也可以用 `ztc-wf` 代替 `python -m ztc_workfusion.cli`。`wait` 的退出码：`0` 表示任务已结束；`2` 表示没有这个任务；`3` 表示等待超时（任务还在运行）；`4` 表示出现 `id > --seen-alert` 的未处理停滞告警（`event: "stall_alert"`，任务**仍在运行**，输出含 `alert` 诊断、`decide_with` 决策命令和带 `--seen-alert <id>` 的 `then_wait` 命令）。`supervise` 对终态任务（或排队中任务执行 `nudge`）会拒绝并返回退出码 `2`。`resolve` 仅允许用于失败的终态任务（非 `SUCCESS` 终态，或 `SUCCESS` 但 `report.outcome` 为 `failed` / `blocked`），成功返回 0，否则输出原因并返回 2。
+安装后也可以用 `ztc-wf` 代替 `python -m ztc_workfusion.cli`。`wait` 的退出码：`0` 表示任务已结束；`2` 表示没有这个任务；`3` 表示等待超时（任务还在运行）；`4` 表示出现 `id > --seen-alert` 的未处理停滞告警（`event: "stall_alert"`，任务**仍在运行**，输出含 `alert` 诊断、`decide_with` 决策命令和带 `--seen-alert <id>` 的 `then_wait` 命令）。`supervise` 对终态任务（或排队中任务执行 `nudge`）会拒绝并返回退出码 `2`。`resolve` 仅允许用于失败的终态任务（非 `SUCCESS` 终态，或 `SUCCESS` 但 `report.outcome` 为 `failed` / `blocked`），成功返回 0，否则输出原因并返回 2。`origins` 逐行打印 `<job_id> -> <session_id> | <title>`（无记录时显示 `(none)`，绝不输出对话正文）；加上 `--backfill` 会逐行流式扫描 `<config_dir>/projects/*/*.jsonl`，为缺少 `claude_session` 的历史任务补写来源（优先选 `job_id` 最早与单词 `QUEUED` 同行出现的对话记录，否则选最早提及该 `job_id` 的时间戳对应的对话记录）。
 
 ## 结果和回执
 
@@ -481,6 +485,7 @@ python -m ztc_workfusion.cli audit     <job_id> [--reverify] [--max-bytes 16000]
 | `ZTC_WF_VERIFY_REMOTE` | 1 | 核对时是否 ssh 到服务器（md5、队列、日志） |
 | `ZTC_WF_RULES_FILE` | 空（自动查找 `<workspace>/.workfusion/rules.json`） | 可选的研究护栏 JSON 文件路径（不入库；设 `off`/`none`/`-` 可关闭） |
 | `ZTC_WF_LOCAL_ENV` | `<repo>/local.env` | 本机配置文件路径（不入库；文件里的值只在环境变量未设置时生效；设 `off`/`none`/`-` 可关闭） |
+| `ZTC_WF_CLAUDE_CONFIG_DIR` | `CLAUDE_CONFIG_DIR`，否则 `~/.claude` | Claude Code 配置目录，用于读取 `sessions/<pid>.json` 和 `projects/*/*.jsonl` 以识别提交任务的对话 ID 与标题（以及 `ztc-wf origins --backfill` 回填） |
 | `ZTC_WF_STATE_DIR` | `<repo>/state` | 任务索引、会话映射和锁文件的位置 |
 | `ZTC_WF_SCHEMA_PATH` / `ZTC_WF_SETTINGS_PATH` | 仓库内的文件 | 回执 Schema / agy 设置文件 |
 | `ZTC_WF_DISABLE_SLASH_COMMANDS` | 1 | 给 agy 加 `--disable-slash-commands` |
@@ -553,11 +558,12 @@ src/ztc_workfusion/
   job_manager.py   提交、查询、监督（wait/nudge/cancel）、取消、抽查、会话、健康检查
   runner.py        独立的 runner 进程：排队、启动 agy、事件流解析、停滞告警、决策执行、兜底、核对、写结果
   diagnostics.py   零 token 停滞诊断：Job 进程 CPU/IO 增量采样、agy_cli.log 尾部、ssh/scp 远程命令解析
+  claude_origin.py 识别提交任务的 Claude Code 对话（父进程链 sessions/<pid>.json、大文件尾部流式读标题、历史回填）
   agy_runner.py    任务书生成、事件流解析、续接提示词、熔断、环境变量清理
   verify.py        确定性的回执核对与抽查视图
   guardrails.py    可选研究护栏（test_set / no_bulk_pull / append_only）与引号感知命令解析
   jobstore.py / session_store.py / fsutil.py / process_utils.py / models.py / config.py
-  cli.py           wait / supervise / status / list / cancel / resolve / audit 命令行
+  cli.py           wait / supervise / status / list / cancel / resolve / audit / origins 命令行
 schemas/cv_report_schema.json   回执 JSON Schema
 config/agy_worker_settings.json agy 无头设置（always-proceed 等）
 config/rules.example.json       研究护栏配置示例（占位符）

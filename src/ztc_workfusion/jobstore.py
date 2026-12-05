@@ -20,6 +20,7 @@ and the CLI can all find it.
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import time
 import uuid
@@ -70,16 +71,53 @@ class JobStore:
     def __init__(self, index_dir: Path) -> None:
         self.index_dir = Path(index_dir)
 
-    def register(self, job_id: str, job_dir: Path, title: str) -> None:
-        atomic_write_json(self.index_dir / f"{job_id}.json",
-                          {"job_id": job_id, "job_dir": str(job_dir), "title": title,
-                           "created_at": utc_timestamp()})
+    def register(
+        self,
+        job_id: str,
+        job_dir: Path,
+        title: str,
+        claude_session: Optional[dict[str, Any]] = None,
+    ) -> None:
+        entry: dict[str, Any] = {
+            "job_id": job_id,
+            "job_dir": str(job_dir),
+            "title": title,
+            "created_at": utc_timestamp(),
+        }
+        if claude_session is not None:
+            entry["claude_session"] = claude_session
+        atomic_write_json(self.index_dir / f"{job_id}.json", entry)
 
-    def job_dir(self, job_id: str) -> Optional[Path]:
+    def read_entry(self, job_id: str) -> Optional[dict[str, Any]]:
         if not JOB_ID_RE.match(job_id or ""):
             return None
         entry = read_json(self.index_dir / f"{job_id}.json")
-        if not isinstance(entry, dict) or not entry.get("job_dir"):
+        return entry if isinstance(entry, dict) else None
+
+    def update_claude_session(self, job_id: str, claude_session: dict[str, Any]) -> bool:
+        entry = self.read_entry(job_id)
+        if entry is None or not entry.get("job_dir"):
+            return False
+        updated = dict(entry)
+        updated["claude_session"] = dict(claude_session)
+        path = self.index_dir / f"{job_id}.json"
+        # Keep the index file's write time: readers (the job pane) order jobs newest-first by it, and a
+        # backfill or title refresh must not make old jobs look new.
+        try:
+            before = path.stat()
+        except OSError:
+            before = None
+        atomic_write_json(path, updated)
+        if before is not None:
+            try:
+                os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+            except OSError:
+                pass
+        return True
+
+    def job_dir(self, job_id: str) -> Optional[Path]:
+        entry = self.read_entry(job_id)
+        if entry is None or not entry.get("job_dir"):
             return None
         return Path(entry["job_dir"])
 

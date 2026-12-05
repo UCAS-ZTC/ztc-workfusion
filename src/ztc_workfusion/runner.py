@@ -26,6 +26,7 @@ import traceback
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
+from . import claude_origin
 from .agy_runner import (StreamTracker, build_agy_command, build_clean_worker_env,
                          build_stall_resume_prompt, classify_failure, extract_report,
                          probe_agy_version)
@@ -56,6 +57,7 @@ _ORPHAN_PIPE_GRACE_S: float = 30.0
 _PROC_SAMPLE_S: float = 60.0
 _DIAG_REFRESH_S: float = 60.0
 _BACKSTOP_LOG_INTERVAL_S: float = 300.0
+_TITLE_REFRESH_S: float = 300.0
 _SUPERVISOR_LOG_LIMIT: int = 10
 # Indirection so tests can monkeypatch process CPU sampling without patching ctypes directly.
 _sample_job_processes = sample_job_processes
@@ -237,6 +239,45 @@ class StatusWriter:
             return dict(self._data)
 
 
+def _jobs_index_dir_from_rt(rt: dict[str, Any]) -> Path:
+    state_dir = Path(rt["state_dir"]) if rt.get("state_dir") else Path(rt["sessions_file"]).parent
+    return Path(rt["jobs_index_dir"]) if rt.get("jobs_index_dir") else (state_dir / "jobs")
+
+
+def _refresh_claude_session_title(
+    sw: StatusWriter,
+    spec: dict[str, Any],
+    jobs_index_dir: Optional[Path] = None,
+) -> Optional[dict[str, Any]]:
+    """Re-check the submitting Claude Code conversation's title (cached by path/size/mtime).
+
+    Returns an updated `claude_session` dict only when a non-empty title differs from the stored
+    one; never raises and never clears an existing title on transient read failures.
+    """
+    raw_cs = sw.data.get("claude_session")
+    if not isinstance(raw_cs, dict) or not raw_cs.get("session_id"):
+        raw_cs = spec.get("claude_session")
+    if not isinstance(raw_cs, dict):
+        return None
+    sid = raw_cs.get("session_id")
+    if not isinstance(sid, str) or not sid.strip():
+        return None
+    try:
+        new_title = claude_origin.session_title(sid.strip())
+    except Exception:  # noqa: BLE001
+        return None
+    if not new_title or new_title == raw_cs.get("title"):
+        return None
+    updated = dict(raw_cs)
+    updated["title"] = new_title
+    if jobs_index_dir is not None and spec.get("job_id"):
+        try:
+            JobStore(jobs_index_dir).update_claude_session(str(spec["job_id"]), updated)
+        except OSError:
+            pass
+    return updated
+
+
 def _queue_entry(spec: dict[str, Any]) -> Optional[Path]:
     if not spec.get("session_key"):
         return None
@@ -253,6 +294,22 @@ def _wait_for_locks(spec: dict[str, Any], files: JobFiles, sw: StatusWriter
     rt = spec["runtime"]
     locks_dir = Path(rt["locks_dir"])
     session_lock: Optional[FileLock] = None
+    jobs_index_dir = _jobs_index_dir_from_rt(rt)
+    last_title_refresh = time.monotonic()
+
+    def _maybe_refresh_title() -> None:
+        nonlocal last_title_refresh
+        now_m = time.monotonic()
+        if now_m - last_title_refresh < _TITLE_REFRESH_S:
+            return
+        last_title_refresh = now_m
+        updated_cs = _refresh_claude_session_title(sw, spec, jobs_index_dir)
+        if updated_cs is not None:
+            try:
+                sw.update(force=True, claude_session=updated_cs)
+            except OSError:
+                pass
+
     entry = _queue_entry(spec)
     if entry is not None:
         key = spec["session_key"]
@@ -262,12 +319,14 @@ def _wait_for_locks(spec: dict[str, Any], files: JobFiles, sw: StatusWriter
             before = pending_predecessor(entry)
             if before is None:
                 break
+            _maybe_refresh_title()
             sw.update(waiting_for=f"session '{key}': earlier turn {before} not finished")
             time.sleep(0.5)
         session_lock = FileLock(locks_dir / f"session_{session_slug(key)}.lock")
         while not session_lock.try_acquire():
             if files.cancel.exists():
                 return None, None, True
+            _maybe_refresh_title()
             sw.update(waiting_for=f"session '{key}' lock")
             time.sleep(0.5)
     cap = max(1, min(int(rt.get("max_concurrent_jobs") or MAX_CONCURRENT_CAP), MAX_CONCURRENT_CAP))
@@ -280,6 +339,7 @@ def _wait_for_locks(spec: dict[str, Any], files: JobFiles, sw: StatusWriter
             if session_lock:
                 session_lock.release()
             return None, None, True
+        _maybe_refresh_title()
         sw.update(waiting_for=f"a free slot (max {cap} concurrent agy jobs)")
         time.sleep(0.5)
 
@@ -319,6 +379,9 @@ def run_job(job_dir: Path) -> None:
             extra: dict[str, Any] = {}
             if queued_sup["supervisor_log"]:
                 extra["supervisor_log"] = queued_sup["supervisor_log"]
+            updated_cs = _refresh_claude_session_title(sw, spec, _jobs_index_dir_from_rt(rt))
+            if updated_cs is not None:
+                extra["claude_session"] = updated_cs
             sw.commit(spec, None, None, status=JobStatus.CANCELLED.value,
                       error=_cancel_reason(files) or "Cancelled before start.", **extra)
             return
@@ -510,6 +573,8 @@ def _run_attempt(
     initial_resume_id: Optional[str],
     agy_version: Optional[str],
     sup_state: dict[str, Any],
+    spec: Optional[dict[str, Any]] = None,
+    jobs_index_dir: Optional[Path] = None,
 ) -> tuple[dict[str, Any], Optional[int], Optional[str]]:
     """Run one agy process invocation inside its own Windows Job object with stall alerting,
     supervisor decision polling, and optional unattended backstop.
@@ -796,6 +861,7 @@ def _run_attempt(
                 last_kill = 0.0
                 last_proc_sample = start_mono
                 last_diag_refresh = start_mono
+                last_title_refresh = float(sup_state.get("last_title_refresh_mono") or start_mono)
                 last_bs_check = 0.0
                 last_bs_log = 0.0
                 while not done.wait(tick):
@@ -1197,6 +1263,16 @@ def _run_attempt(
                                                 last_kill = bs_now
                                                 kill_all()
 
+                        if spec is not None and (now - last_title_refresh) >= _TITLE_REFRESH_S and not done.is_set():
+                            last_title_refresh = now
+                            sup_state["last_title_refresh_mono"] = now
+                            updated_cs = _refresh_claude_session_title(sw, spec, jobs_index_dir)
+                            if updated_cs is not None and not done.is_set():
+                                try:
+                                    sw.update(force=True, claude_session=updated_cs)
+                                except OSError:
+                                    pass
+
                         if now - last_hb >= 10.0 and not done.is_set():
                             last_hb = now
                             try:
@@ -1396,7 +1472,7 @@ def _execute(spec: dict[str, Any], files: JobFiles, sw: StatusWriter, rt: dict[s
     if not math.isfinite(unattended_seconds) or unattended_seconds < 0:
         unattended_seconds = float(DEFAULT_UNATTENDED_SECONDS)
     state_dir = Path(rt["state_dir"]) if rt.get("state_dir") else Path(rt["sessions_file"]).parent
-    jobs_index_dir = Path(rt["jobs_index_dir"]) if rt.get("jobs_index_dir") else (state_dir / "jobs")
+    jobs_index_dir = _jobs_index_dir_from_rt(rt)
     known_good_file = Path(rt["known_good_file"]) if rt.get("known_good_file") else (state_dir / "agy_known_good.json")
     servers = read_mcp_servers(agy_mcp_config) or {}
 
@@ -1416,6 +1492,7 @@ def _execute(spec: dict[str, Any], files: JobFiles, sw: StatusWriter, rt: dict[s
         "backstop_nudges": 0,
         "wait_until_mono": None,
         "alert_opened_mono": None,
+        "last_title_refresh_mono": time.monotonic(),
     }
     resumes = 0
     prompt_override: Optional[str] = None
@@ -1453,6 +1530,8 @@ def _execute(spec: dict[str, Any], files: JobFiles, sw: StatusWriter, rt: dict[s
             initial_resume_id=initial_resume_id,
             agy_version=agy_version,
             sup_state=sup_state,
+            spec=spec,
+            jobs_index_dir=jobs_index_dir,
         )
         if spawn_error is not None:
             break
@@ -1597,6 +1676,9 @@ def _execute(spec: dict[str, Any], files: JobFiles, sw: StatusWriter, rt: dict[s
         commit_fields["last_stall"] = dict(sup_state["last_stall"])
     if sup_state["supervisor_log"]:
         commit_fields["supervisor_log"] = list(sup_state["supervisor_log"])
+    updated_cs = _refresh_claude_session_title(sw, spec, jobs_index_dir)
+    if updated_cs is not None:
+        commit_fields["claude_session"] = updated_cs
     sw.commit(spec, tracker, report, full_stderr, verification=verification, **commit_fields)
 
     if spec.get("session_key") and tracker.conversation_id:
@@ -1769,6 +1851,11 @@ def write_full_result(files: JobFiles, spec: dict[str, Any], status: dict[str, A
         "session_key": spec.get("session_key"),
         "conversation_id": status.get("conversation_id"),
     }
+    cs = status.get("claude_session")
+    if not (isinstance(cs, dict) and cs.get("session_id")):
+        cs = spec.get("claude_session")
+    if isinstance(cs, dict) and cs.get("session_id"):
+        payload["claude_session"] = cs
     if verification is not None:
         payload["verification"] = verification  # supervisor's cross-checks: read flags before the report
     if report is not None:
