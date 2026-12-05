@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .fsutil import FileLock, atomic_write_json, read_json
+from .jobstore import utc_timestamp
 
 
 class SessionStore:
@@ -49,7 +50,7 @@ class SessionStore:
                 "turns": (int(prev.get("turns", 0)) + 1) if same_conv or not prev else 1,
                 "last_job_id": job_id,
                 "last_status": last_status,
-                "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "updated_at": utc_timestamp(),
             }
             data[session_key] = record
             atomic_write_json(self._state_file, data)

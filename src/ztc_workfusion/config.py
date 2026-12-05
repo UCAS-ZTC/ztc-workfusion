@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import math
 import os
 import shutil
 import sys
@@ -30,6 +32,53 @@ DEFAULT_WINDOWS_AGY_PATH: str = str(Path(os.environ.get("LOCALAPPDATA") or Path.
 DEFAULT_AGY_MCP_CONFIG: Path = Path.home() / ".gemini" / "config" / "mcp_config.json"
 AGY_DEFAULT_MCP_TIMEOUT_S: int = 180
 FUSE_MIN_TIMEOUT_S: int = 900
+MCP_STALL_GRACE_S: int = 120
+DEFAULT_STALL_MINUTES: int = 10
+MIN_STALL_MINUTES: int = 3
+MAX_STALL_MINUTES: int = 120
+DEFAULT_STALL_SECONDS: int = DEFAULT_STALL_MINUTES * 60
+MAX_CONCURRENT_CAP: int = 3
+MAX_STALL_AUTO_RESUMES: int = 2
+
+
+def read_mcp_servers(mcp_config: Path) -> Optional[dict[str, dict[str, object]]]:
+    """Read `mcpServers` from agy's MCP registry (tolerates UTF-8 BOM). None if unreadable."""
+    try:
+        data = json.loads(Path(mcp_config).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    servers = data.get("mcpServers") if isinstance(data, dict) else None
+    if not isinstance(servers, dict):
+        return None
+    return {str(k): v for k, v in servers.items() if isinstance(v, dict)}
+
+
+def mcp_timeout_from_servers(
+    servers: Optional[dict[str, dict[str, object]]], server_name: str
+) -> Optional[int]:
+    """Look up `timeoutSeconds` in an already-loaded `mcpServers` dict (case-insensitive fallback)."""
+    if servers is None or not server_name:
+        return None
+    entry = servers.get(server_name)
+    if entry is None:
+        target = server_name.lower()
+        entry = next((v for k, v in servers.items() if k.lower() == target), None)
+    if not isinstance(entry, dict):
+        return None
+    raw = entry.get("timeoutSeconds")
+    if raw is None or isinstance(raw, bool):
+        return AGY_DEFAULT_MCP_TIMEOUT_S
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return AGY_DEFAULT_MCP_TIMEOUT_S
+    return val if val > 0 else AGY_DEFAULT_MCP_TIMEOUT_S
+
+
+def read_mcp_timeout(mcp_config: Path, server_name: str) -> Optional[int]:
+    """Return `timeoutSeconds` for `server_name` in agy's MCP registry, or AGY_DEFAULT_MCP_TIMEOUT_S when the
+    entry exists without a valid positive key. None if the registry is unreadable or has no such entry."""
+    return mcp_timeout_from_servers(read_mcp_servers(mcp_config), server_name)
 
 
 def _env_str(name: str, default: str) -> str:
@@ -74,6 +123,13 @@ def _gq_root_from_env() -> Optional[str]:
     return raw
 
 
+def _optional_path_from_env(name: str) -> Optional[Path]:
+    raw = os.environ.get(name, "").strip()
+    if not raw or raw.lower() in {"off", "none", "-"}:
+        return None
+    return Path(raw).expanduser()
+
+
 def resolve_default_agy_bin() -> str:
     """Resolve the unmodified local Antigravity CLI executable."""
     env_bin = os.environ.get("ZTC_WF_AGY_BIN", "").strip()
@@ -105,18 +161,27 @@ class WorkfusionConfig:
     state_dir: Path = field(default_factory=lambda: PACKAGE_ROOT / "state")
     default_workspace: Optional[str] = None
     max_return_bytes: int = 4096
-    max_tool_calls: int = 300
-    max_consecutive_failures: int = 8
-    default_timeout_minutes: int = 60
-    max_timeout_minutes: int = 240
+    max_tool_calls: int = 2000
+    max_consecutive_failures: int = 12
+    stall_seconds: float = float(DEFAULT_STALL_SECONDS)
     default_poll_wait_seconds: int = 0
     max_poll_wait_seconds: int = 600
-    max_concurrent_jobs: int = 4
+    max_concurrent_jobs: int = MAX_CONCURRENT_CAP
     disable_slash_commands: bool = True
     skip_permissions: bool = False
     # Supervisor cross-checks after each job (verify.py): queue records live in <gq_root>/{pending,running,...}.
     gq_root: Optional[str] = DEFAULT_GQ_ROOT
     verify_remote: bool = True
+    # Optional research guardrails JSON file (ZTC_WF_RULES_FILE; else <workspace>/.workfusion/rules.json if present).
+    rules_file: Optional[Path] = None
+
+    def __post_init__(self) -> None:
+        clamped = max(1, min(int(self.max_concurrent_jobs), MAX_CONCURRENT_CAP))
+        object.__setattr__(self, "max_concurrent_jobs", clamped)
+        stall = float(self.stall_seconds)
+        if not math.isfinite(stall) or stall <= 0:
+            raise ValueError(f"stall_seconds must be a finite positive number, got {self.stall_seconds!r}.")
+        object.__setattr__(self, "stall_seconds", stall)
 
     # ---- derived paths -------------------------------------------------
     @property
@@ -130,6 +195,10 @@ class WorkfusionConfig:
     @property
     def jobs_index_dir(self) -> Path:
         return self.state_dir / "jobs"
+
+    @property
+    def known_good_file(self) -> Path:
+        return self.state_dir / "agy_known_good.json"
 
     def agy_argv(self) -> list[str]:
         return list(self.agy_command_prefix) if self.agy_command_prefix else [self.agy_bin]
@@ -145,7 +214,7 @@ class WorkfusionConfig:
         return chosen
 
     def validate_ssh_hosts(self, hosts: Optional[list[str]]) -> tuple[str, ...]:
-        if not hosts:
+        if hosts is None:
             return self.default_ssh_hosts
         cleaned: list[str] = []
         for h in hosts:
@@ -159,11 +228,7 @@ class WorkfusionConfig:
                 )
             if h not in cleaned:
                 cleaned.append(h)
-        return tuple(cleaned) or self.default_ssh_hosts
-
-    def clamp_timeout_minutes(self, timeout_minutes: Optional[int]) -> int:
-        val = self.default_timeout_minutes if timeout_minutes is None else int(timeout_minutes)
-        return max(1, min(val, self.max_timeout_minutes))
+        return tuple(cleaned)
 
     def clamp_poll_wait_seconds(self, wait_seconds: Optional[int]) -> int:
         val = self.default_poll_wait_seconds if wait_seconds is None else int(wait_seconds)
@@ -198,15 +263,16 @@ class WorkfusionConfig:
             state_dir=Path(state_env) if state_env else PACKAGE_ROOT / "state",
             default_workspace=workspace_env or None,
             max_return_bytes=_env_int("ZTC_WF_MAX_RETURN_BYTES", 4096, 1024, 32768),
-            max_tool_calls=_env_int("ZTC_WF_MAX_TOOL_CALLS", 300, 10, 2000),
-            max_consecutive_failures=_env_int("ZTC_WF_MAX_CONSECUTIVE_FAILURES", 8, 2, 50),
-            default_timeout_minutes=_env_int("ZTC_WF_DEFAULT_TIMEOUT_MIN", 60, 1, 480),
-            max_timeout_minutes=_env_int("ZTC_WF_MAX_TIMEOUT_MIN", 240, 2, 480),
+            max_tool_calls=_env_int("ZTC_WF_MAX_TOOL_CALLS", 2000, 10, 5000),
+            max_consecutive_failures=_env_int("ZTC_WF_MAX_CONSECUTIVE_FAILURES", 12, 2, 50),
+            stall_seconds=float(_env_int("ZTC_WF_STALL_MIN", DEFAULT_STALL_MINUTES,
+                                         MIN_STALL_MINUTES, MAX_STALL_MINUTES) * 60),
             default_poll_wait_seconds=_env_int("ZTC_WF_POLL_DEFAULT_SEC", 0, 0, 600),
             max_poll_wait_seconds=_env_int("ZTC_WF_POLL_MAX_SEC", 600, 5, 3000),
-            max_concurrent_jobs=_env_int("ZTC_WF_MAX_CONCURRENT", 4, 1, 16),
+            max_concurrent_jobs=_env_int("ZTC_WF_MAX_CONCURRENT", MAX_CONCURRENT_CAP, 1, MAX_CONCURRENT_CAP),
             disable_slash_commands=_env_bool("ZTC_WF_DISABLE_SLASH_COMMANDS", True),
             skip_permissions=_env_bool("ZTC_WF_SKIP_PERMISSIONS", False),
             gq_root=_gq_root_from_env(),
             verify_remote=_env_bool("ZTC_WF_VERIFY_REMOTE", True),
+            rules_file=_optional_path_from_env("ZTC_WF_RULES_FILE"),
         )

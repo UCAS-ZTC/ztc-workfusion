@@ -27,12 +27,19 @@ def build_instructions(cfg: WorkfusionConfig) -> str:
     return (
         f"ztc-workfusion runs engineering work (code edits, scripts, smoke tests, {host_part}, "
         "log/metric collection) on Gemini 4 Neon through the unmodified Antigravity CLI, so it does not use the "
-        "Claude quota. Models: 'gemini-4-neon-high' (default) or 'gemini-4-neon-xhigh' (hard debugging only). "
+        "Claude quota. Models: use 'gemini-4-neon-xhigh' for any non-trivial engineering task (may run for hours; "
+        "there is no time limit, only the 10-minute stall stop with up to 2 auto-resumes), and "
+        "'gemini-4-neon-high' for small mechanical edits. "
+        f"Concurrency cap: at most {cfg.max_concurrent_jobs} Gemini job(s) at once (hard cap 3); extra jobs queue "
+        "for a slot. If you need more parallel work, use your own subagents instead of queueing more Gemini jobs. "
         "Protocol: (1) wf_submit_task with a self-contained brief (goal, exact paths, acceptance checks, what not "
-        "to touch) and a session_key per workstream; (2) run the returned wait_command with Bash "
+        "to touch) and a session_key per workstream (pass ssh_hosts=[] for a local-only job with no SSH); "
+        "(2) run the returned wait_command with Bash "
         "run_in_background=true and continue or end the turn: you are notified with the compact result when the "
         "job ends; never poll in a loop; (3) to continue the same line of work, submit again with the same "
-        "session_key (the agent keeps its context). Jobs survive MCP restarts; wf_list_jobs shows them. "
+        "session_key (the agent keeps its context; a later successful turn auto-resolves earlier failed turns of "
+        "that session). After handling a failed job manually, run `ztc-wf resolve <job_id> [--note TEXT]` to clear "
+        "the failure. Jobs survive MCP restarts; wf_list_jobs shows them (including `resolution` when present). "
         "Results are bounded to ~4 KB; full_result_file has everything. "
         "Supervision: Gemini is the engineer, you are the supervisor. Every result carries `verification` (automatic "
         "cross-checks: md5 of reported changes, queue state/log of reported server jobs, whether each reported number "
@@ -63,9 +70,12 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
         ssh_hosts: Optional[list[str]] = None,
         fuse_review: Literal["auto", "required", "off"] = "auto",
         fuse_review_focus: Optional[str] = None,
-        timeout_minutes: int = 60,
     ) -> str:
         """Start an engineering job on Gemini 4 Neon (Antigravity CLI). Returns at once with job_id and wait_command.
+
+        There is no wall-clock time limit (jobs are stopped only after no progress for the stall limit, default
+        10 minutes, with up to 2 auto-resumes; active MCP calls get their timeoutSeconds + 120 s). At most 3
+        Gemini jobs run concurrently (extra jobs queue for a slot; use your own subagents for more parallel work).
 
         Args:
             task_title: Short title, e.g. "Stage-2 runner + smoke test".
@@ -73,24 +83,23 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
                 checks, what must not be touched, what to report. The agent starts with no other context
                 (except the workspace GEMINI.md and, with session_key, its own earlier turns).
             workspace_dir: Local working directory (agy cwd). Default: ZTC_WF_DEFAULT_WORKSPACE.
-            model: 'gemini-4-neon-high' (default) or 'gemini-4-neon-xhigh' for hard debugging.
+            model: 'gemini-4-neon-xhigh' for any non-trivial engineering task (may run for hours; there is no time
+                limit, only the 10-minute stall stop), 'gemini-4-neon-high' for small mechanical edits.
             session_key: Workstream name (e.g. "exp-a"). Same key = the agent resumes its previous conversation;
                 turns of one key run one at a time.
             read_only: True for inspection only. Enforced by the brief (prompt rule), not by a sandbox.
-            ssh_hosts: Hosts the agent may use. Default: ZTC_WF_DEFAULT_SSH_HOSTS; others must be in
-                ZTC_WF_ALLOWED_SSH_HOSTS.
+            ssh_hosts: Hosts the agent may use. Omit (None) for ZTC_WF_DEFAULT_SSH_HOSTS; pass [] for a local-only
+                job with no SSH; others must be in ZTC_WF_ALLOWED_SSH_HOSTS.
             fuse_review: Neon's own independent code review via ztc-fuse (Opus 5.5). 'auto' (default): Neon
                 decides (before GPU/long jobs on new code, after non-trivial code edits, when stuck); 'required':
                 at least one review before launching anything; 'off': none (pure inspection jobs).
             fuse_review_focus: Optional review checklist for that review.
-            timeout_minutes: Wall-clock limit (1-240, default 60). Long GPU runs belong in gq, not here.
         """
         try:
             res = await manager.submit_task(
                 task_title=task_title, task_spec=task_spec, workspace_dir=workspace_dir, model=model,
                 session_key=session_key, read_only=read_only, ssh_hosts=ssh_hosts,
-                fuse_review=fuse_review, fuse_review_focus=fuse_review_focus,
-                timeout_minutes=timeout_minutes)
+                fuse_review=fuse_review, fuse_review_focus=fuse_review_focus)
             return _dump(res)
         except (ValueError, OSError) as exc:
             return _dump({"error": str(exc)})
@@ -132,7 +141,8 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
 
     @mcp.tool()
     async def wf_list_jobs(limit: int = 10, active_only: bool = False) -> str:
-        """List recent jobs (newest first) with status, title, session_key, minutes and tool-call count.
+        """List recent jobs (newest first) with status, title, session_key, minutes, tool-call count, and
+        resolution (when present).
 
         Args:
             limit: Maximum rows (1-50).

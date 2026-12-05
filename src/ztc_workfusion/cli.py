@@ -1,14 +1,15 @@
 """Command line for the coordinator's shell (no MCP round-trips needed).
 
-  python -m ztc_workfusion.cli wait   <job_id> [--timeout-min 720]   # blocks; prints the compact result
-  python -m ztc_workfusion.cli status <job_id>
-  python -m ztc_workfusion.cli list   [--limit 10] [--active]
-  python -m ztc_workfusion.cli cancel <job_id> [--reason TEXT]
-  python -m ztc_workfusion.cli audit  <job_id> [--reverify] [--max-bytes 16000]   # supervisor's evidence view
+  python -m ztc_workfusion.cli wait    <job_id> [--timeout-min 720]   # blocks; prints the compact result
+  python -m ztc_workfusion.cli status  <job_id>
+  python -m ztc_workfusion.cli list    [--limit 10] [--active]
+  python -m ztc_workfusion.cli cancel  <job_id> [--reason TEXT]
+  python -m ztc_workfusion.cli resolve <job_id> [--note TEXT]         # mark a failed terminal job resolved
+  python -m ztc_workfusion.cli audit   <job_id> [--reverify] [--max-bytes 16000]   # supervisor's evidence view
 
 `wait` is meant to run as a background Bash task: Claude Code re-invokes the coordinator when it
 exits, so waiting for a Gemini job costs no coordinator turns at all.
-Exit codes: 0 job reached a final state, 2 unknown job, 3 wait timed out (job still running).
+Exit codes: 0 success / final state, 2 unknown job or invalid resolve target, 3 wait timed out (job still running).
 """
 
 from __future__ import annotations
@@ -53,12 +54,15 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_cancel = sub.add_parser("cancel")
     p_cancel.add_argument("job_id")
     p_cancel.add_argument("--reason", default="cancelled_from_cli")
+    p_resolve = sub.add_parser("resolve")
+    p_resolve.add_argument("job_id")
+    p_resolve.add_argument("--note", default="")
     p_audit = sub.add_parser("audit")
     p_audit.add_argument("job_id")
     p_audit.add_argument("--reverify", action="store_true", help="re-run the cross-checks now (servers too)")
     p_audit.add_argument("--max-bytes", type=int, default=16000)
     # also accept --state-dir after the subcommand
-    for p in (p_wait, p_status, p_list, p_cancel, p_audit):
+    for p in (p_wait, p_status, p_list, p_cancel, p_resolve, p_audit):
         p.add_argument("--state-dir", dest="state_dir_sub", default=None)
     args = parser.parse_args(argv)
 
@@ -90,6 +94,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args.cmd == "cancel":
         _print(asyncio.run(mgr.cancel_task(args.job_id, reason=args.reason)))
         return 0
+    if args.cmd == "resolve":
+        ok, payload = mgr.resolve_job(args.job_id, note=args.note, by="coordinator")
+        if ok:
+            _print(payload)
+            return 0
+        sys.stderr.write(str(payload.get("error") or "Cannot resolve job.") + "\n")
+        _print(payload)
+        return 2
     if args.cmd == "audit":
         a = mgr.audit(args.job_id, reverify=args.reverify)
         sys.stdout.write(format_audit(a, max(2000, args.max_bytes)))

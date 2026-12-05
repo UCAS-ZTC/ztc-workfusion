@@ -1,0 +1,29 @@
+{
+  "test_set": {
+    "patterns": [
+      "/<DATA_ROOT>/test(_set|_split)?(/|$)",
+      "\\bheldout_test\\.(jsonl|csv|json)\\b"
+    ],
+    "ledger": "<SERVER_PROJECT_ROOT>/TEST_LEDGER.md",
+    "allow_token": "TEST-SET-ALLOWED"
+  },
+  "no_bulk_pull": {
+    "allowed_ext": [
+      ".log",
+      ".json",
+      ".jsonl",
+      ".txt",
+      ".md",
+      ".csv",
+      ".yaml",
+      ".yml"
+    ],
+    "max_bytes": 5000000
+  },
+  "append_only": [
+    {
+      "name": "DECISIONS.md",
+      "lock_hint": "flock"
+    }
+  ]
+}

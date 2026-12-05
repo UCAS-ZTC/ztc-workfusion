@@ -6,6 +6,7 @@ import json
 import os
 import signal
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
@@ -120,6 +121,7 @@ class KillOnCloseJob:
 
     def __init__(self) -> None:
         self._h = None
+        self._lock = threading.Lock()
         if os.name != "nt":
             return
         h = _k32.CreateJobObjectW(None, None)
@@ -150,27 +152,31 @@ class KillOnCloseJob:
 
     @property
     def active(self) -> bool:
-        return self._h is not None
+        with self._lock:
+            return self._h is not None
 
     def assign(self, pid: int) -> bool:
-        if self._h is None:
-            return False
-        ph = _k32.OpenProcess(_SET_QUOTA_TERMINATE, False, int(pid))
-        if not ph:
-            return False
-        try:
-            return bool(_k32.AssignProcessToJobObject(self._h, ph))
-        finally:
-            _k32.CloseHandle(ph)
+        with self._lock:
+            if self._h is None:
+                return False
+            ph = _k32.OpenProcess(_SET_QUOTA_TERMINATE, False, int(pid))
+            if not ph:
+                return False
+            try:
+                return bool(_k32.AssignProcessToJobObject(self._h, ph))
+            finally:
+                _k32.CloseHandle(ph)
 
     def terminate(self) -> None:
-        if self._h is not None:
-            _k32.TerminateJobObject(self._h, 1)
+        with self._lock:
+            if self._h is not None:
+                _k32.TerminateJobObject(self._h, 1)
 
     def close(self) -> None:
-        h, self._h = self._h, None
-        if h is not None:
-            _k32.CloseHandle(h)  # KILL_ON_JOB_CLOSE: leftover pwsh/ssh children die here
+        with self._lock:
+            h, self._h = self._h, None
+            if h is not None:
+                _k32.CloseHandle(h)  # KILL_ON_JOB_CLOSE: leftover pwsh/ssh children die here
 
 
 # ------------------------------------------------------------------------------- bounded payloads
@@ -226,6 +232,11 @@ def truncate_json_payload(payload: dict[str, Any], max_bytes: int,
     report = payload.get("report") if isinstance(payload.get("report"), dict) else {}
     jobs = report.get("server_jobs") if isinstance(report.get("server_jobs"), list) else []
     fallback: dict[str, Any] = {**keep, "truncated": True}
+    res_info = payload.get("resolution")
+    if isinstance(res_info, dict) and "resolution" not in fallback:
+        fallback["resolution"] = {
+            k: (_cut(v, 120) if isinstance(v, str) else v) for k, v in res_info.items()
+        }
     if report.get("outcome"):
         fallback["report_outcome"] = _cut(str(report["outcome"]), 20)
     if payload.get("launch_commands"):
@@ -239,7 +250,7 @@ def truncate_json_payload(payload: dict[str, Any], max_bytes: int,
         fallback["summary_preview"] = _cut(preview, budget) if budget else ""
         if utf8_size(fallback) <= max_bytes:
             return fallback
-    for optional in ("summary_preview", "server_job_ids", "job_dir"):
+    for optional in ("summary_preview", "server_job_ids", "resolution", "job_dir"):
         fallback.pop(optional, None)
         if utf8_size(fallback) <= max_bytes:
             return fallback

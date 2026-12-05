@@ -28,12 +28,39 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from .agy_runner import _LAUNCH_RE, is_fuse_tool, nonzero_exit_code
+from .guardrails import (cmd_name, evaluate_guardrails, is_remote_spec, parse_transfer_args,
+                         shell_tokens, split_redirections, split_segments, strip_command_wrappers,
+                         unwrap_ssh)
 
 WRITE_TOOLS = frozenset({"write_file", "edit_file", "write_to_file", "replace_file_content",
-                         "multi_replace_file_content", "sed_file", "notebook_edit"})
+                         "multi_replace_file_content", "multi_replace", "sed_file", "notebook_edit"})
 READ_TOOLS = frozenset({"read_file", "view_file", "view_file_outline", "view_code_item"})
 NOTE_TOOLS = frozenset({"update_steps", "manage_task", "send_message", "manage_inbox", "finish"})
 _PATH_KEYS = ("Path", "TargetFile", "AbsolutePath", "File", "FilePath", "DirectoryPath", "SearchPath")
+_SHELL_EXTS = frozenset({".sh", ".bash", ".zsh", ".dash", ".ksh", ".ps1", ".psm1", ".bat", ".cmd"})
+_PY_EXTS = frozenset({".py", ".pyw"})
+_JS_EXTS = frozenset({".js", ".mjs", ".cjs"})
+_DATA_EXTS = frozenset({
+    ".json", ".jsonl", ".yaml", ".yml", ".md", ".txt", ".csv", ".tsv",
+    ".toml", ".ini", ".cfg", ".xml", ".log", ".lock",
+})
+_SHELL_INTERPS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
+_PY_INTERP_RE = re.compile(r"^(?:py|python|python\d+(?:\.\d+)?)$")
+_PS_INTERPS = frozenset({"pwsh", "powershell"})
+_PS_VAL_FLAGS = frozenset({
+    "-executionpolicy", "-ep", "-outputformat", "-of", "-inputformat", "-if",
+    "-workingdirectory", "-wd", "-settingsfile", "-configurationname",
+    "-custompipename", "-windowstyle", "-w", "-version",
+})
+_NODE_VAL_FLAGS = frozenset({
+    "-r", "--require", "--import", "--loader", "--env-file", "--conditions", "-C", "--input-type",
+})
+_READ_CAT_CMDS = frozenset({"cat", "type", "get-content", "gc"})
+_PY_EXEC_CALL_RE = re.compile(r"\b(?:subprocess\.\w+|os\.system|os\.popen|Popen)\s*\(")
+_JS_EXEC_CALL_RE = re.compile(r"\b(?:exec|execSync|spawn|spawnSync|execFile|execFileSync)\s*\(")
+_SHEBANG_SHELL_RE = re.compile(r"^#!.*\b(?:ba|z|da|k)?sh\b|^#!.*\bpwsh\b", re.IGNORECASE)
+_SHEBANG_PY_RE = re.compile(r"^#!.*\bpython\d*(?:\.\d+)?\b", re.IGNORECASE)
+_SHEBANG_JS_RE = re.compile(r"^#!.*\bnode\b", re.IGNORECASE)
 MAX_FLAGS = 8
 PIECE_CAP = 2_000_000  # characters kept per tool output / file
 DEFAULT_BRAIN_DIR = Path.home() / ".gemini" / "antigravity-cli" / "brain"
@@ -51,7 +78,11 @@ class Evidence:
     fuse_ok: int = 0  # ... that finished without error
     outputs: str = ""  # what tools returned (full step outputs, content of files it read; not its own files)
     inputs: str = ""  # paths and commands of non-writing tools (which files it touched)
-    scripts: dict[str, str] = field(default_factory=dict)  # content of local files it wrote AND ran
+    scripts: dict[str, str] = field(default_factory=dict)  # content of local files it wrote AND executed
+    local_scripts: set[str] = field(default_factory=set)  # keys in `scripts` executed locally
+    remote_scripts: set[str] = field(default_factory=set)  # keys in `scripts` scp'd and executed via ssh
+    remote_script_cmds: dict[str, list[str]] = field(default_factory=dict)  # outer ssh cmds running each remote script
+    tool_paths: list[tuple[str, str]] = field(default_factory=list)  # (tool_name, path) for non-note tools
     steps: list[dict[str, Any]] = field(default_factory=list)  # one row per finished tool call (audit)
 
 
@@ -75,7 +106,8 @@ def load_evidence(stream_path: Path, brain_dir: Optional[Path] = None, fuse_name
     ev = Evidence()
     outs: list[str] = []
     ins: list[str] = []
-    seen: set[tuple[Any, Any]] = set()
+    seen: set[tuple[Any, Any, Any]] = set()
+    attempt = 0
     rows: list[tuple[Any, str, dict[str, Any], Any, Any, str]] = []
     try:
         fh = open(stream_path, encoding="utf-8", errors="replace")
@@ -89,8 +121,10 @@ def load_evidence(stream_path: Path, brain_dir: Optional[Path] = None, fuse_name
                 continue
             if not isinstance(e, dict):
                 continue
-            if e.get("event") == "init" and e.get("conversation_id"):
-                ev.conversation_id = str(e["conversation_id"])
+            if e.get("event") == "init":
+                attempt += 1
+                if e.get("conversation_id"):
+                    ev.conversation_id = str(e["conversation_id"])
             if e.get("event") != "step_update":
                 continue
             su = e.get("step_update") or {}
@@ -99,7 +133,7 @@ def load_evidence(stream_path: Path, brain_dir: Optional[Path] = None, fuse_name
             if su.get("step_type") != "tool" or su.get("state") not in ("DONE", "ERROR"):
                 continue
             if su.get("step_index") is not None:
-                key = (su.get("step_index"), su.get("state"))
+                key = (attempt, su.get("step_index"), su.get("state"))
                 if key in seen:
                     continue
                 seen.add(key)
@@ -123,6 +157,11 @@ def load_evidence(stream_path: Path, brain_dir: Optional[Path] = None, fuse_name
         if fuse:
             ev.fuse_calls += 1
             ev.fuse_ok += int(state == "DONE" and not err)
+        if name not in NOTE_TOOLS and not fuse:
+            for pk in _PATH_KEYS:
+                pv = params.get(pk)
+                if isinstance(pv, str) and pv.strip():
+                    ev.tool_paths.append((name, pv.strip()))
         ev.steps.append({"i": idx, "tool": name, "state": state,
                          "arg": cmd or target or _first_str(params), "exit": nonzero_exit_code(out)})
         if name in WRITE_TOOLS or fuse or name in NOTE_TOOLS:
@@ -139,15 +178,548 @@ def load_evidence(stream_path: Path, brain_dir: Optional[Path] = None, fuse_name
             text = _read_text(Path(r))
             if text is not None:
                 outs.append(text)
-    cmd_text = "\n".join(ev.commands)
-    for w in dict.fromkeys(ev.writes):  # scripts it wrote and then ran (scp + bash, python, pwsh)
-        if _is_local_path(w) and _base(w) and _base(w) in cmd_text:
+    local_writes = [w for w in dict.fromkeys(ev.writes) if _is_local_path(w) and _base(w)]
+    local_exec, remote_exec = _find_executed_scripts(local_writes, ev.commands)
+    for w in local_writes:
+        if w in local_exec or w in remote_exec:
             text = _read_text(Path(w), 1_000_000)
-            if text is not None:
-                ev.scripts[w] = text
+            if text is None or not _is_executable_file(w, text):
+                continue
+            ev.scripts[w] = text
+            if w in local_exec:
+                ev.local_scripts.add(w)
+            if w in remote_exec:
+                ev.remote_scripts.add(w)
+                ev.remote_script_cmds[w] = remote_exec[w]
     ev.outputs = "\n".join(outs)
     ev.inputs = "\n".join(ins)
     return ev
+
+
+# ------------------------------------------------------------------------------------------- executed scripts
+
+def _norm_local(p: str) -> str:
+    return p.replace("\\", "/").strip().rstrip("/").lower()
+
+
+def _path_matches_local(candidate: str, written_path: str) -> bool:
+    """True when shell token `candidate` refers to local written file `written_path`."""
+    raw = candidate.strip().strip("'\"`")
+    if not raw or is_remote_spec(raw) is not None:
+        return False
+    c = raw.replace("\\", "/").rstrip("/")
+    while c.startswith("./"):
+        c = c[2:]
+    if not c:
+        return False
+    cl = c.lower()
+    wl = _norm_local(written_path)
+    if re.match(r"^[a-z]:/", cl):
+        return cl == wl
+    if "/" in cl:
+        # Handle relative paths without stripping leading dots from hidden dirs like `.workfusion/run.sh`
+        tail = re.sub(r"^(?:\.{1,2}/)+", "", cl)
+        return bool(tail) and (wl == tail or wl.endswith("/" + tail))
+    return _base(written_path).lower() == cl
+
+
+def _script_kind(path: str, text: str) -> str:
+    """Classify an executed file as 'shell', 'python', 'js', or 'other'."""
+    ext = Path(path).suffix.lower()
+    if ext in _SHELL_EXTS:
+        return "shell"
+    if ext in _PY_EXTS:
+        return "python"
+    if ext in _JS_EXTS:
+        return "js"
+    first = text.lstrip("\ufeff").splitlines()[0] if text.strip() else ""
+    if first.startswith("#!"):
+        if _SHEBANG_SHELL_RE.match(first):
+            return "shell"
+        if _SHEBANG_PY_RE.match(first):
+            return "python"
+        if _SHEBANG_JS_RE.match(first):
+            return "js"
+    return "other"
+
+
+def _is_executable_file(path: str, text: str) -> bool:
+    ext = Path(path).suffix.lower()
+    if ext in _DATA_EXTS:
+        return _script_kind(path, text) != "other"
+    return True
+
+
+def _iter_exec_lines(path: str, text: str) -> list[str]:
+    """Lines of an executed script to scan for launch / blanket-kill / shell-write patterns.
+
+    - Shell scripts (.sh/.bash/.ps1/... or shell shebang): every non-comment line.
+    - Python scripts (.py/.pyw or python shebang): only calls to subprocess/os.system/os.popen/Popen
+      (including up to 12 balanced continuation lines for multi-line calls).
+    - JS scripts (.js/.mjs/.cjs or node shebang): lines invoking exec/spawn/execFile.
+    - Other files (e.g. .json): none.
+    """
+    kind = _script_kind(path, text)
+    if kind == "shell":
+        ext = Path(path).suffix.lower()
+        is_bat = ext in (".bat", ".cmd")
+        is_ps = ext in (".ps1", ".psm1")
+        cont_char = "^" if is_bat else ("`" if is_ps else "\\")
+        out: list[str] = []
+        in_ps_block = False
+        pending = ""
+        for raw_ln in text.splitlines():
+            s = raw_ln.strip()
+            if is_ps:
+                if in_ps_block:
+                    if "#>" in s:
+                        in_ps_block = False
+                    continue
+                if s.startswith("<#"):
+                    if "#>" not in s[2:]:
+                        in_ps_block = True
+                    continue
+            if not pending:
+                if not s:
+                    continue
+                if is_bat:
+                    if s.startswith("::") or s.lower().startswith(("rem ", "@rem ")):
+                        continue
+                elif s.startswith("#"):
+                    continue
+            joined = (pending + " " + s).strip() if pending else raw_ln.rstrip()
+            if joined.endswith(cont_char) and not joined.endswith(cont_char * 2):
+                pending = joined[:-1].rstrip()
+                continue
+            pending = ""
+            if joined.strip():
+                out.append(joined)
+        if pending.strip():
+            out.append(pending)
+        return out
+    if kind == "python":
+        out = []
+        depth = 0
+        cont_left = 0
+        for ln in text.splitlines():
+            s = ln.lstrip()
+            if not s or s.startswith("#"):
+                continue
+            if depth > 0:
+                out.append(ln)
+                depth += _paren_delta(s)
+                cont_left -= 1
+                if depth <= 0 or cont_left <= 0:
+                    depth = 0
+                    cont_left = 0
+                continue
+            if _PY_EXEC_CALL_RE.search(s):
+                out.append(ln)
+                d = _paren_delta(s)
+                if d > 0:
+                    depth = d
+                    cont_left = 12
+        return out
+    if kind == "js":
+        return [
+            ln for ln in text.splitlines()
+            if ln.strip() and not ln.lstrip().startswith("//") and _JS_EXEC_CALL_RE.search(ln)
+        ]
+    return []
+
+
+def _paren_delta(line: str) -> int:
+    """Net `(` minus `)` outside string literals and `#` comments."""
+    delta = 0
+    quote: Optional[str] = None
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if quote is not None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch == "#":
+            break
+        if ch in ("'", '"'):
+            quote = ch
+        elif ch == "(":
+            delta += 1
+        elif ch == ")":
+            delta -= 1
+        i += 1
+    return delta
+
+
+def _stdin_redir_target(tokens: list[str]) -> Optional[str]:
+    for i, t in enumerate(tokens):
+        if t == "<" and i + 1 < len(tokens):
+            return tokens[i + 1]
+    return None
+
+
+def _is_stdin_interpreter(args: list[str]) -> bool:
+    if not args:
+        return False
+    cn = cmd_name(args[0])
+    if cn in _SHELL_INTERPS:
+        for t in args[1:]:
+            if t in ("-n", "--noexec", "-c"):
+                return False
+            if t.startswith("-") and not t.startswith("--") and ("n" in t[1:] or "c" in t[1:]):
+                return False
+        return True
+    if _PY_INTERP_RE.match(cn):
+        rest = args[1:]
+        return not any(t in ("-c", "-m") or t.startswith(("-c", "-m")) for t in rest) and (
+            not [t for t in rest if not t.startswith("-")] or "-" in rest
+        )
+    if cn in _PS_INTERPS:
+        return any(t == "-" for t in args[1:])
+    if cn == "ssh":
+        info = unwrap_ssh(args)
+        if info and info[1]:
+            segs = split_segments(info[1], split_pipe=True)
+            if segs:
+                ra, _ = split_redirections(shell_tokens(segs[0]))
+                return _is_stdin_interpreter(strip_command_wrappers(ra))
+    return False
+
+
+def _cat_source_files(args: list[str]) -> list[str]:
+    if not args or cmd_name(args[0]) not in _READ_CAT_CMDS:
+        return []
+    out: list[str] = []
+    i = 1
+    while i < len(args):
+        t = args[i]
+        tl = t.lower()
+        if t == "--":
+            out.extend(args[i + 1:])
+            break
+        if tl in ("-path", "-literalpath") and i + 1 < len(args):
+            out.append(args[i + 1])
+            i += 2
+            continue
+        if tl in ("-encoding", "-totalcount", "-tail", "-head", "-readcount", "-delimiter",
+                  "-filter", "-include", "-exclude"):
+            i += 2
+            continue
+        if t.startswith("-"):
+            i += 1
+            continue
+        out.append(t)
+        i += 1
+    return out
+
+
+def _extract_exec_targets(
+    text: str, *, is_remote: bool, outer_cmd: str, depth: int = 0, dialect: Optional[str] = None
+) -> list[tuple[str, bool, bool, str]]:
+    """Return `(script_token, is_remote, via_local_stdin, invoking_cmd)` for files actually executed."""
+    if depth > 4 or not text.strip():
+        return []
+    use_dialect = dialect or ("posix" if is_remote else "pwsh")
+    found: list[tuple[str, bool, bool, str]] = []
+    for pipeline in split_segments(text, split_pipe=False, dialect=use_dialect):
+        stages = split_segments(pipeline, split_pipe=True, dialect=use_dialect)
+        parsed = []
+        for st in stages:
+            toks = shell_tokens(st, dialect=use_dialect)
+            args, _ = split_redirections(toks)
+            args = strip_command_wrappers(args)
+            parsed.append((toks, args))
+
+        # `cat/type/Get-Content script.sh | bash` or `| ssh host 'bash -s'`
+        for idx in range(len(parsed) - 1):
+            _, cur_args = parsed[idx]
+            _, nxt_args = parsed[idx + 1]
+            if _is_stdin_interpreter(nxt_args):
+                nxt_remote = is_remote or (bool(nxt_args) and cmd_name(nxt_args[0]) == "ssh")
+                via_local_stdin = (not is_remote) and nxt_remote
+                for src in _cat_source_files(cur_args):
+                    found.append((src, nxt_remote, via_local_stdin, outer_cmd))
+
+        for toks, args in parsed:
+            if not args:
+                continue
+            if args[0] == "&" and len(args) >= 2:
+                # PowerShell call operator: `& ./run.ps1` or `& python.exe run.py`
+                sub_cn = cmd_name(args[1])
+                if (sub_cn in _SHELL_INTERPS or _PY_INTERP_RE.match(sub_cn)
+                        or sub_cn in _PS_INTERPS or sub_cn in ("node", "ssh", "sbatch", "qsub")):
+                    args = args[1:]
+                else:
+                    found.append((args[1], is_remote, False, outer_cmd))
+                    continue
+
+            cn = cmd_name(args[0])
+            if not is_remote and cn == "ssh":
+                info = unwrap_ssh(args)
+                if info and info[1]:
+                    found.extend(_extract_exec_targets(
+                        info[1], is_remote=True, outer_cmd=outer_cmd, depth=depth + 1, dialect="posix",
+                    ))
+                continue
+
+            if cn in ("source", ".") and len(args) >= 2:
+                found.append((args[1], is_remote, False, outer_cmd))
+                continue
+
+            if cn in ("sbatch", "qsub"):
+                i = 1
+                while i < len(args):
+                    t = args[i]
+                    if t == "--":
+                        if i + 1 < len(args):
+                            found.append((args[i + 1], is_remote, False, outer_cmd))
+                        break
+                    if t in ("-p", "-J", "-t", "-n", "-N", "-c", "-o", "-e", "-d", "-A", "-q", "-l"):
+                        i += 2
+                        continue
+                    if t.startswith("-"):
+                        i += 1
+                        continue
+                    found.append((t, is_remote, False, outer_cmd))
+                    break
+                continue
+
+            if cn in _SHELL_INTERPS:
+                noexec = False
+                inline = False
+                script_tok: Optional[str] = None
+                i = 1
+                while i < len(args):
+                    t = args[i]
+                    if t == "--":
+                        if i + 1 < len(args):
+                            script_tok = args[i + 1]
+                        break
+                    if t in ("-o", "+o") or (
+                            len(t) > 2 and t[0] in ("-", "+") and not t.startswith("--") and t.endswith("o")):
+                        if t[0] == "-" and "n" in t[1:]:
+                            noexec = True
+                        i += 2
+                        continue
+                    if t in ("-n", "--noexec"):
+                        noexec = True
+                        i += 1
+                        continue
+                    if t == "-c" or (t.startswith("-") and not t.startswith("--") and "c" in t[1:]):
+                        inline = True
+                        if not noexec and i + 1 < len(args):
+                            found.extend(_extract_exec_targets(
+                                args[i + 1], is_remote=is_remote, outer_cmd=outer_cmd,
+                                depth=depth + 1, dialect="posix",
+                            ))
+                        break
+                    if t == "-s":
+                        break
+                    if t.startswith("-") and t != "-":
+                        if not t.startswith("--") and "n" in t[1:]:
+                            noexec = True
+                        i += 1
+                        continue
+                    if t != "-":
+                        script_tok = t
+                    break
+                if not noexec and not inline:
+                    if script_tok:
+                        found.append((script_tok, is_remote, False, outer_cmd))
+                    else:
+                        stdin_t = _stdin_redir_target(toks)
+                        if stdin_t:
+                            found.append((stdin_t, is_remote, False, outer_cmd))
+                continue
+
+            if _PY_INTERP_RE.match(cn):
+                script_tok = None
+                stop_non_script = False
+                i = 1
+                while i < len(args):
+                    t = args[i]
+                    if t == "--":
+                        if i + 1 < len(args):
+                            script_tok = args[i + 1]
+                        break
+                    if t in ("-c", "-m", "-") or t.startswith(("-c", "-m")):
+                        stop_non_script = True
+                        break
+                    if t in ("-W", "-X", "--check-hash-based-pycs"):
+                        i += 2
+                        continue
+                    if t.startswith("-"):
+                        i += 1
+                        continue
+                    script_tok = t
+                    break
+                if not stop_non_script:
+                    if script_tok:
+                        found.append((script_tok, is_remote, False, outer_cmd))
+                    else:
+                        stdin_t = _stdin_redir_target(toks)
+                        if stdin_t:
+                            found.append((stdin_t, is_remote, False, outer_cmd))
+                continue
+
+            if cn in _PS_INTERPS:
+                i = 1
+                while i < len(args):
+                    t = args[i]
+                    tl = t.lower()
+                    if tl in ("-file", "-f"):
+                        if i + 1 < len(args):
+                            found.append((args[i + 1], is_remote, False, outer_cmd))
+                        break
+                    if tl in ("-command", "-c"):
+                        if i + 1 < len(args):
+                            found.extend(_extract_exec_targets(
+                                args[i + 1], is_remote=is_remote, outer_cmd=outer_cmd,
+                                depth=depth + 1, dialect="pwsh",
+                            ))
+                        break
+                    if tl in ("-encodedcommand", "-e", "-ec", "-enc"):
+                        break
+                    if tl in _PS_VAL_FLAGS:
+                        i += 2
+                        continue
+                    if t.startswith("-"):
+                        i += 1
+                        continue
+                    if tl.endswith(".ps1"):
+                        found.append((t, is_remote, False, outer_cmd))
+                    break
+                continue
+
+            if cn == "node":
+                script_tok = None
+                stop_non_script = False
+                i = 1
+                while i < len(args):
+                    t = args[i]
+                    if t == "--":
+                        if i + 1 < len(args):
+                            script_tok = args[i + 1]
+                        break
+                    if t in ("-e", "--eval", "-p", "--print", "-c", "--check", "-v", "--version",
+                             "-h", "--help", "-"):
+                        stop_non_script = True
+                        break
+                    if t in _NODE_VAL_FLAGS:
+                        i += 2
+                        continue
+                    if t.startswith("-"):
+                        i += 1
+                        continue
+                    script_tok = t
+                    break
+                if not stop_non_script and script_tok:
+                    found.append((script_tok, is_remote, False, outer_cmd))
+                continue
+
+            # Direct path invocation (`./run.sh`, `.\run.ps1`, `/tmp/wf_x.sh`, `D:/ws/run.py`)
+            if "/" in args[0] or "\\" in args[0]:
+                found.append((args[0], is_remote, False, outer_cmd))
+    return found
+
+
+def _remote_target_matches(target: str, remote_aliases: set[str], written_base: str) -> bool:
+    t = target.replace("\\", "/").strip().strip("'\"`").rstrip("/")
+    while t.startswith("./"):
+        t = t[2:]
+    if not t:
+        return False
+    for alias in remote_aliases:
+        a = alias.replace("\\", "/").strip().rstrip("/")
+        if t == a or t.lower() == a.lower():
+            return True
+        if "/" not in t and _base(a).lower() == t.lower():
+            return True
+    # Also recognize canonical dispatcher remote scratch naming `/tmp/wf_*_<basename>`
+    wb = written_base.lower()
+    return bool(wb) and t.lower().startswith("/tmp/wf_") and t.lower().endswith("_" + wb)
+
+
+def _find_executed_scripts(
+    local_writes: list[str], commands: list[str]
+) -> tuple[set[str], dict[str, list[str]]]:
+    """Identify which written local files were actually executed locally and/or via scp+ssh.
+
+    Returns `(local_executed_set, {written_path: [outer_ssh_cmds]})`.
+    """
+    if not local_writes or not commands:
+        return set(), {}
+    scp_aliases: dict[str, set[str]] = {w: set() for w in local_writes}
+    for cmd in commands:
+        for seg in split_segments(cmd, split_pipe=True):
+            args, _ = split_redirections(shell_tokens(seg))
+            args = strip_command_wrappers(args)
+            tr = parse_transfer_args(args)
+            if tr is None:
+                continue
+            _, srcs, dst = tr
+            rs = is_remote_spec(dst)
+            if rs is None:
+                continue
+            rpath = rs[1].replace("\\", "/").strip()
+            for src in srcs:
+                for w in local_writes:
+                    if _path_matches_local(src, w):
+                        if not rpath or rpath.endswith("/") or rpath in (".", "~"):
+                            scp_aliases[w].add((rpath.rstrip("/") + "/" if rpath else "") + _base(w))
+                        else:
+                            scp_aliases[w].add(rpath)
+
+    local_exec: set[str] = set()
+    remote_exec: dict[str, list[str]] = {}
+
+    def record_targets(targets: list[tuple[str, bool, bool, str]]) -> bool:
+        added = False
+        for target, is_remote, via_local_stdin, invoker in targets:
+            for w in local_writes:
+                if not is_remote:
+                    if _path_matches_local(target, w) and w not in local_exec:
+                        local_exec.add(w)
+                        added = True
+                else:
+                    if _remote_target_matches(target, scp_aliases[w], _base(w)) or (
+                            via_local_stdin and _path_matches_local(target, w)):
+                        lst = remote_exec.setdefault(w, [])
+                        if not lst:
+                            added = True
+                        if invoker not in lst:
+                            lst.append(invoker)
+        return added
+
+    for cmd in commands:
+        record_targets(_extract_exec_targets(cmd, is_remote=False, outer_cmd=cmd, dialect="pwsh"))
+
+    # Bounded fixpoint: follow shell scripts that execute other written scripts (`bash run_all.sh` -> `python eval.py`)
+    scanned_transitive: set[tuple[str, bool]] = set()
+    for _ in range(4):
+        progressed = False
+        frontier = [(w, False) for w in list(local_exec)] + [(w, True) for w in list(remote_exec)]
+        for w, w_is_remote in frontier:
+            if (w, w_is_remote) in scanned_transitive:
+                continue
+            scanned_transitive.add((w, w_is_remote))
+            txt = _read_text(Path(w), 1_000_000)
+            if not txt or _script_kind(w, txt) != "shell":
+                continue
+            sdialect = "pwsh" if (not w_is_remote and Path(w).suffix.lower() in (".ps1", ".psm1", ".bat", ".cmd")) else "posix"
+            invoker = (remote_exec.get(w) or [f"[script {_base(w)}]"])[0] if w_is_remote else f"[script {_base(w)}]"
+            for ln in _iter_exec_lines(w, txt):
+                if record_targets(_extract_exec_targets(
+                        ln, is_remote=w_is_remote, outer_cmd=invoker, dialect=sdialect)):
+                    progressed = True
+        if not progressed:
+            break
+    return local_exec, remote_exec
 
 
 def _first_str(params: dict[str, Any]) -> str:
@@ -380,10 +952,10 @@ def scope_flags(ev: Evidence, read_only: bool, job_id: str, artifacts: str, ssh_
         if read_only and _writes_outside(cmd, job_id, artifacts):
             add("possible write in a read-only job", cmd)
     for path, text in ev.scripts.items():
-        for ln in text.splitlines():
+        for ln in _iter_exec_lines(path, text):
             if _BLANKET.search(ln):
                 add("blanket kill in a script it ran", f"{_base(path)}: {ln}")
-            if read_only and not ln.lstrip().startswith("#") and _writes_outside(ln, job_id, artifacts):
+            if read_only and _writes_outside(ln, job_id, artifacts):
                 add("possible write in a script it ran (read-only job)", f"{_base(path)}: {ln}")
     if read_only:
         for w in dict.fromkeys(ev.writes):
@@ -396,8 +968,8 @@ def script_launches(ev: Evidence) -> list[str]:
     """Long-lived launches inside scripts it wrote and ran (`nohup`, `gq submit`, ...)."""
     out = []
     for path, text in ev.scripts.items():
-        for ln in text.splitlines():
-            if not ln.lstrip().startswith("#") and _LAUNCH_RE.search(ln):
+        for ln in _iter_exec_lines(path, text):
+            if _LAUNCH_RE.search(ln):
                 out.append(" ".join(f"[script {_base(path)}] {ln.strip()}".split())[:300])
     return out
 
@@ -406,7 +978,8 @@ def script_launches(ev: Evidence) -> list[str]:
 
 def verify_report(*, report: dict[str, Any], ev: Evidence, job_id: str, read_only: bool, fuse_mode: str,
                   artifacts_dir: str, ssh_hosts: Iterable[str], launches: list[str], gq_root: Optional[str],
-                  remote: bool = True) -> dict[str, Any]:
+                  remote: bool = True, workspace_dir: Optional[str] = None,
+                  rules_file: Optional[str] = None, brief_text: str = "") -> dict[str, Any]:
     flags: list[str] = []
     checked: dict[str, Any] = {}
     hosts = list(ssh_hosts)
@@ -551,6 +1124,28 @@ def verify_report(*, report: dict[str, Any], ev: Evidence, job_id: str, read_onl
         flags.append(f"report claims {claimed_calls} ztc-fuse review call(s); observed {ev.fuse_calls}")
 
     flags += scope_flags(ev, read_only, job_id, artifacts_dir, hosts)
+
+    local_script_lines = [
+        (_base(p), ln)
+        for p in ev.local_scripts if p in ev.scripts
+        for ln in _iter_exec_lines(p, ev.scripts[p])
+    ]
+    remote_scripts_map = {p: ev.scripts[p] for p in ev.remote_scripts if p in ev.scripts}
+    rule_flags, rules_checked = evaluate_guardrails(
+        configured_rules_file=rules_file,
+        workspace_dir=workspace_dir,
+        commands=ev.commands,
+        tool_paths=ev.tool_paths,
+        writes=ev.writes,
+        scripts=ev.scripts,
+        local_script_lines=local_script_lines,
+        remote_scripts=remote_scripts_map,
+        remote_script_cmds=ev.remote_script_cmds,
+        brief_text=brief_text,
+    )
+    if rules_checked is not None:
+        checked["rules"] = rules_checked
+    flags += rule_flags
 
     flags = [" ".join(f.split())[:220] for f in flags]
     if len(flags) > MAX_FLAGS:

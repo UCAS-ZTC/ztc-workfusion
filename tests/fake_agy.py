@@ -2,10 +2,14 @@
 
 Behaviour is chosen by environment variables:
   FAKE_AGY_MODE      success | huge_output | plain_text | auth_error | quota_error | circuit_breaker |
-                     nonzero_loop | slow
+                     nonzero_loop | slow | stall_once | stall_always | mcp_slow | log_progress |
+                     log_bg_only | report_failed | report_blocked | clean_success
   FAKE_AGY_DELAY     seconds to sleep before the result (default 0.05; 'slow' sleeps 30)
   FAKE_AGY_PIDFILE   write own PID here (cancel tests)
+  FAKE_AGY_PIDS_LOG  append own PID (one per line) here (multi-attempt stall tests)
   FAKE_AGY_ARGV_LOG  append argv as one JSON line here
+  FAKE_AGY_VERSION   version string returned by `--version` (default '1.5.21-fake')
+  FAKE_AGY_VER_LOG   append a line here every time `--version` is called
   FAKE_AGY_HAS_FUSE  '1' -> `mcp list` shows ztc-fuse
   FAKE_AGY_FUSE_USED '1' -> report says ztc-fuse was used
 """
@@ -55,7 +59,10 @@ def _tool(conv: str, idx: int, cmd: str, *, error: str | None = None, exit_code:
 
 def main() -> int:
     if "--version" in sys.argv:
-        print("1.5.21-fake")
+        if os.environ.get("FAKE_AGY_VER_LOG"):
+            with open(os.environ["FAKE_AGY_VER_LOG"], "a", encoding="utf-8") as fh:
+                fh.write("version\n")
+        print(os.environ.get("FAKE_AGY_VERSION", "1.5.21-fake"))
         return 0
     if len(sys.argv) >= 3 and sys.argv[1] == "mcp" and sys.argv[2] == "list":
         print("ztc-fuse  stdio  enabled" if os.environ.get("FAKE_AGY_HAS_FUSE") == "1"
@@ -69,6 +76,9 @@ def main() -> int:
     if os.environ.get("FAKE_AGY_PIDFILE"):
         with open(os.environ["FAKE_AGY_PIDFILE"], "w", encoding="utf-8") as fh:
             fh.write(str(os.getpid()))
+    if os.environ.get("FAKE_AGY_PIDS_LOG"):
+        with open(os.environ["FAKE_AGY_PIDS_LOG"], "a", encoding="utf-8") as fh:
+            fh.write(f"{os.getpid()}\n")
     if os.environ.get("FAKE_AGY_ARGV_LOG"):
         with open(os.environ["FAKE_AGY_ARGV_LOG"], "a", encoding="utf-8") as fh:
             fh.write(json.dumps(sys.argv[1:], ensure_ascii=False) + "\n")
@@ -76,6 +86,7 @@ def main() -> int:
     mode = os.environ.get("FAKE_AGY_MODE", "success")
     delay = float(os.environ.get("FAKE_AGY_DELAY", "0.05"))
     model = _arg("--model", "gemini-4-neon-high")
+    log_file = _arg("--log-file", "")
     conv_in = _arg("--conversation", "")
     conv = conv_in or f"conv-{uuid.uuid4().hex[:8]}"
 
@@ -98,6 +109,51 @@ def main() -> int:
               tool_info={"name": "run_command", "parameters": {"CommandLine": "ssh gpu-host sleep 30"}})
         time.sleep(30.0)
         return 0
+    if mode == "stall_once" and not conv_in:
+        _tool(conv, 2, "ssh -o BatchMode=yes gpu-host '/opt/gq/bin/gq submit /tmp/wf_stall.json'")
+        _tool(conv, 3, "python check.py", error="transient error")
+        _step(conv, 4, "ACTIVE", "tool", tool_name="run_command",
+              tool_info={"name": "run_command", "parameters": {"CommandLine": "ssh gpu-host stuck_step"}})
+        time.sleep(60.0)
+        return 0
+    if mode == "stall_always":
+        _step(conv, 2, "ACTIVE", "tool", tool_name="run_command",
+              tool_info={"name": "run_command", "parameters": {"CommandLine": "ssh gpu-host eternal_hang"}})
+        time.sleep(60.0)
+        return 0
+    if mode == "mcp_slow":
+        mcp_params = {"ServerName": "ztc-fuse", "ToolName": "delegate", "Arguments": '{"prompt": "review"}'}
+        _step(conv, 10, "ACTIVE", "tool", tool_name="call_mcp_tool",
+              tool_info={"name": "call_mcp_tool", "parameters": mcp_params})
+        # Finish a parallel built-in tool while MCP stays ACTIVE to ensure MCP allowance is preserved.
+        _tool(conv, 11, "echo parallel_ok", output_text="parallel_ok")
+        time.sleep(delay)
+        _step(conv, 10, "DONE", "tool", tool_name="call_mcp_tool",
+              tool_info={"name": "call_mcp_tool", "parameters": mcp_params, "output": "1. ok"})
+    if mode == "log_progress" and log_file:
+        deadline = time.monotonic() + delay
+        n = 0
+        while time.monotonic() < deadline:
+            n += 1
+            with open(log_file, "a", encoding="utf-8") as lfh:
+                lfh.write(
+                    f"I1205 09:23:{n:02d}.000000 1 http_helpers.go:817] "
+                    f"URL: https://example.invalid/v1internal:streamGenerateContent?alt=sse Trace: 0x{n:x}\n"
+                )
+                lfh.flush()
+            time.sleep(0.35)
+    if mode == "log_bg_only" and not conv_in and log_file:
+        bg_lines = [
+            "I1205 09:24:01.000000 1 http_helpers.go:817] URL: https://example.invalid/v1internal:fetchAvailableModels\n",
+            "I1205 09:24:02.000000 1 http_helpers.go:817] URL: https://example.invalid/v1internal:loadCodeAssist\n",
+            "I1205 09:24:03.000000 1 auth.go:42] token refreshed\n",
+        ]
+        for i in range(200):
+            with open(log_file, "a", encoding="utf-8") as lfh:
+                lfh.write(bg_lines[i % len(bg_lines)])
+                lfh.flush()
+            time.sleep(0.3)
+        return 0
     if mode == "circuit_breaker":
         for i in range(2, 30):
             _tool(conv, i, "python train.py", error="CUDA OOM")
@@ -109,7 +165,8 @@ def main() -> int:
             time.sleep(0.01)
         return 0
 
-    time.sleep(delay)
+    if mode not in ("mcp_slow", "log_progress"):
+        time.sleep(delay)
     _tool(conv, 2, "ssh -o BatchMode=yes gpu-host 'gq top'")
     _tool(conv, 5, "ssh -o BatchMode=yes gpu-host 'cat /repo/log.json'", output_text='{"loss_end": 1.7}')
     if os.environ.get("FAKE_AGY_FUSE_USED") == "1":  # agy routes MCP tools through call_mcp_tool
@@ -121,11 +178,18 @@ def main() -> int:
     summary = f"Executed via {model} (resumed={bool(conv_in)})."
     if mode == "huge_output":
         summary = "X" * 8000
-    fuse_used = os.environ.get("FAKE_AGY_FUSE_USED") == "1"
+    fuse_used = os.environ.get("FAKE_AGY_FUSE_USED") == "1" or mode == "mcp_slow"
+    outcome = "success"
+    if mode == "report_failed":
+        outcome = "failed"
+    elif mode == "report_blocked":
+        outcome = "blocked"
+    changes = ([] if mode == "clean_success" else
+               [{"host": "gpu-host", "path": "/repo/train.py", "lines": "10-42", "what": "Updated loss"}])
     report = {
-        "outcome": "success",
+        "outcome": outcome,
         "summary": summary,
-        "changes": [{"host": "gpu-host", "path": "/repo/train.py", "lines": "10-42", "what": "Updated loss"}],
+        "changes": changes,
         "checks": [{"name": "smoke", "result": "pass"}],
         "numbers": [{"name": "loss_end", "value": "1.7", "source": "gpu-host:/repo/log.json"}],
         "fuse_review": {"used": fuse_used, "calls": 1 if fuse_used else 0,

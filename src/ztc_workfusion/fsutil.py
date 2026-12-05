@@ -40,6 +40,39 @@ def atomic_write_json(path: Path, data: Any) -> None:
     raise last_exc  # type: ignore[misc]
 
 
+def atomic_create_json_if_absent(path: Path, data: Any) -> bool:
+    """Atomically write JSON only if `path` does not exist yet. Returns True if created, False if present."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=1)
+    try:
+        last_exc: Optional[BaseException] = None
+        for _ in range(60):
+            try:
+                os.link(tmp, path)
+                return True
+            except FileExistsError:
+                return False
+            except PermissionError as exc:
+                last_exc = exc
+                time.sleep(0.05)
+            except OSError:
+                # Filesystems without hard-link support (e.g. FAT32/exFAT): exclusive create fallback
+                try:
+                    with open(path, "x", encoding="utf-8", newline="\n") as dst_fh:
+                        json.dump(data, dst_fh, ensure_ascii=False, indent=1)
+                    return True
+                except FileExistsError:
+                    return False
+        raise last_exc  # type: ignore[misc]
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
 def read_json(path: Path, default: Any = None) -> Any:
     """Read JSON, retrying briefly on partial/locked files; return default if missing or unreadable."""
     for _ in range(20):

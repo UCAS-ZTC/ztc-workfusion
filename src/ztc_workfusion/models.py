@@ -12,7 +12,8 @@ class JobStatus(str, Enum):
     CIRCUIT_BROKEN = "CIRCUIT_BROKEN"  # tool-call cap or consecutive-failure cap hit; agy killed
     AUTH_REQUIRED = "AUTH_REQUIRED"  # agy sign-in expired: user must run interactive `agy`
     QUOTA_EXCEEDED = "QUOTA_EXCEEDED"  # Gemini quota / rate limit
-    TIMEOUT = "TIMEOUT"  # wall-clock limit hit
+    TIMEOUT = "TIMEOUT"  # legacy: wall-clock limit hit (kept so old job records load and display)
+    STALLED = "STALLED"  # stopped after no progress past stall limit and auto-resumes exhausted
     CANCELLED = "CANCELLED"
     FAILED = "FAILED"
 

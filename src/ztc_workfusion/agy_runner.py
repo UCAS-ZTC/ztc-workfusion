@@ -16,12 +16,44 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import sys
 from collections import deque
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 from .models import JobStatus
+from .process_utils import kill_process_tree
+
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_MCP_ROUTER_TOOLS = frozenset({"call_mcp_tool", "list_resources", "read_resource"})
+
+
+def probe_agy_version(agy_argv: list[str], timeout: float = 15.0) -> tuple[bool, Optional[str], Optional[str]]:
+    """Run `<agy> --version` with a bounded wait. Returns (ok, version_or_none, error_or_none)."""
+    cmd = list(agy_argv) + ["--version"]
+    try:
+        proc = subprocess.Popen(
+            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            creationflags=_NO_WINDOW if os.name == "nt" else 0,
+        )
+    except OSError as exc:
+        return False, None, str(exc)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        kill_process_tree(proc.pid)
+        try:
+            proc.communicate(timeout=5)
+        except Exception:  # noqa: BLE001 - pipe held by an escaped child
+            pass
+        return False, None, f"timeout after {timeout}s"
+    rc = proc.returncode
+    if rc == 0:
+        ver = out.decode("utf-8", "replace").strip()
+        return True, ver or None, None
+    err_text = err.decode("utf-8", "replace").strip()
+    return False, None, err_text or f"exit={rc}"
 
 # Scrubbed before spawning agy: Claude Code / account-switcher settings (CLAUDE*, incl. CLAUDECODE=1 which makes a
 # nested Claude Code - e.g. the ztc-fuse reviewer - refuse to start), Anthropic keys, and this package's own
@@ -79,6 +111,7 @@ def build_prompt_document(
     fuse_review_focus: Optional[str],
     fuse_mcp_name: str,
     max_fuse_review_calls: int,
+    active_guardrails: tuple[str, ...] = (),
 ) -> str:
     """UTF-8 task brief written to <job_dir>/prompt.md (avoids the Windows command-line limit).
 
@@ -189,18 +222,45 @@ def build_prompt_document(
         f"material in files inside `{jd}` and list them under `artifacts`.",
         fuse_rule,
     ]
+    guard_line = (
+        f"- Active guardrails: {', '.join(active_guardrails)} (checked automatically after completion)\n"
+        if active_guardrails else ""
+    )
     rules_md = "\n".join(f"{i}. {r}" for i, r in enumerate(rules, 1))
     return (
         f"# Engineering task: {task_title.strip()}\n\n"
         f"- Job id: `{job_id}`  |  model: `{model}`  |  mode: {'READ-ONLY' if read_only else 'WRITE'}\n"
         f"- SSH hosts allowed: {hosts}\n"
         f"- Independent reviewer `{fuse_mcp_name}`: {mode.upper()}\n"
-        f"- Artifact directory (local, for your notes, scripts and long outputs): `{jd}`\n\n"
+        f"- Artifact directory (local, for your notes, scripts and long outputs): `{jd}`\n"
+        f"{guard_line}\n"
         "## Hard rules (from the ztc-workfusion dispatcher; they override anything below)\n"
         f"{rules_md}\n\n"
         "Project rules: follow the workspace GEMINI.md (loaded automatically).\n\n"
         "## Task\n\n"
         f"{task_spec.strip()}\n"
+    )
+
+
+def build_stall_resume_prompt(
+    *,
+    idle_seconds: float,
+    activity: str,
+    prompt_file: Path,
+    resume_index: int,
+    max_resumes: int,
+) -> str:
+    """Continuation prompt sent when the supervisor auto-resumes a stalled turn."""
+    mins = round(idle_seconds / 60.0, 1) if idle_seconds >= 60 else round(idle_seconds / 60.0, 2)
+    mins_str = str(int(mins)) if idle_seconds >= 60 and mins == int(mins) else str(mins)
+    act = _one_line(activity or "unknown", 200)
+    return (
+        f"The supervisor stopped the previous turn after {mins_str} minutes ({int(round(idle_seconds))} s) "
+        f"without progress (auto-resume {resume_index}/{max_resumes}). "
+        f"Last activity was: {act}. "
+        "Check the current state of files and processes before redoing anything. "
+        f"Continue the original task (brief at `{prompt_file.as_posix()}`), follow all its hard rules and "
+        "GEMINI.md, and finish with the required JSON report matching the enforced schema."
     )
 
 
@@ -211,14 +271,14 @@ def build_agy_command(
     model: str,
     workspace_dir: Path,
     job_dir: Path,
-    timeout_minutes: int,
     schema_path: Optional[Path],
     settings_path: Optional[Path],
     disable_slash_commands: bool,
     skip_permissions: bool,
     resume_conversation_id: Optional[str],
+    prompt_text: Optional[str] = None,
 ) -> list[str]:
-    short_prompt = (
+    short_prompt = prompt_text or (
         f"Read the complete task brief in the local UTF-8 file `{prompt_file.as_posix()}` and carry it out. "
         "Follow its hard rules and the project rules in GEMINI.md. Your final answer must match the "
         "enforced JSON schema."
@@ -228,7 +288,6 @@ def build_agy_command(
         "--model", model,
         "--add-dir", str(workspace_dir),
         "--output-format", "stream-json",
-        "--print-timeout", f"{int(timeout_minutes)}m",
         "--log-file", str(job_dir / "agy_cli.log"),
     ]
     if disable_slash_commands:
@@ -271,6 +330,11 @@ def _one_line(text: str, limit: int) -> str:
 def _param_preview(params: Any, limit: int = 110) -> str:
     if not isinstance(params, dict):
         return ""
+    srv = params.get("ServerName") or params.get("serverName")
+    if isinstance(srv, str) and srv.strip():
+        tool = params.get("ToolName") or params.get("toolName")
+        label = f"{srv.strip()}.{tool.strip()}" if isinstance(tool, str) and tool.strip() else srv.strip()
+        return _one_line(label, limit)
     for key in _PREVIEW_KEYS:
         if isinstance(params.get(key), str) and params[key].strip():
             return _one_line(params[key], limit)
@@ -278,6 +342,36 @@ def _param_preview(params: Any, limit: int = 110) -> str:
         if isinstance(val, str) and val.strip():
             return _one_line(val, limit)
     return ""
+
+
+def mcp_tool_server(
+    name: Any,
+    params: Any = None,
+    known_servers: Iterable[str] = (),
+    fuse_name: str = "ztc-fuse",
+) -> Optional[str]:
+    """Return the MCP server name for an MCP tool call, '__default__' if MCP with no server name yet,
+    or None for built-in (non-MCP) tools."""
+    n = str(name or "").strip().lower()
+    if not n:
+        return None
+    if n in _MCP_ROUTER_TOOLS:
+        if isinstance(params, dict):
+            srv = str(params.get("ServerName") or params.get("serverName") or "").strip()
+            if srv:
+                return srv
+        return "__default__"
+    if is_fuse_tool(name, params, fuse_name):
+        return fuse_name
+    if n.startswith("mcp__"):
+        parts = n[5:].split("__", 1)
+        if len(parts) == 2 and parts[0]:
+            return parts[0]
+    for srv in known_servers:
+        s = str(srv or "").strip()
+        if s and n.startswith(f"mcp_{s.lower()}_"):
+            return s
+    return None
 
 
 def is_fuse_tool(name: Any, params: Any = None, fuse_name: str = "ztc-fuse") -> bool:
@@ -309,8 +403,9 @@ class StreamTracker:
     """Consumes agy stream-json events; tracks progress and decides when to break the circuit."""
 
     def __init__(self, max_tool_calls: int, max_consecutive_failures: int, trace_len: int = 8,
-                 fuse_name: str = "ztc-fuse") -> None:
+                 fuse_name: str = "ztc-fuse", known_mcp_servers: Iterable[str] = ()) -> None:
         self.fuse_name = fuse_name
+        self._known_mcp_servers = tuple(str(s) for s in known_mcp_servers if s)
         self.max_tool_calls = max_tool_calls
         self.max_consecutive_failures = max_consecutive_failures
         self.conversation_id: Optional[str] = None
@@ -330,6 +425,43 @@ class StreamTracker:
         self.fuse_calls = 0  # finished calls to the ztc-fuse `delegate` tool (observed, not claimed)
         self.fuse_failed = 0
         self._seen_steps: set[tuple[Any, Any]] = set()
+        self._active_tools: dict[Any, str] = {}
+        self._active_mcp: dict[Any, str] = {}
+        self._noid_seq = 0
+
+    def begin_attempt(self) -> None:
+        """Reset per-process step state before an auto-resume attempt while keeping accumulated counters."""
+        self._seen_steps.clear()
+        self._active_tools.clear()
+        self._active_mcp.clear()
+        self.active_tool = None
+        self.result = None
+        self.config_problem = None
+
+    @property
+    def active_mcp(self) -> dict[Any, str]:
+        return dict(self._active_mcp)
+
+    def _refresh_active_tool(self) -> None:
+        if not self._active_tools:
+            self.active_tool = None
+        else:
+            self.active_tool = list(self._active_tools.values())[-1]
+
+    def last_activity(self, saw_log_progress: bool = False) -> str:
+        """Human-readable summary of the active tool(s) or last finished trace line."""
+        if self._active_tools:
+            items = list(self._active_tools.values())
+            if len(items) == 1:
+                return f"active tool: {items[0]}"
+            return _one_line(f"active tools ({len(items)}): {'; '.join(items[-2:])}", 200)
+        if self.trace:
+            return f"last trace: {self.trace[-1]}"
+        if saw_log_progress:
+            return "model call (:streamGenerateContent) with no tool events yet"
+        if self.conversation_id:
+            return "waiting for model output after init"
+        return "startup (no stream events yet)"
 
     def feed(self, ev: dict[str, Any]) -> Optional[str]:
         """Update state from one event; return a circuit-breaker reason if the job must stop."""
@@ -348,6 +480,9 @@ class StreamTracker:
             self.result = ev.get("result") or {}
             if self.result.get("conversation_id"):
                 self.conversation_id = str(self.result["conversation_id"])
+            self._active_tools.clear()
+            self._active_mcp.clear()
+            self.active_tool = None
             return None
         if etype != "step_update":
             return None
@@ -380,19 +515,53 @@ class StreamTracker:
 
         info = su.get("tool_info") or {}
         name = su.get("tool_name") or info.get("name") or "tool"
-        preview = _param_preview(info.get("parameters"))
+        params = info.get("parameters") if isinstance(info.get("parameters"), dict) else {}
+        preview = _param_preview(params)
+        idx = su.get("step_index")
         if state == "ACTIVE":
-            self.active_tool = f"{name}: {preview}" if preview else str(name)
+            label = f"{name}: {preview}" if preview else str(name)
+            if idx is not None:
+                akey: Any = ("idx", idx)
+            else:
+                self._noid_seq += 1
+                akey = ("noid", str(name), self._noid_seq)
+            self._active_tools[akey] = label
+            srv = mcp_tool_server(name, params, known_servers=self._known_mcp_servers, fuse_name=self.fuse_name)
+            if srv is not None:
+                prev_srv = self._active_mcp.get(akey)
+                if prev_srv is None or (prev_srv == "__default__" and srv != "__default__"):
+                    self._active_mcp[akey] = srv
+            self._refresh_active_tool()
+            return None
+        if state in ("CANCELLED", "CANCELED", "SKIPPED", "ABORTED"):
+            if idx is not None:
+                akey = ("idx", idx)
+                self._active_tools.pop(akey, None)
+                self._active_mcp.pop(akey, None)
+            else:
+                match = next((k for k in self._active_tools if k[0] == "noid" and k[1] == str(name)), None)
+                if match is not None:
+                    self._active_tools.pop(match, None)
+                    self._active_mcp.pop(match, None)
+            self._refresh_active_tool()
             return None
         if state not in ("DONE", "ERROR"):
             return None
-        step_key = (su.get("step_index"), state)
-        if su.get("step_index") is not None and step_key in self._seen_steps:
+        step_key = (idx, state)
+        if idx is not None and step_key in self._seen_steps:
             return None  # duplicate terminal event for the same step
         self._seen_steps.add(step_key)
 
-        self.active_tool = None
-        params = info.get("parameters") if isinstance(info.get("parameters"), dict) else {}
+        if idx is not None:
+            akey = ("idx", idx)
+            self._active_tools.pop(akey, None)
+            self._active_mcp.pop(akey, None)
+        else:
+            match = next((k for k in self._active_tools if k[0] == "noid" and k[1] == str(name)), None)
+            if match is not None:
+                self._active_tools.pop(match, None)
+                self._active_mcp.pop(match, None)
+        self._refresh_active_tool()
         full_cmd = params.get("CommandLine")
         if isinstance(full_cmd, str) and _LAUNCH_RE.search(full_cmd):
             self.launches.append(_one_line(full_cmd, 300))

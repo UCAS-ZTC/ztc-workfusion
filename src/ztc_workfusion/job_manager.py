@@ -14,11 +14,14 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
-from .agy_runner import build_prompt_document, normalize_fuse_mode
-from .config import AGY_DEFAULT_MCP_TIMEOUT_S, FUSE_MIN_TIMEOUT_S, PACKAGE_ROOT, WorkfusionConfig
+from .agy_runner import build_prompt_document, normalize_fuse_mode, probe_agy_version
+from .config import FUSE_MIN_TIMEOUT_S, PACKAGE_ROOT, WorkfusionConfig, read_mcp_timeout
 from .fsutil import atomic_write_json, read_json
-from .jobstore import (RUNNER_START_GRACE_S, JobFiles, JobStore, new_job_id, pending_predecessor, read_status,
-                       runner_alive, session_queue_entry, write_status)
+from .guardrails import load_rules
+from .jobstore import (RUNNER_START_GRACE_S, JobFiles, JobStore, agy_version_warning,
+                       is_failed_terminal_job, new_job_id, pending_predecessor, read_resolution,
+                       read_status, report_outcome_for, runner_alive, session_queue_entry,
+                       write_resolution, write_status)
 from .models import JobStatus, is_terminal_value
 from .process_utils import kill_if_same, kill_process_tree, truncate_json_payload
 from .runner import write_full_result
@@ -64,6 +67,11 @@ class JobManager:
             "settings_path": str(c.agy_settings_path) if c.agy_settings_path else None,
             "sessions_file": str(c.sessions_file),
             "locks_dir": str(c.locks_dir),
+            "state_dir": str(c.state_dir),
+            "jobs_index_dir": str(c.jobs_index_dir),
+            "known_good_file": str(c.known_good_file),
+            "agy_mcp_config": str(c.agy_mcp_config),
+            "stall_seconds": c.stall_seconds,
             "max_tool_calls": c.max_tool_calls,
             "max_consecutive_failures": c.max_consecutive_failures,
             "max_concurrent_jobs": c.max_concurrent_jobs,
@@ -71,6 +79,7 @@ class JobManager:
             "skip_permissions": c.skip_permissions,
             "gq_root": c.gq_root,
             "verify_remote": c.verify_remote,
+            "rules_file": str(c.rules_file) if c.rules_file else None,
             "fuse_mcp_name": c.fuse_mcp_name,
         }
 
@@ -112,14 +121,12 @@ class JobManager:
         ssh_hosts: Optional[list[str]] = None,
         fuse_review: str = "auto",
         fuse_review_focus: Optional[str] = None,
-        timeout_minutes: Optional[int] = None,
     ) -> dict[str, Any]:
         if not (task_title or "").strip() or not (task_spec or "").strip():
             raise ValueError("task_title and task_spec must be non-empty.")
         chosen_model = self.config.validate_model(model)
         fuse_mode = normalize_fuse_mode(fuse_review)
         hosts = self.config.validate_ssh_hosts(ssh_hosts)
-        timeout = self.config.clamp_timeout_minutes(timeout_minutes)
         ws = self._resolve_workspace(workspace_dir)
         key = session_key.strip() if session_key and session_key.strip() else None
         for label, path in (("report schema", self.config.schema_path), ("agy settings", self.config.agy_settings_path)):
@@ -129,6 +136,7 @@ class JobManager:
         if problem:
             raise ValueError(f"agy settings file {self.config.agy_settings_path}: {problem}")
 
+        rules_res = load_rules(self.config.rules_file, ws)
         job_id = new_job_id()
         files = JobFiles(ws / ".workfusion" / "jobs" / job_id)
         files.dir.mkdir(parents=True, exist_ok=False)
@@ -139,6 +147,7 @@ class JobManager:
                 job_dir=files.dir, ssh_hosts=hosts, read_only=read_only,
                 fuse_review=fuse_mode, fuse_review_focus=fuse_review_focus,
                 fuse_mcp_name=self.config.fuse_mcp_name, max_fuse_review_calls=self.config.max_fuse_review_calls,
+                active_guardrails=rules_res.active_names,
             ),
             encoding="utf-8", newline="\n",
         )
@@ -148,13 +157,13 @@ class JobManager:
             "job_id": job_id, "task_title": task_title.strip(), "model": chosen_model,
             "workspace_dir": str(ws), "session_key": key, "read_only": bool(read_only),
             "ssh_hosts": list(hosts), "fuse_review": fuse_mode,
-            "fuse_review_focus": fuse_review_focus, "timeout_minutes": timeout, "created_at": now,
+            "fuse_review_focus": fuse_review_focus, "created_at": now,
             "created_ns": created_ns, "runtime": self._runtime(),
         }
         atomic_write_json(files.spec, spec)
         write_status(files, {"job_id": job_id, "status": JobStatus.QUEUED.value, "title": spec["task_title"],
                              "model": chosen_model, "session_key": key, "read_only": bool(read_only),
-                             "created_at": now, "job_dir": str(files.dir)})
+                             "created_at": now, "resumes": 0, "job_dir": str(files.dir)})
         self.store.register(job_id, files.dir, spec["task_title"])
         entry = session_queue_entry(self.config.locks_dir, key, created_ns, job_id) if key else None
         if entry is not None:  # FIFO position among this session's turns
@@ -162,6 +171,8 @@ class JobManager:
         detached = self._spawn_runner(files.dir)
 
         warnings: list[str] = []
+        if rules_res.error:
+            warnings.append(f"Research guardrails file invalid ({rules_res.path}): {rules_res.error}")
         if not detached:
             warnings.append("Runner could not break away from the MCP host's job object: this job dies if the "
                             "MCP server restarts.")
@@ -177,6 +188,12 @@ class JobManager:
                         f"agy cuts '{self.config.fuse_mcp_name}' calls off after {limit} s "
                         f"(timeoutSeconds in {self.config.agy_mcp_config}); an Opus xhigh review takes 5-6 min. "
                         "Run setup/register_ztc_fuse_to_agy.ps1 (sets 960).")
+        if self.config.known_good_file.exists():
+            ver_ok, cur_ver, _ = await asyncio.to_thread(probe_agy_version, self.config.agy_argv(), 15.0)
+            if ver_ok:
+                ver_warn = agy_version_warning(self.config.known_good_file, cur_ver)
+                if ver_warn:
+                    warnings.append(ver_warn)
         res: dict[str, Any] = {
             "job_id": job_id,
             "status": JobStatus.QUEUED.value,
@@ -186,7 +203,6 @@ class JobManager:
             "session_key": key,
             "resumes_previous_turn": bool(key) and (self.sessions.get_conversation_id(key) is not None
                                                     or pending_predecessor(entry) is not None),
-            "timeout_minutes": timeout,
             "job_dir": str(files.dir),
             "wait_command": self.wait_command(job_id),
             "next_step": ("Run wait_command with Bash run_in_background=true; you are notified with the "
@@ -222,6 +238,11 @@ class JobManager:
             if not isinstance(full, dict):
                 full = {"job_id": job_id, "status": st.get("status"), "error": st.get("error"),
                         "job_dir": str(files.dir)}
+            else:
+                full = dict(full)
+            res_info = read_resolution(files)
+            if res_info is not None:
+                full["resolution"] = res_info
             return True, truncate_json_payload(full, self.config.max_return_bytes)
         progress = {
             "job_id": job_id,
@@ -229,6 +250,9 @@ class JobManager:
             "title": st.get("title"),
             "model": st.get("model"),
             "elapsed_seconds": round(time.time() - float(st.get("started_at") or st.get("created_at") or time.time()), 1),
+            "last_progress_at": st.get("last_progress_at"),
+            "resumes": st.get("resumes"),
+            "last_stall": st.get("last_stall"),
             "waiting_for": st.get("waiting_for"),
             "tool_calls": st.get("tool_calls", 0),
             "tool_errors": st.get("tool_errors", 0),
@@ -299,14 +323,20 @@ class JobManager:
         ev = load_evidence(files.stream, fuse_name=self.config.fuse_mcp_name)
         report = full.get("report") if isinstance(full.get("report"), dict) else {}
         ver = full.get("verification")
+        rt = spec.get("runtime") if isinstance(spec.get("runtime"), dict) else {}
         if reverify and report:  # same inputs as the runner's own check
+            brief_text = files.prompt.read_text(encoding="utf-8", errors="replace") if files.prompt.exists() else ""
+            rules_cfg = (
+                rt["rules_file"] if "rules_file" in rt
+                else (str(self.config.rules_file) if self.config.rules_file else None)
+            )
             ver = verify_report(
                 report=report, ev=ev, job_id=job_id, read_only=bool(spec.get("read_only")),
                 fuse_mode=str(spec.get("fuse_review") or ("required" if spec.get("require_fuse_review") else "off")),
                 artifacts_dir=str(files.dir / "artifacts"), ssh_hosts=spec.get("ssh_hosts") or [],
                 launches=[x for x in (full.get("launch_commands") or []) if not str(x).startswith("[script ")],
-                gq_root=self.config.gq_root, remote=self.config.verify_remote)
-        rt = spec.get("runtime") if isinstance(spec.get("runtime"), dict) else {}
+                gq_root=self.config.gq_root, remote=self.config.verify_remote,
+                workspace_dir=spec.get("workspace_dir"), rules_file=rules_cfg, brief_text=brief_text)
         gq_root = rt["gq_root"] if "gq_root" in rt else self.config.gq_root
         return {
             "job_id": job_id, "status": st.get("status"), "title": st.get("title"),
@@ -333,15 +363,49 @@ class JobManager:
                 continue
             start = st.get("started_at") or st.get("created_at")
             end = st.get("finished_at") or time.time()
-            rows.append({
+            row: dict[str, Any] = {
                 "job_id": jid, "status": st.get("status"), "title": str(st.get("title") or "")[:70],
                 "model": st.get("model"), "session_key": st.get("session_key"),
                 "minutes": round((end - start) / 60, 1) if start else None,
                 "tool_calls": st.get("tool_calls", 0),
-            })
+            }
+            res_info = read_resolution(files)
+            if res_info is not None:
+                row["resolution"] = res_info
+            rows.append(row)
             if len(rows) >= limit:
                 break
         return {"jobs": rows}
+
+    def resolve_job(self, job_id: str, note: str = "", by: str = "coordinator") -> tuple[bool, dict[str, Any]]:
+        """Mark a failed terminal job as resolved (<job_dir>/resolution.json). Returns (ok, payload)."""
+        files = self._files(job_id)
+        if files is None:
+            return False, {"job_id": job_id, "error": f"Unknown job_id '{job_id}'."}
+        st = read_status(files)
+        if not is_terminal_value(st.get("status")):
+            self.snapshot(job_id)  # convert dead orphan runner to FAILED without touching a live one
+            st = read_status(files)
+        status = st.get("status")
+        if not is_terminal_value(status):
+            return False, {
+                "job_id": job_id,
+                "status": status,
+                "error": (f"Cannot resolve job '{job_id}': status is '{status}' "
+                          "(job is still active; wait for completion or cancel it first)."),
+            }
+        if not is_failed_terminal_job(files, st):
+            outcome = report_outcome_for(files, st)
+            return False, {
+                "job_id": job_id,
+                "status": status,
+                "outcome": outcome,
+                "error": (f"Cannot resolve job '{job_id}': status is SUCCESS with outcome '{outcome}' "
+                          "(only non-SUCCESS terminal jobs or SUCCESS with report.outcome failed/blocked "
+                          "can be resolved)."),
+            }
+        record = write_resolution(files, by=by, note=note, superseded_by=None)
+        return True, {"job_id": job_id, "status": status, "resolution": record}
 
     def manage_sessions(self, action: str = "list", session_key: Optional[str] = None) -> dict[str, Any]:
         act = (action or "").strip().lower()
@@ -381,21 +445,7 @@ class JobManager:
     def _fuse_timeout(self) -> Optional[int]:
         """Seconds after which agy cuts a call to the fuse server off: its `timeoutSeconds` in agy's MCP registry,
         or agy's default when the key is absent. None if the registry cannot be read or has no such entry."""
-        try:
-            data = json.loads(self.config.agy_mcp_config.read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
-            return None
-        servers = data.get("mcpServers") if isinstance(data, dict) else None
-        entry = servers.get(self.config.fuse_mcp_name) if isinstance(servers, dict) else None
-        if not isinstance(entry, dict):
-            return None
-        raw = entry.get("timeoutSeconds")
-        if raw is None:
-            return AGY_DEFAULT_MCP_TIMEOUT_S
-        try:
-            return int(raw)
-        except (TypeError, ValueError):
-            return AGY_DEFAULT_MCP_TIMEOUT_S
+        return read_mcp_timeout(self.config.agy_mcp_config, self.config.fuse_mcp_name)
 
     def _settings_problem(self) -> Optional[str]:
         p = self.config.agy_settings_path
@@ -415,15 +465,14 @@ class JobManager:
 
     async def health_check(self, deep: bool = False) -> dict[str, Any]:
         argv = self.config.agy_argv()
-        rc, out, err = await self._run(argv + ["--version"], 15)
-        agy_ok = rc == 0
+        agy_ok, agy_ver, agy_err = await asyncio.to_thread(probe_agy_version, argv, 15.0)
         fuse_limit = self._fuse_timeout()
         res: dict[str, Any] = {
             "server": "ztc-workfusion",
             "agy_executable": argv[0] if not self.config.agy_command_prefix else " ".join(argv),
             "agy_available": agy_ok,
-            "agy_version": out.strip() if agy_ok else None,
-            "agy_error": None if agy_ok else (err.strip() or f"exit={rc}"),
+            "agy_version": agy_ver if agy_ok else None,
+            "agy_error": None if agy_ok else agy_err,
             "allowed_models": list(self.config.allowed_models),
             "default_model": self.config.default_model,
             "allowed_ssh_hosts": list(self.config.allowed_ssh_hosts),
@@ -437,8 +486,14 @@ class JobManager:
             "python_exe": self.config.python_exe,
             "state_dir": str(self.config.state_dir),
             "max_concurrent_jobs": self.config.max_concurrent_jobs,
+            "stall_seconds": self.config.stall_seconds,
         }
         ws = self.config.default_workspace
+        rules_res = load_rules(self.config.rules_file, ws)
+        res["rules_file"] = str(rules_res.path) if rules_res.path else None
+        res["rules_ok"] = rules_res.ok
+        res["rules_active"] = list(rules_res.active_names)
+        res["rules_error"] = rules_res.error
         if ws:
             res["default_workspace"] = ws
             res["workspace_has_GEMINI_md"] = (Path(ws) / "GEMINI.md").is_file()
@@ -463,6 +518,12 @@ class JobManager:
                 "No SSH host is configured (local-only mode). Set ZTC_WF_ALLOWED_SSH_HOSTS "
                 "(and ZTC_WF_GQ_ROOT if you use gq) to enable remote server tasks."
             )
+        if rules_res.error:
+            warnings.append(f"Research guardrails file invalid ({rules_res.path}): {rules_res.error}")
+        if agy_ok:
+            ver_warn = agy_version_warning(self.config.known_good_file, agy_ver)
+            if ver_warn:
+                warnings.append(ver_warn)
         if warnings:
             res["warnings"] = warnings
         return res

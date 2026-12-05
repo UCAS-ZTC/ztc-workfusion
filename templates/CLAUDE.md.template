@@ -44,19 +44,26 @@
 要报告：数字的名字和出处文件；作业 id 和日志路径；做到哪一步停下（例如"提交并确认启动后结束，不等训练完"）。
 ```
 
-## 模型与开关
-- `gemini-4-neon-high`（默认）：日常工程活。`gemini-4-neon-xhigh`：难调的 bug、high 一轮没解决的问题、跨多个文件的诊断。
+## 模型、并发与开关
+- **模型选择**：
+  - `gemini-4-neon-xhigh`：**所有非琐碎工程任务**（不设墙钟超时，可运行数小时，仅在连续 10 分钟无进展时由看门狗中断并自动续接最多 2 次）。
+  - `gemini-4-neon-high`：仅用于小型机械修改。
+- **并发上限（≤ 3）**：同时最多运行 **3 个** Gemini 任务（硬上限 3），超出后排队等槽。需要更多并行工作时，协调人改用自己的子代理，不要继续往 Gemini 队列里堆任务。
 - `read_only=True`：只看不改（盘点、诊断、巡检）。这条只写在任务书里，没有沙箱强制；越权会出现在 `verification.flags` 里。
 - `fuse_review`：
   - `"auto"`：默认，由 Gemini 自己判断要不要审；
   - `"required"`：启动任何作业前至少审一次；
   - `"off"`：纯查看任务。
-- `ssh_hosts=["<GPU_HOST>","<BOARD_HOST>"]`：只在板子测速这类任务里使用。
-- `timeout_minutes`：默认 60，最多 240。长训练放进 gq，不要让 Gemini 前台等。
+- `ssh_hosts`：省略（`None`）时使用默认主机；传 `[]` 表示纯本地任务（禁止 SSH）；`["<GPU_HOST>","<BOARD_HOST>"]` 用于跨主机任务。
+- **无墙钟超时**：不再传 `timeout_minutes`。长训练仍放进 gq，不要让 Gemini 前台等。
 
-## 异常处理
+## 异常处理与失败销项
 - `AUTH_REQUIRED`：请用户在终端里运行一次 `agy` 重新登录。
 - `QUOTA_EXCEEDED`：暂停派活，告诉用户。
-- `CIRCUIT_BROKEN` / `TIMEOUT`：先看 `recent_trace`、`launch_commands` 和 `wf_audit_task`，再用同一个 session_key 提交更正后的任务书。
+- `CIRCUIT_BROKEN` / `STALLED` / `TIMEOUT`（旧记录）：先看 `recent_trace`、`last_stall`、`launch_commands` 和 `wf_audit_task`，再用同一个 `session_key` 提交更正后的任务书。
+- **处理完失败后务必销项**：
+  - 若在同一 `session_key` 上后续轮次以 `SUCCESS`（`outcome` 为 `success` 或 `partial`）结束，runner 会自动给该会话更早的未销项失败任务写入 `resolution.json`。
+  - 若是人工处理、改走别的会话或决定放弃，必须运行 `ztc-wf resolve <job_id> --note "<处理说明>"` 清除失败态。
+- 若 `wf_submit_task` 或 `wf_health_check` 报 `agy` 版本变更告警，先派一个小型只读冒烟任务确认事件流与核对正常，再信任正式结果。
 - 回执和核对结果矛盾：以核对和协调人自己读到的为准。在同一个 session 里把矛盾告诉 Gemini，要求它更正；连续两次出现，就改用更窄的任务书。
 - 方向变了或上下文太长：`wf_manage_sessions(action="reset", session_key=…)`。

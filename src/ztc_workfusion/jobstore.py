@@ -10,6 +10,7 @@
   runner.lock       held by the live runner (OS lock; free = runner gone)
   cancel.request    created by wf_cancel_task; the runner kills agy and exits CANCELLED
   full_result.json  final payload (report or error), never truncated
+  resolution.json   written when a failed terminal job is resolved or superseded
 
 <state_dir>/jobs/<job_id>.json maps a job id to its directory so the server, a restarted server
 and the CLI can all find it.
@@ -24,14 +25,22 @@ import uuid
 from pathlib import Path
 from typing import Any, Optional
 
-from .fsutil import atomic_write_json, is_lock_held_elsewhere, read_json
-from .models import is_terminal_value
+from .fsutil import atomic_create_json_if_absent, atomic_write_json, is_lock_held_elsewhere, read_json
+from .models import JobStatus, is_terminal_value
 
 JOB_ID_RE = re.compile(r"^wf_\d{8}_\d{6}_[0-9a-f]{6}$")
+RESOLUTION_ACTORS = frozenset({"coordinator", "user", "auto"})
+FAILED_REPORT_OUTCOMES = frozenset({"failed", "blocked"})
+SUCCEEDED_REPORT_OUTCOMES = frozenset({"success", "partial"})
+
+
+def utc_timestamp() -> str:
+    """ISO-8601 UTC timestamp with explicit trailing 'Z' (unambiguous across time zones)."""
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
 def new_job_id() -> str:
-    return f"wf_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+    return f"wf_{time.strftime('%Y%m%d_%H%M%S', time.gmtime())}_{uuid.uuid4().hex[:6]}"
 
 
 class JobFiles:
@@ -48,6 +57,7 @@ class JobFiles:
     runner_lock = property(lambda self: self.dir / "runner.lock")
     cancel = property(lambda self: self.dir / "cancel.request")
     full_result = property(lambda self: self.dir / "full_result.json")
+    resolution = property(lambda self: self.dir / "resolution.json")
 
 
 class JobStore:
@@ -57,7 +67,7 @@ class JobStore:
     def register(self, job_id: str, job_dir: Path, title: str) -> None:
         atomic_write_json(self.index_dir / f"{job_id}.json",
                           {"job_id": job_id, "job_dir": str(job_dir), "title": title,
-                           "created_at": time.strftime("%Y-%m-%d %H:%M:%S")})
+                           "created_at": utc_timestamp()})
 
     def job_dir(self, job_id: str) -> Optional[Path]:
         if not JOB_ID_RE.match(job_id or ""):
@@ -73,6 +83,11 @@ class JobStore:
         files = sorted(self.index_dir.glob("wf_*.json"), key=lambda p: p.name, reverse=True)
         return [p.stem for p in files[: max(1, limit)]]
 
+    def all_ids(self) -> list[str]:
+        if not self.index_dir.exists():
+            return []
+        return [p.stem for p in sorted(self.index_dir.glob("wf_*.json"), key=lambda p: p.name)]
+
 
 def read_status(files: JobFiles) -> dict[str, Any]:
     data = read_json(files.status, default={})
@@ -81,6 +96,82 @@ def read_status(files: JobFiles) -> dict[str, Any]:
 
 def write_status(files: JobFiles, data: dict[str, Any]) -> None:
     atomic_write_json(files.status, data)
+
+
+def read_resolution(files: JobFiles) -> Optional[dict[str, Any]]:
+    data = read_json(files.resolution, default=None)
+    return data if isinstance(data, dict) else None
+
+
+def write_resolution(
+    files: JobFiles,
+    *,
+    by: str,
+    note: str = "",
+    superseded_by: Optional[str] = None,
+    resolved_at: Optional[float] = None,
+    overwrite: bool = True,
+) -> Optional[dict[str, Any]]:
+    if by not in RESOLUTION_ACTORS:
+        raise ValueError(f"resolution 'by' must be one of {sorted(RESOLUTION_ACTORS)}, got {by!r}.")
+    record: dict[str, Any] = {
+        "resolved_at": round(time.time(), 2) if resolved_at is None else resolved_at,
+        "by": by,
+        "note": str(note or ""),
+        "superseded_by": superseded_by,
+    }
+    if overwrite:
+        atomic_write_json(files.resolution, record)
+        return record
+    return record if atomic_create_json_if_absent(files.resolution, record) else None
+
+
+def report_outcome_for(files: JobFiles, st: Optional[dict[str, Any]] = None) -> Optional[str]:
+    """Return lower-cased report.outcome from status.brief, falling back to full_result.json."""
+    status_data = st if st is not None else read_status(files)
+    brief = status_data.get("brief")
+    if isinstance(brief, dict) and isinstance(brief.get("outcome"), str) and brief["outcome"].strip():
+        return brief["outcome"].strip().lower()
+    full = read_json(files.full_result, default=None)
+    if isinstance(full, dict):
+        report = full.get("report")
+        if isinstance(report, dict) and isinstance(report.get("outcome"), str) and report["outcome"].strip():
+            return report["outcome"].strip().lower()
+    return None
+
+
+def is_failed_terminal_job(files: JobFiles, st: Optional[dict[str, Any]] = None) -> bool:
+    """True for any terminal status other than SUCCESS, or SUCCESS with report.outcome failed/blocked."""
+    status_data = st if st is not None else read_status(files)
+    status = status_data.get("status")
+    if not is_terminal_value(status):
+        return False
+    if status != JobStatus.SUCCESS.value:
+        return True
+    return report_outcome_for(files, status_data) in FAILED_REPORT_OUTCOMES
+
+
+def read_known_good_version(path: Path) -> Optional[dict[str, Any]]:
+    data = read_json(path, default=None)
+    if isinstance(data, dict) and isinstance(data.get("version"), str) and data["version"].strip():
+        return data
+    return None
+
+
+def agy_version_warning(known_good_path: Path, current_version: Optional[str]) -> Optional[str]:
+    if not current_version or not current_version.strip():
+        return None
+    kg = read_known_good_version(known_good_path)
+    if kg is None:
+        return None
+    prev = kg["version"].strip()
+    cur = current_version.strip()
+    if prev != cur:
+        return (
+            f"agy changed from {prev} to {cur} since the last verified job; "
+            "run a small read-only smoke job before trusting results"
+        )
+    return None
 
 
 def runner_alive(files: JobFiles) -> bool:

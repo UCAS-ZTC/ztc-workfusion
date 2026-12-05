@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
 import subprocess
@@ -15,12 +16,13 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from ztc_workfusion.agy_runner import (StreamTracker, build_clean_worker_env, build_prompt_document,
-                                       classify_failure, extract_report)
-from ztc_workfusion.config import DEFAULT_WINDOWS_AGY_PATH, WorkfusionConfig
+                                       classify_failure, extract_report, mcp_tool_server)
+from ztc_workfusion.config import DEFAULT_WINDOWS_AGY_PATH, WorkfusionConfig, read_mcp_timeout
 from ztc_workfusion.job_manager import JobManager
-from ztc_workfusion.jobstore import JobFiles, read_status
-from ztc_workfusion.models import JobStatus
+from ztc_workfusion.jobstore import JobFiles, read_resolution, read_status
+from ztc_workfusion.models import TERMINAL_VALUES, JobStatus, is_terminal_value
 from ztc_workfusion.process_utils import kill_process_tree, pid_alive, truncate_json_payload, utf8_size
+from ztc_workfusion.runner import AgyLogTailer, stall_deadline
 from ztc_workfusion.server import build_instructions, create_server
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -264,10 +266,15 @@ async def test_success_roundtrip_via_cli_wait(tmp_path: Path, monkeypatch: pytes
     assert st["brief"]["needs_decision"] == 0
 
     argv = json.loads(argv_log.read_text(encoding="utf-8").splitlines()[-1])
-    for flag in ("--model", "--output-format", "--print-timeout", "--json-schema", "--settings",
+    for flag in ("--model", "--output-format", "--json-schema", "--settings",
                  "--disable-slash-commands", "--log-file"):
         assert flag in argv
-    assert argv[argv.index("--print-timeout") + 1] == "60m" and "--conversation" not in argv
+    assert "--print-timeout" not in argv and "--conversation" not in argv
+    assert "timeout_minutes" not in sub
+    spec_data = json.loads((Path(res["job_dir"]) / "spec.json").read_text(encoding="utf-8"))
+    assert "timeout_minutes" not in spec_data
+    assert st["resumes"] == 0 and isinstance(st["last_progress_at"], (int, float))
+    assert st["agy_version"] == "1.5.21-fake"
 
 
 @pytest.mark.asyncio
@@ -547,6 +554,593 @@ async def test_fuse_timeout_check(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
                    encoding="utf-8")
     h = await JobManager(_config(tmp_path)).health_check()
     assert h["fuse_timeout_seconds"] == 960 and h["fuse_timeout_ok"] is True
+
+
+# ------------------------------------------------------------------------ v0.4 watchdog / cap / resolve / version
+
+@pytest.mark.asyncio
+async def test_no_timeout_parameter_and_legacy_timeout_status(tmp_path: Path) -> None:
+    sig = inspect.signature(JobManager.submit_task)
+    assert "timeout_minutes" not in sig.parameters
+    assert not hasattr(WorkfusionConfig, "clamp_timeout_minutes")
+    cfg = _config(tmp_path)
+    assert not hasattr(cfg, "default_timeout_minutes") and not hasattr(cfg, "max_timeout_minutes")
+
+    mcp, mgr = create_server(cfg)
+    tools = await mcp.list_tools()
+    submit_tool = next(t for t in tools if t.name == "wf_submit_task")
+    schema = getattr(submit_tool, "input_schema", None) or getattr(submit_tool, "inputSchema", {})
+    assert "timeout_minutes" not in (schema.get("properties") or {})
+    assert "gemini-4-neon-xhigh" in (submit_tool.description or "")
+    assert "gemini-4-neon-high" in (submit_tool.description or "")
+    assert "10-minute stall" in (submit_tool.description or "")
+
+    # Legacy TIMEOUT and new STALLED statuses are both terminal
+    assert JobStatus.TIMEOUT.value in TERMINAL_VALUES and is_terminal_value("TIMEOUT")
+    assert JobStatus.STALLED.value in TERMINAL_VALUES and is_terminal_value("STALLED")
+
+    # An existing TIMEOUT job record on disk still loads cleanly and displays in status/list
+    legacy_id = "wf_20260101_000000_abcdef"
+    legacy_dir = tmp_path / "ws" / ".workfusion" / "jobs" / legacy_id
+    legacy_dir.mkdir(parents=True)
+    (legacy_dir / "status.json").write_text(json.dumps({
+        "job_id": legacy_id, "status": "TIMEOUT", "title": "Legacy wall timeout",
+        "model": "gemini-4-neon-high", "created_at": 1700000000.0, "finished_at": 1700003600.0,
+        "error": "Wall-clock limit exceeded.", "tool_calls": 5,
+    }), encoding="utf-8")
+    mgr.store.register(legacy_id, legacy_dir, "Legacy wall timeout")
+    term, payload = mgr.snapshot(legacy_id)
+    assert term is True and payload["status"] == "TIMEOUT"
+    assert any(r["job_id"] == legacy_id and r["status"] == "TIMEOUT" for r in mgr.list_jobs()["jobs"])
+
+
+def test_concurrency_cap_circuit_breakers_and_stall_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for var in ("ZTC_WF_MAX_CONCURRENT", "ZTC_WF_STALL_MIN", "ZTC_WF_MAX_TOOL_CALLS",
+                "ZTC_WF_MAX_CONSECUTIVE_FAILURES"):
+        monkeypatch.delenv(var, raising=False)
+    cfg = WorkfusionConfig.from_env()
+    assert cfg.max_concurrent_jobs == 3
+    assert cfg.stall_seconds == 600.0
+    assert cfg.max_tool_calls == 2000
+    assert cfg.max_consecutive_failures == 12
+
+    monkeypatch.setenv("ZTC_WF_MAX_CONCURRENT", "10")
+    assert WorkfusionConfig.from_env().max_concurrent_jobs == 3
+    monkeypatch.setenv("ZTC_WF_MAX_CONCURRENT", "0")
+    assert WorkfusionConfig.from_env().max_concurrent_jobs == 1
+    assert _config(tmp_path, max_concurrent_jobs=12).max_concurrent_jobs == 3
+    assert _config(tmp_path, max_concurrent_jobs=0).max_concurrent_jobs == 1
+
+    monkeypatch.setenv("ZTC_WF_STALL_MIN", "1")
+    assert WorkfusionConfig.from_env().stall_seconds == 180.0
+    monkeypatch.setenv("ZTC_WF_STALL_MIN", "999")
+    assert WorkfusionConfig.from_env().stall_seconds == 7200.0
+    monkeypatch.setenv("ZTC_WF_STALL_MIN", "15")
+    assert WorkfusionConfig.from_env().stall_seconds == 900.0
+
+    monkeypatch.setenv("ZTC_WF_MAX_TOOL_CALLS", "5000")
+    assert WorkfusionConfig.from_env().max_tool_calls == 5000
+    monkeypatch.setenv("ZTC_WF_MAX_TOOL_CALLS", "9999")
+    assert WorkfusionConfig.from_env().max_tool_calls == 5000
+
+    instr = build_instructions(cfg)
+    assert "hard cap 3" in instr and "subagents" in instr
+    assert "gemini-4-neon-xhigh" in instr and "gemini-4-neon-high" in instr
+
+
+@pytest.mark.asyncio
+async def test_ssh_hosts_empty_list_vs_none(tmp_path: Path) -> None:
+    cfg = _config(tmp_path, allowed_ssh_hosts=("gpu-host", "board-host"), default_ssh_hosts=("gpu-host",))
+    assert cfg.validate_ssh_hosts(None) == ("gpu-host",)
+    assert cfg.validate_ssh_hosts([]) == ()
+    assert cfg.validate_ssh_hosts(["", "   "]) == ()
+
+    mgr = JobManager(cfg)
+    default_job = await mgr.submit_task("Default host", "Check host", fuse_review="off")
+    local_job = await mgr.submit_task("Local only", "Run pytest", ssh_hosts=[], fuse_review="off")
+    assert default_job["ssh_hosts"] == ["gpu-host"]
+    assert local_job["ssh_hosts"] == []
+
+    default_brief = (Path(default_job["job_dir"]) / "prompt.md").read_text(encoding="utf-8")
+    local_brief = (Path(local_job["job_dir"]) / "prompt.md").read_text(encoding="utf-8")
+    assert "`gpu-host`" in default_brief
+    assert "no ssh host is allowed" in local_brief.lower() and "`gpu-host`" not in local_brief
+    for j in (default_job, local_job):
+        await _wait(mgr, j["job_id"])
+
+
+def test_agy_log_tailer_incremental_and_truncation(tmp_path: Path) -> None:
+    log = tmp_path / "agy_cli.log"
+    tailer = AgyLogTailer(log)
+    assert tailer.poll_progress() is False  # file does not exist yet
+
+    log.write_text(
+        "I1205 09:00:00.000000 1 http_helpers.go:817] URL: https://x/v1internal:fetchAvailableModels\n"
+        "I1205 09:00:01.000000 1 http_helpers.go:817] URL: https://x/v1internal:loadCodeAssist\n"
+        "I1205 09:00:02.000000 1 auth.go:10] token refreshed\n"
+        "E1205 09:00:03.000000 1 http_helpers.go:817] URL: https://x/v1internal:streamGenerateContent failed\n",
+        encoding="utf-8",
+    )
+    assert tailer.poll_progress() is False
+
+    # Partial line split across two writes
+    with open(log, "a", encoding="utf-8") as fh:
+        fh.write("I1205 09:01:00.000000 1 http_helpers.go:817] URL: https://x/v1internal:streamGenerate")
+    assert tailer.poll_progress() is False
+    with open(log, "a", encoding="utf-8") as fh:
+        fh.write("Content?alt=sse Trace: 0x1\n")
+    assert tailer.poll_progress() is True
+    assert tailer.poll_progress() is False  # incremental: old line is not re-reported
+
+    # sync_to_end skips existing lines
+    t2 = AgyLogTailer(log)
+    assert t2.poll_progress() is False
+
+    # Truncation/recreation resets offset to 0
+    log.write_text(
+        "I1205 09:02:00.000000 1 http_helpers.go:817] URL: https://x/v1internal:streamGenerateContent?alt=sse\n",
+        encoding="utf-8",
+    )
+    assert t2.poll_progress() is True
+    assert t2.poll_progress() is False
+
+
+def test_stall_deadline_and_parallel_mcp_tracking(tmp_path: Path) -> None:
+    # Default stall without active MCP
+    assert stall_deadline(100.0, 600.0, []) == 700.0
+    # ztc-fuse 960s + 120s grace = 1080s from start (t=100 -> 1180)
+    assert stall_deadline(100.0, 600.0, [100.0 + 960.0 + 120.0]) == 1180.0
+    # Default MCP 180s + 120s grace = 300s extends a 180s stall limit, does not shorten a 600s stall limit
+    assert stall_deadline(100.0, 180.0, [100.0 + 180.0 + 120.0]) == 400.0
+    assert stall_deadline(100.0, 600.0, [100.0 + 180.0 + 120.0]) == 700.0
+
+    # Parallel built-in tool completing must not clear an active MCP call
+    tr = StreamTracker(100, 10, known_mcp_servers=("custom-mcp",))
+    assert mcp_tool_server("call_mcp_tool", {"ServerName": "ztc-fuse", "ToolName": "delegate"}) == "ztc-fuse"
+    assert mcp_tool_server("mcp_custom-mcp_run", {}, known_servers=("custom-mcp",)) == "custom-mcp"
+    assert mcp_tool_server("run_command", {"CommandLine": "ls"}) is None
+
+    tr.feed({"event": "step_update", "step_update": {
+        "step_index": 5, "state": "ACTIVE", "step_type": "tool", "tool_name": "call_mcp_tool",
+        "tool_info": {"name": "call_mcp_tool", "parameters": {"ServerName": "ztc-fuse", "ToolName": "delegate"}}}})
+    tr.feed({"event": "step_update", "step_update": {
+        "step_index": 6, "state": "ACTIVE", "step_type": "tool", "tool_name": "read_file",
+        "tool_info": {"name": "read_file", "parameters": {"Path": "a.py"}}}})
+    tr.feed({"event": "step_update", "step_update": {
+        "step_index": 6, "state": "DONE", "step_type": "tool", "tool_name": "read_file",
+        "tool_info": {"name": "read_file", "parameters": {"Path": "a.py"}, "output": "1 lines"}}})
+    assert ("idx", 5) in tr.active_mcp and tr.active_mcp[("idx", 5)] == "ztc-fuse"
+    assert tr.active_tool == "call_mcp_tool: ztc-fuse.delegate"
+
+    # Case-insensitive server timeout lookup & non-positive fallback
+    reg = tmp_path / "mcp.json"
+    reg.write_text(json.dumps({"mcpServers": {"ZTC-Fuse": {"timeoutSeconds": 960}, "Bad": {"timeoutSeconds": 0}}}),
+                   encoding="utf-8")
+    assert read_mcp_timeout(reg, "ztc-fuse") == 960
+    assert read_mcp_timeout(reg, "Bad") == 180
+    assert read_mcp_timeout(reg, "missing") is None
+
+
+@pytest.mark.asyncio
+async def test_stall_watchdog_auto_resumes_and_accumulates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    argv_log = tmp_path / "argv.jsonl"
+    pids_log = tmp_path / "pids.log"
+    ver_log = tmp_path / "ver.log"
+    monkeypatch.setenv("FAKE_AGY_MODE", "stall_once")
+    monkeypatch.setenv("FAKE_AGY_ARGV_LOG", str(argv_log))
+    monkeypatch.setenv("FAKE_AGY_PIDS_LOG", str(pids_log))
+    monkeypatch.setenv("FAKE_AGY_VER_LOG", str(ver_log))
+
+    mgr = JobManager(_config(tmp_path, stall_seconds=1.5))
+    sub = await mgr.submit_task("Stall once", "Run work", fuse_review="off")
+    res = await _wait(mgr, sub["job_id"], timeout=30.0)
+    assert res["status"] == "SUCCESS"
+    assert res["resumes"] == 1
+    assert "resumed=True" in res["report"]["summary"]
+    # Counters accumulate across both attempts: attempt 1 did 2 tools (1 error, 1 launch, 1050 tokens),
+    # attempt 2 did 2 tools (0 errors, 1050 tokens).
+    assert res["tool_calls"] == 4
+    assert res["tool_errors"] == 1
+    assert any("wf_stall.json" in c for c in res.get("launch_commands") or [])
+
+    files = JobFiles(Path(sub["job_dir"]))
+    st = read_status(files)
+    assert st["resumes"] == 1
+    assert st["tokens"] == 2100
+    assert isinstance(st["last_progress_at"], (int, float))
+    assert st["last_stall"]["idle_seconds"] >= 1.4
+    assert "stuck_step" in st["last_stall"]["activity"]
+
+    # stream.ndjson is appended (two init events) and both attempts' steps were counted by verify.load_evidence
+    stream_events = [json.loads(ln) for ln in files.stream.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert sum(1 for e in stream_events if e.get("event") == "init") == 2
+    from ztc_workfusion.verify import load_evidence
+    ev = load_evidence(files.stream)
+    assert len(ev.steps) == 4  # 2 from attempt 1 + 2 from attempt 2 despite restarted step_index
+    assert "loss_end" not in " ".join(res["verification"]["flags"])
+
+    # Second invocation resumed the exact same conversation with the continuation prompt
+    argvs = [json.loads(ln) for ln in argv_log.read_text(encoding="utf-8").splitlines()]
+    assert len(argvs) == 2
+    assert "--conversation" not in argvs[0]
+    assert argvs[1][argvs[1].index("--conversation") + 1] == res["conversation_id"]
+    resume_prompt = argvs[1][argvs[1].index("-p") + 1]
+    assert "without progress" in resume_prompt and "stuck_step" in resume_prompt
+    assert "current state of files and processes" in resume_prompt
+
+    # First stalled process was killed, and --version was cached once for the runner start
+    pids = [int(x) for x in pids_log.read_text(encoding="utf-8").splitlines() if x.strip()]
+    assert len(pids) == 2 and not pid_alive(pids[0])
+    assert len(ver_log.read_text(encoding="utf-8").splitlines()) == 1
+
+
+@pytest.mark.asyncio
+async def test_three_stalls_end_in_stalled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    argv_log = tmp_path / "argv.jsonl"
+    pids_log = tmp_path / "pids.log"
+    monkeypatch.setenv("FAKE_AGY_MODE", "stall_always")
+    monkeypatch.setenv("FAKE_AGY_ARGV_LOG", str(argv_log))
+    monkeypatch.setenv("FAKE_AGY_PIDS_LOG", str(pids_log))
+
+    mgr = JobManager(_config(tmp_path, stall_seconds=1.0))
+    sub = await mgr.submit_task("Always stall", "Hang forever", fuse_review="off")
+    res = await _wait(mgr, sub["job_id"], timeout=30.0)
+    assert res["status"] == "STALLED"
+    assert res["resumes"] == 2
+    assert "eternal_hang" in res["error"] and "Stalled 3 times" in res["error"]
+
+    st = read_status(JobFiles(Path(sub["job_dir"])))
+    assert st["status"] == "STALLED" and st["resumes"] == 2
+    assert "eternal_hang" in st["last_stall"]["activity"]
+
+    argvs = [json.loads(ln) for ln in argv_log.read_text(encoding="utf-8").splitlines()]
+    assert len(argvs) == 3  # initial + 2 auto-resumes
+    assert "--conversation" in argvs[1] and "--conversation" in argvs[2]
+    pids = [int(x) for x in pids_log.read_text(encoding="utf-8").splitlines() if x.strip()]
+    assert len(pids) == 3
+    for pid in pids:
+        assert not pid_alive(pid)
+
+
+@pytest.mark.asyncio
+async def test_active_mcp_call_within_allowance_is_not_a_stall(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    reg = tmp_path / "mcp_config.json"
+    reg.write_text(json.dumps({"mcpServers": {"ztc-fuse": {"command": "node", "timeoutSeconds": 60}}}),
+                   encoding="utf-8")
+    monkeypatch.setenv("FAKE_AGY_MODE", "mcp_slow")
+    monkeypatch.setenv("FAKE_AGY_DELAY", "2.6")
+    mgr = JobManager(_config(tmp_path, stall_seconds=1.0))
+    sub = await mgr.submit_task("Long MCP", "Run review", fuse_review="off")
+    res = await _wait(mgr, sub["job_id"], timeout=30.0)
+    assert res["status"] == "SUCCESS"
+    assert res["resumes"] == 0
+    st = read_status(JobFiles(Path(sub["job_dir"])))
+    assert "last_stall" not in st
+
+
+@pytest.mark.asyncio
+async def test_agy_cli_log_progress_vs_background_lines(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    mgr = JobManager(_config(tmp_path, stall_seconds=1.4))
+
+    # Model-call lines (:streamGenerateContent) keep a stdout-silent turn alive with zero resumes
+    monkeypatch.setenv("FAKE_AGY_MODE", "log_progress")
+    monkeypatch.setenv("FAKE_AGY_DELAY", "2.8")
+    ok_sub = await mgr.submit_task("Log progress", "Think silently", fuse_review="off")
+    ok_res = await _wait(mgr, ok_sub["job_id"], timeout=30.0)
+    assert ok_res["status"] == "SUCCESS" and ok_res["resumes"] == 0
+
+    # Background polling lines (fetchAvailableModels / loadCodeAssist / token refreshed) do NOT count as progress
+    monkeypatch.setenv("FAKE_AGY_MODE", "log_bg_only")
+    monkeypatch.setenv("FAKE_AGY_DELAY", "0.05")
+    bg_sub = await mgr.submit_task("Bg lines only", "Poll silently", fuse_review="off")
+    bg_res = await _wait(mgr, bg_sub["job_id"], timeout=30.0)
+    assert bg_res["status"] == "SUCCESS" and bg_res["resumes"] == 1
+
+
+@pytest.mark.asyncio
+async def test_resolve_cli_and_display(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = _config(tmp_path)
+    mgr = JobManager(cfg)
+
+    def _run_resolve(job_id: str, note: str = "") -> subprocess.CompletedProcess:
+        cmd = [sys.executable, "-m", "ztc_workfusion.cli", "resolve", job_id, "--state-dir", str(cfg.state_dir)]
+        if note:
+            cmd += ["--note", note]
+        return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", timeout=30, cwd=str(REPO_ROOT))
+
+    # Unknown job -> exit 2
+    assert _run_resolve("wf_20260101_000000_000000").returncode == 2
+
+    # SUCCESS with outcome=success -> refused (exit 2)
+    monkeypatch.setenv("FAKE_AGY_MODE", "success")
+    ok_job = await mgr.submit_task("Good", "x", fuse_review="off")
+    await _wait(mgr, ok_job["job_id"])
+    r_ok = _run_resolve(ok_job["job_id"], "should fail")
+    assert r_ok.returncode == 2 and not (Path(ok_job["job_dir"]) / "resolution.json").exists()
+
+    # SUCCESS with outcome=partial -> refused (exit 2)
+    monkeypatch.setenv("FAKE_AGY_MODE", "plain_text")
+    part_job = await mgr.submit_task("Partial", "x", fuse_review="off")
+    await _wait(mgr, part_job["job_id"])
+    assert _run_resolve(part_job["job_id"]).returncode == 2
+
+    # Non-SUCCESS terminal (AUTH_REQUIRED) -> allowed (exit 0)
+    monkeypatch.setenv("FAKE_AGY_MODE", "auth_error")
+    fail_job = await mgr.submit_task("Auth fail", "x", fuse_review="off")
+    await _wait(mgr, fail_job["job_id"])
+    r_fail = _run_resolve(fail_job["job_id"], "re-authenticated")
+    assert r_fail.returncode == 0
+    rec = read_resolution(JobFiles(Path(fail_job["job_dir"])))
+    assert rec is not None and rec["by"] == "coordinator" and rec["note"] == "re-authenticated"
+    assert rec["superseded_by"] is None and isinstance(rec["resolved_at"], (int, float))
+
+    # Surfaced in poll_task, list_jobs, CLI status, and CLI list
+    polled = await mgr.poll_task(fail_job["job_id"])
+    assert polled["resolution"] == rec
+    listed = {r["job_id"]: r for r in mgr.list_jobs(limit=20)["jobs"]}
+    assert listed[fail_job["job_id"]]["resolution"] == rec
+    assert "resolution" not in listed[ok_job["job_id"]]
+
+    cli_st = subprocess.run(
+        [sys.executable, "-m", "ztc_workfusion.cli", "status", fail_job["job_id"], "--state-dir", str(cfg.state_dir)],
+        capture_output=True, text=True, encoding="utf-8", timeout=30, cwd=str(REPO_ROOT),
+    )
+    assert cli_st.returncode == 0 and json.loads(cli_st.stdout)["resolution"] == rec
+    cli_ls = subprocess.run(
+        [sys.executable, "-m", "ztc_workfusion.cli", "list", "--limit", "20", "--state-dir", str(cfg.state_dir)],
+        capture_output=True, text=True, encoding="utf-8", timeout=30, cwd=str(REPO_ROOT),
+    )
+    assert cli_ls.returncode == 0
+    cli_rows = {r["job_id"]: r for r in json.loads(cli_ls.stdout)["jobs"]}
+    assert cli_rows[fail_job["job_id"]]["resolution"] == rec
+
+    # SUCCESS with report.outcome failed or blocked -> allowed (exit 0)
+    for mode in ("report_failed", "report_blocked"):
+        monkeypatch.setenv("FAKE_AGY_MODE", mode)
+        j = await mgr.submit_task(mode, "x", fuse_review="off")
+        await _wait(mgr, j["job_id"])
+        assert _run_resolve(j["job_id"], f"fixed {mode}").returncode == 0
+
+    # Active RUNNING job -> refused (exit 2)
+    monkeypatch.setenv("FAKE_AGY_MODE", "slow")
+    run_job = await mgr.submit_task("Running", "x", fuse_review="off")
+    try:
+        for _ in range(100):
+            if (await mgr.poll_task(run_job["job_id"]))["status"] == "RUNNING":
+                break
+            await asyncio.sleep(0.05)
+        assert _run_resolve(run_job["job_id"]).returncode == 2
+        assert not (Path(run_job["job_dir"]) / "resolution.json").exists()
+    finally:
+        await mgr.cancel_task(run_job["job_id"])
+
+
+@pytest.mark.asyncio
+async def test_auto_supersede_by_session_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = _config(tmp_path)
+    mgr = JobManager(cfg)
+
+    monkeypatch.setenv("FAKE_AGY_MODE", "auth_error")
+    j_s1_fail = await mgr.submit_task("S1 fail", "x", session_key="s1", fuse_review="off")
+    await _wait(mgr, j_s1_fail["job_id"])
+
+    monkeypatch.setenv("FAKE_AGY_MODE", "report_blocked")
+    j_s1_blocked = await mgr.submit_task("S1 blocked", "x", session_key="s1", fuse_review="off")
+    await _wait(mgr, j_s1_blocked["job_id"])
+
+    monkeypatch.setenv("FAKE_AGY_MODE", "quota_error")
+    j_s1_manual = await mgr.submit_task("S1 manual", "x", session_key="s1", fuse_review="off")
+    await _wait(mgr, j_s1_manual["job_id"])
+    ok_manual, _ = mgr.resolve_job(j_s1_manual["job_id"], note="handled manually", by="coordinator")
+    assert ok_manual
+
+    monkeypatch.setenv("FAKE_AGY_MODE", "auth_error")
+    j_other = await mgr.submit_task("S2 fail", "x", session_key="s2", fuse_review="off")
+    j_nokey = await mgr.submit_task("No key fail", "x", fuse_review="off")
+    await asyncio.gather(_wait(mgr, j_other["job_id"]), _wait(mgr, j_nokey["job_id"]))
+
+    # Synthetic RUNNING job with the same session_key must never be touched
+    fake_running_id = "wf_20260101_000001_111111"
+    fake_running_dir = tmp_path / "ws" / ".workfusion" / "jobs" / fake_running_id
+    fake_running_dir.mkdir(parents=True)
+    (fake_running_dir / "status.json").write_text(json.dumps({
+        "job_id": fake_running_id, "status": "RUNNING", "session_key": "s1", "created_at": 1700000001.0,
+    }), encoding="utf-8")
+    mgr.store.register(fake_running_id, fake_running_dir, "Running placeholder")
+
+    # Synthetic LATER failed job (created_ns far in the future) must NOT be superseded
+    future_id = "wf_20990101_000001_222222"
+    future_dir = tmp_path / "ws" / ".workfusion" / "jobs" / future_id
+    future_dir.mkdir(parents=True)
+    (future_dir / "spec.json").write_text(json.dumps({
+        "job_id": future_id, "session_key": "s1", "created_ns": 9_999_999_999_000_000_000,
+    }), encoding="utf-8")
+    (future_dir / "status.json").write_text(json.dumps({
+        "job_id": future_id, "status": "FAILED", "session_key": "s1", "created_at": 9_999_999_999.0,
+    }), encoding="utf-8")
+    mgr.store.register(future_id, future_dir, "Later failure")
+
+    # SUCCESS with outcome=failed must NOT supersede earlier failures
+    monkeypatch.setenv("FAKE_AGY_MODE", "report_failed")
+    j_s1_rf = await mgr.submit_task("S1 report failed", "x", session_key="s1", fuse_review="off")
+    await _wait(mgr, j_s1_rf["job_id"])
+    assert read_resolution(JobFiles(Path(j_s1_fail["job_dir"]))) is None
+
+    # SUCCESS with outcome=partial DOES supersede earlier unresolved failures in s1
+    monkeypatch.setenv("FAKE_AGY_MODE", "plain_text")
+    j_s1_partial = await mgr.submit_task("S1 partial", "x", session_key="s1", fuse_review="off")
+    res_p = await _wait(mgr, j_s1_partial["job_id"])
+    assert res_p["status"] == "SUCCESS" and res_p["report"]["outcome"] == "partial"
+
+    for earlier in (j_s1_fail, j_s1_blocked, j_s1_rf):
+        r = read_resolution(JobFiles(Path(earlier["job_dir"])))
+        assert r is not None
+        assert r["by"] == "auto" and r["superseded_by"] == j_s1_partial["job_id"]
+        assert "superseded by a later successful turn of the same session" in r["note"]
+
+    # Manual resolution preserved; other session, keyless, running, and later jobs untouched
+    r_man = read_resolution(JobFiles(Path(j_s1_manual["job_dir"])))
+    assert r_man is not None and r_man["by"] == "coordinator" and r_man["note"] == "handled manually"
+    assert read_resolution(JobFiles(Path(j_other["job_dir"]))) is None
+    assert read_resolution(JobFiles(Path(j_nokey["job_dir"]))) is None
+    assert read_resolution(JobFiles(fake_running_dir)) is None
+    assert read_resolution(JobFiles(future_dir)) is None
+
+
+@pytest.mark.asyncio
+async def test_agy_version_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FAKE_AGY_HAS_FUSE", "1")
+    monkeypatch.setenv("FAKE_AGY_VERSION", "1.5.25-fake")
+    cfg = _config(tmp_path)
+    mgr = JobManager(cfg)
+
+    # No agy_known_good.json yet -> no version warning
+    h0 = await mgr.health_check()
+    assert not any("agy changed" in w for w in h0.get("warnings") or [])
+    assert not cfg.known_good_file.exists()
+
+    # Job whose verification.ok is False does NOT write agy_known_good.json
+    monkeypatch.setenv("FAKE_AGY_MODE", "success")
+    unver = await mgr.submit_task("Unverified", "x", fuse_review="off")
+    assert not unver.get("warnings")
+    r_unver = await _wait(mgr, unver["job_id"])
+    assert r_unver["verification"]["ok"] is False
+    assert read_status(JobFiles(Path(unver["job_dir"])))["agy_version"] == "1.5.25-fake"
+    assert not cfg.known_good_file.exists()
+
+    # Verified SUCCESS job writes agy_known_good.json
+    monkeypatch.setenv("FAKE_AGY_MODE", "clean_success")
+    good = await mgr.submit_task("Verified", "x", fuse_review="off")
+    r_good = await _wait(mgr, good["job_id"])
+    assert r_good["status"] == "SUCCESS" and r_good["verification"]["ok"] is True
+    kg = json.loads(cfg.known_good_file.read_text(encoding="utf-8"))
+    assert kg["version"] == "1.5.25-fake" and kg["job_id"] == good["job_id"] and isinstance(kg["at"], (int, float))
+
+    # Same version -> still no warning
+    h_same = await mgr.health_check()
+    assert not any("agy changed" in w for w in h_same.get("warnings") or [])
+    same_sub = await mgr.submit_task("Same ver", "x", fuse_review="off")
+    assert not same_sub.get("warnings")
+    await _wait(mgr, same_sub["job_id"])
+
+    # Version changes -> BOTH health_check and submit_task carry the exact warning
+    monkeypatch.setenv("FAKE_AGY_VERSION", "1.5.26-fake")
+    expected = ("agy changed from 1.5.25-fake to 1.5.26-fake since the last verified job; "
+                "run a small read-only smoke job before trusting results")
+    h_diff = await mgr.health_check()
+    assert expected in (h_diff.get("warnings") or [])
+    diff_sub = await mgr.submit_task("Diff ver", "x", fuse_review="off")
+    assert expected in (diff_sub.get("warnings") or [])
+    # Once this clean job succeeds on 1.5.26-fake, known-good updates and warning disappears
+    await _wait(mgr, diff_sub["job_id"])
+    assert json.loads(cfg.known_good_file.read_text(encoding="utf-8"))["version"] == "1.5.26-fake"
+    assert not any("agy changed" in w for w in (await mgr.health_check()).get("warnings") or [])
+
+
+def test_review_hardening_edge_cases(tmp_path: Path) -> None:
+    from ztc_workfusion.jobstore import write_resolution
+    from ztc_workfusion.runner import _supersede_earlier_failures
+
+    # Non-finite stall_seconds rejected
+    for bad in (float("inf"), float("-inf"), float("nan"), 0.0, -5.0):
+        with pytest.raises(ValueError, match="stall_seconds"):
+            _config(tmp_path, stall_seconds=bad)
+
+    # Atomic create-if-absent (overwrite=False) never overwrites an existing manual resolution
+    jf = JobFiles(tmp_path / "job_manual")
+    jf.dir.mkdir()
+    first = write_resolution(jf, by="coordinator", note="keep me", overwrite=True)
+    second = write_resolution(jf, by="auto", note="should not overwrite", superseded_by="wf_new", overwrite=False)
+    assert first is not None and second is None
+    assert read_resolution(jf) == first
+
+    # _supersede_earlier_failures falls back to spec.json when legacy status.json omits session_key
+    idx_dir = tmp_path / "idx"
+    old_id = "wf_20260101_000001_aaaaaa"
+    old_dir = tmp_path / old_id
+    old_dir.mkdir()
+    (old_dir / "spec.json").write_text(json.dumps({"job_id": old_id, "session_key": "legacy-s", "created_ns": 10}),
+                                       encoding="utf-8")
+    (old_dir / "status.json").write_text(json.dumps({"job_id": old_id, "status": "FAILED", "created_at": 100.0}),
+                                         encoding="utf-8")
+    from ztc_workfusion.jobstore import JobStore
+    JobStore(idx_dir).register(old_id, old_dir, "legacy")
+    n = _supersede_earlier_failures(
+        {"job_id": "wf_20260101_000002_bbbbbb", "session_key": "legacy-s", "created_ns": 20, "created_at": 200.0},
+        {"started_at": 200.0},
+        idx_dir,
+    )
+    assert n == 1
+    assert read_resolution(JobFiles(old_dir))["by"] == "auto"
+
+    # StreamTracker clears active MCP on CANCELLED without counting a tool call
+    tr = StreamTracker(100, 10)
+    tr.feed({"event": "step_update", "step_update": {
+        "step_index": 7, "state": "ACTIVE", "step_type": "tool", "tool_name": "call_mcp_tool",
+        "tool_info": {"name": "call_mcp_tool", "parameters": {"ServerName": "ztc-fuse", "ToolName": "delegate"}}}})
+    assert tr.active_mcp
+    tr.feed({"event": "step_update", "step_update": {
+        "step_index": 7, "state": "CANCELLED", "step_type": "tool", "tool_name": "call_mcp_tool",
+        "tool_info": {"name": "call_mcp_tool", "parameters": {"ServerName": "ztc-fuse", "ToolName": "delegate"}}}})
+    assert not tr.active_mcp and tr.active_tool is None and tr.tool_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_utc_job_ids_and_timestamps_with_legacy_compat(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import time as _time
+    from ztc_workfusion.jobstore import JOB_ID_RE, JobStore, new_job_id, utc_timestamp
+    from ztc_workfusion.session_store import SessionStore
+
+    fake_utc = _time.struct_time((2026, 12, 5, 18, 30, 45, 5, 339, 0))
+    fake_local = _time.struct_time((2026, 12, 5, 13, 30, 45, 5, 339, 0))
+    monkeypatch.setattr(_time, "gmtime", lambda *a: fake_utc)
+    monkeypatch.setattr(_time, "localtime", lambda *a: fake_local)
+
+    jid = new_job_id()
+    assert JOB_ID_RE.match(jid) and jid.startswith("wf_20261205_183045_")
+    assert utc_timestamp() == "2026-12-05T18:30:45Z"
+
+    # Index created_at uses UTC 'Z', and legacy local-time index entries still load
+    store = JobStore(tmp_path / "jobs")
+    legacy_id = "wf_20261205_063858_abcdef"
+    legacy_dir = tmp_path / legacy_id
+    legacy_dir.mkdir()
+    (tmp_path / "jobs").mkdir(parents=True)
+    (tmp_path / "jobs" / f"{legacy_id}.json").write_text(
+        json.dumps({"job_id": legacy_id, "job_dir": str(legacy_dir), "title": "old",
+                    "created_at": "2026-12-05 06:38:58"}),
+        encoding="utf-8",
+    )
+    new_dir = tmp_path / jid
+    new_dir.mkdir()
+    store.register(jid, new_dir, "new")
+    new_idx = json.loads((tmp_path / "jobs" / f"{jid}.json").read_text(encoding="utf-8"))
+    assert new_idx["created_at"] == "2026-12-05T18:30:45Z"
+    assert store.job_dir(legacy_id) == legacy_dir
+    assert store.recent_ids(10) == [jid, legacy_id]
+
+    # SessionStore updated_at uses UTC 'Z', and legacy sessions without 'Z' still load & upsert
+    sfile = tmp_path / "sessions.json"
+    sfile.write_text(json.dumps({
+        "legacy": {"conversation_id": "c-old", "model": "gemini-4-neon-high", "workspace_dir": "D:/w",
+                   "turns": 1, "last_job_id": legacy_id, "last_status": "SUCCESS",
+                   "updated_at": "2026-12-05 06:38:58"}
+    }), encoding="utf-8")
+    ss = SessionStore(sfile, tmp_path / "sessions.lock")
+    assert ss.get_conversation_id("legacy") == "c-old"
+    rec = ss.upsert("legacy", "c-old", "gemini-4-neon-high", "D:/w", jid, "SUCCESS",
+                    expected_conversation_id="c-old")
+    assert rec is not None and rec["turns"] == 2 and rec["updated_at"] == "2026-12-05T18:30:45Z"
+
+    # Detached runner.log uses UTC 'Z' timestamps
+    monkeypatch.undo()
+    mgr = JobManager(_config(tmp_path))
+    sub = await mgr.submit_task("UTC log check", "x", fuse_review="off")
+    await _wait(mgr, sub["job_id"])
+    rlog = (Path(sub["job_dir"]) / "runner.log").read_text(encoding="utf-8").splitlines()
+    assert rlog and all("T" in ln.split()[0] and ln.split()[0].endswith("Z") for ln in rlog)
 
 
 @pytest.mark.asyncio
