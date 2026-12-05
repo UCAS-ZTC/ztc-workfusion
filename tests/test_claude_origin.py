@@ -697,3 +697,23 @@ def test_update_claude_session_keeps_index_write_time(tmp_path: Path) -> None:
     assert store.update_claude_session("wf_20261205_000000_abcdef", {"session_id": "sess-1", "title": "T"})
     assert idx.stat().st_mtime_ns == old_ns
     assert store.read_entry("wf_20261205_000000_abcdef")["claude_session"]["title"] == "T"
+
+
+def test_env_fallback_when_parent_chain_is_broken(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = tmp_path / "cfg"
+    (cfg / "sessions").mkdir(parents=True)
+    (cfg / "sessions" / "4242.json").write_text(
+        json.dumps({"pid": 4242, "sessionId": "sess-from-pid", "cwd": "/w", "entrypoint": "cli", "name": "n"}),
+        encoding="utf-8")
+    monkeypatch.setenv("ZTC_WF_CLAUDE_CONFIG_DIR", str(cfg))
+    # The real process chain has no session file in this fake config dir, so the walk finds nothing.
+    monkeypatch.setenv("CLAUDE_PID", "4242")
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "sess-from-env")
+    assert find_claude_session()["session_id"] == "sess-from-pid"
+    monkeypatch.setenv("CLAUDE_PID", "999999")  # no such session file: the session id variable is used
+    assert find_claude_session()["session_id"] == "sess-from-env"
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "../bad")
+    assert find_claude_session() is None
+    # Explicit start pid / parent function (tests, other callers) never consult the environment.
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "sess-from-env")
+    assert find_claude_session(start_pid=1, get_ppid=lambda _p: None) is None

@@ -222,9 +222,30 @@ def find_claude_session(
             if nxt is None or isinstance(nxt, bool):
                 break
             cur = int(nxt)
+        if start_pid is None and get_ppid is None:
+            return _session_from_env(sessions_dir)
         return None
     except Exception:  # noqa: BLE001
         return None
+
+
+def _session_from_env(sessions_dir: Path) -> Optional[dict[str, Any]]:
+    """Fallback when the parent chain is broken (e.g. a shell utility that re-spawns itself, so a
+    process's recorded parent has already exited): Claude Code passes `CLAUDE_PID` and
+    `CLAUDE_CODE_SESSION_ID` to the processes it starts. The pid's session file is preferred (it is
+    current after `/clear`); the session id variable is the value at spawn time."""
+    raw_pid = os.environ.get("CLAUDE_PID", "").strip()
+    if raw_pid.isdigit():
+        data = _read_session_file(sessions_dir / f"{int(raw_pid)}.json")
+        sid = data.get("sessionId") if isinstance(data, dict) else None
+        if isinstance(sid, str) and sid.strip():
+            return {"session_id": sid.strip(), "pid": int(raw_pid), "cwd": data.get("cwd"),
+                    "entrypoint": data.get("entrypoint"), "name": data.get("name")}
+    env_sid = os.environ.get("CLAUDE_CODE_SESSION_ID", "").strip()
+    if env_sid and _is_safe_session_id(env_sid):
+        return {"session_id": env_sid, "pid": int(raw_pid) if raw_pid.isdigit() else None,
+                "cwd": None, "entrypoint": None, "name": None}
+    return None
 
 
 def _is_safe_session_id(session_id: str) -> bool:
