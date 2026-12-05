@@ -1,0 +1,125 @@
+"""Cross-process file primitives: atomic JSON writes, tolerant reads and OS-level file locks.
+
+Locks use msvcrt (Windows) or flock (POSIX). The OS drops them when the holding process dies,
+so a crashed runner never leaves a stale lock behind.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import threading
+import time
+from pathlib import Path
+from typing import Any, Optional
+
+if os.name == "nt":
+    import msvcrt
+else:  # pragma: no cover - exercised only on POSIX
+    import fcntl
+
+
+def atomic_write_json(path: Path, data: Any) -> None:
+    """Write JSON to a temp file and os.replace it in (retrying Windows sharing violations)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=1)
+    last_exc: Optional[BaseException] = None
+    for _ in range(60):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError as exc:  # reader holds the file open on Windows
+            last_exc = exc
+            time.sleep(0.05)
+    try:
+        os.remove(tmp)
+    except OSError:
+        pass
+    raise last_exc  # type: ignore[misc]
+
+
+def read_json(path: Path, default: Any = None) -> Any:
+    """Read JSON, retrying briefly on partial/locked files; return default if missing or unreadable."""
+    for _ in range(20):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                return json.load(fh)
+        except FileNotFoundError:
+            return default
+        except (PermissionError, json.JSONDecodeError, UnicodeDecodeError):
+            time.sleep(0.05)
+        except OSError:
+            return default
+    return default
+
+
+class FileLock:
+    """Exclusive, non-reentrant lock on a file (one byte), safe across processes."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+        self._fh = None
+
+    @property
+    def held(self) -> bool:
+        return self._fh is not None
+
+    def try_acquire(self) -> bool:
+        if self._fh is not None:
+            return True
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(self.path, "a+b")
+        try:
+            if os.name == "nt":
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:  # pragma: no cover
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            fh.close()
+            return False
+        self._fh = fh
+        return True
+
+    def acquire(self, timeout: float = 30.0, poll: float = 0.05) -> bool:
+        deadline = time.monotonic() + timeout
+        while True:
+            if self.try_acquire():
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(poll)
+
+    def release(self) -> None:
+        fh, self._fh = self._fh, None
+        if fh is None:
+            return
+        try:
+            if os.name == "nt":
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:  # pragma: no cover
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            fh.close()
+
+    def __enter__(self) -> "FileLock":
+        if not self.acquire():
+            raise TimeoutError(f"Could not acquire lock {self.path}")
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.release()
+
+
+def is_lock_held_elsewhere(path: Path) -> bool:
+    """True if another process (or handle) currently holds the lock file."""
+    probe = FileLock(path)
+    if probe.try_acquire():
+        probe.release()
+        return False
+    return True

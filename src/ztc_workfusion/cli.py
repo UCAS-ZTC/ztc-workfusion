@@ -1,0 +1,101 @@
+"""Command line for the coordinator's shell (no MCP round-trips needed).
+
+  python -m ztc_workfusion.cli wait   <job_id> [--timeout-min 720]   # blocks; prints the compact result
+  python -m ztc_workfusion.cli status <job_id>
+  python -m ztc_workfusion.cli list   [--limit 10] [--active]
+  python -m ztc_workfusion.cli cancel <job_id> [--reason TEXT]
+  python -m ztc_workfusion.cli audit  <job_id> [--reverify] [--max-bytes 16000]   # supervisor's evidence view
+
+`wait` is meant to run as a background Bash task: Claude Code re-invokes the coordinator when it
+exits, so waiting for a Gemini job costs no coordinator turns at all.
+Exit codes: 0 job reached a final state, 2 unknown job, 3 wait timed out (job still running).
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import dataclasses
+import json
+import sys
+import time
+from pathlib import Path
+from typing import Any, Optional
+
+from .config import WorkfusionConfig
+from .job_manager import JobManager
+from .process_utils import truncate_json_payload
+from .verify import format_audit
+
+
+def _print(obj: Any) -> None:
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[attr-defined]
+    except (AttributeError, OSError):
+        pass
+    parser = argparse.ArgumentParser(prog="ztc-wf")
+    parser.add_argument("--state-dir", default=None)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p_wait = sub.add_parser("wait")
+    p_wait.add_argument("job_id")
+    p_wait.add_argument("--timeout-min", type=float, default=720.0)
+    p_wait.add_argument("--interval", type=float, default=5.0)
+    p_status = sub.add_parser("status")
+    p_status.add_argument("job_id")
+    p_list = sub.add_parser("list")
+    p_list.add_argument("--limit", type=int, default=10)
+    p_list.add_argument("--active", action="store_true")
+    p_cancel = sub.add_parser("cancel")
+    p_cancel.add_argument("job_id")
+    p_cancel.add_argument("--reason", default="cancelled_from_cli")
+    p_audit = sub.add_parser("audit")
+    p_audit.add_argument("job_id")
+    p_audit.add_argument("--reverify", action="store_true", help="re-run the cross-checks now (servers too)")
+    p_audit.add_argument("--max-bytes", type=int, default=16000)
+    # also accept --state-dir after the subcommand
+    for p in (p_wait, p_status, p_list, p_cancel, p_audit):
+        p.add_argument("--state-dir", dest="state_dir_sub", default=None)
+    args = parser.parse_args(argv)
+
+    config = WorkfusionConfig.from_env()
+    state_dir = getattr(args, "state_dir_sub", None) or args.state_dir
+    if state_dir:
+        config = dataclasses.replace(config, state_dir=Path(state_dir))
+    mgr = JobManager(config)
+
+    if args.cmd == "wait":
+        deadline = time.monotonic() + args.timeout_min * 60
+        while True:
+            terminal, payload = mgr.snapshot(args.job_id)
+            if terminal:
+                _print(payload)
+                return 2 if "error" in payload and "status" not in payload else 0
+            if time.monotonic() >= deadline:
+                payload["note"] = f"wait timed out after {args.timeout_min} min; job still running"
+                _print(truncate_json_payload(payload, config.max_return_bytes))
+                return 3
+            time.sleep(max(1.0, args.interval))
+    if args.cmd == "status":
+        terminal, payload = mgr.snapshot(args.job_id)
+        _print(payload)
+        return 2 if "error" in payload and "status" not in payload else 0
+    if args.cmd == "list":
+        _print(mgr.list_jobs(limit=args.limit, active_only=args.active))
+        return 0
+    if args.cmd == "cancel":
+        _print(asyncio.run(mgr.cancel_task(args.job_id, reason=args.reason)))
+        return 0
+    if args.cmd == "audit":
+        a = mgr.audit(args.job_id, reverify=args.reverify)
+        sys.stdout.write(format_audit(a, max(2000, args.max_bytes)))
+        return 2 if a.get("error") else 0
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

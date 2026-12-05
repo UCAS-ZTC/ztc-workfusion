@@ -1,0 +1,204 @@
+{
+  "type": "object",
+  "properties": {
+    "outcome": {
+      "type": "string",
+      "enum": [
+        "success",
+        "partial",
+        "blocked",
+        "failed"
+      ],
+      "description": "Verdict on the task itself: success = every requested step done and checked; partial = some done; blocked = could not proceed (see needs_decision); failed = attempted and did not work."
+    },
+    "summary": {
+      "type": "string",
+      "description": "At most 300 characters: what was done and the key result. No raw logs."
+    },
+    "changes": {
+      "type": "array",
+      "description": "Every file created or modified.",
+      "items": {
+        "type": "object",
+        "properties": {
+          "host": {
+            "type": "string",
+            "description": "local or one of the configured SSH host aliases"
+          },
+          "path": {
+            "type": "string"
+          },
+          "lines": {
+            "type": "string",
+            "description": "Changed line range if useful, e.g. 120-158"
+          },
+          "what": {
+            "type": "string"
+          },
+          "md5": {
+            "type": "string",
+            "description": "md5 after the change, when the file was synced between hosts"
+          }
+        },
+        "required": [
+          "host",
+          "path",
+          "what"
+        ]
+      }
+    },
+    "server_jobs": {
+      "type": "array",
+      "description": "Jobs or processes started (or found) that keep running after this task ends.",
+      "items": {
+        "type": "object",
+        "properties": {
+          "host": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string",
+            "description": "gq job id, PID or session name"
+          },
+          "kind": {
+            "type": "string",
+            "description": "gq, nohup, tmux or other"
+          },
+          "state": {
+            "type": "string",
+            "description": "queued, running, done or failed at report time"
+          },
+          "log": {
+            "type": "string"
+          },
+          "output_dir": {
+            "type": "string"
+          },
+          "eta": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "host",
+          "id",
+          "kind",
+          "state"
+        ]
+      }
+    },
+    "checks": {
+      "type": "array",
+      "description": "Each verification the task asked for (smoke tests, md5 comparisons, shape checks, job started).",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "result": {
+            "type": "string",
+            "enum": [
+              "pass",
+              "fail",
+              "not_run"
+            ]
+          },
+          "detail": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "result"
+        ]
+      }
+    },
+    "numbers": {
+      "type": "array",
+      "description": "Key numbers copied verbatim from files or command outputs seen in THIS job, each with its source. Never rounded or estimated. Values are cross-checked against the job's tool outputs.",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string",
+            "description": "host:path (and key or line)"
+          },
+          "computed_by": {
+            "type": "string",
+            "description": "Only for a number you calculated: the script path or command that produced it (must have been run in this job)."
+          }
+        },
+        "required": [
+          "name",
+          "value",
+          "source"
+        ]
+      }
+    },
+    "artifacts": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Files with longer material (notes, logs excerpts, figures), host:path."
+    },
+    "fuse_review": {
+      "type": "object",
+      "description": "Independent review via ztc-fuse (Opus 5.5). Calls are counted from the job's tool stream.",
+      "properties": {
+        "used": {
+          "type": "boolean"
+        },
+        "calls": {
+          "type": "integer"
+        },
+        "findings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "fixes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "rejected": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Findings you did not act on, each with the reason."
+        }
+      },
+      "required": [
+        "used"
+      ]
+    },
+    "open_issues": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Unresolved errors, warnings, assumptions, anything not verified."
+    },
+    "needs_decision": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Questions only the coordinator can answer (research choices, deletions, sudo, test-set use)."
+    }
+  },
+  "required": [
+    "outcome",
+    "summary"
+  ]
+}

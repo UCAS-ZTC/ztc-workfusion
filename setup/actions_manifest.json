@@ -1,0 +1,96 @@
+{
+  "schema_version": "1.2",
+  "project": "ztc-workfusion",
+  "project_root": "<this repo>",
+  "environment": {
+    "uv_bin": "<uv.exe>",
+    "node_bin": "<node.exe used by ztc-fuse>",
+    "agy_bin": "%LOCALAPPDATA%/agy/bin/agy.exe",
+    "agy_global_config_root": "%USERPROFILE%/.gemini/config",
+    "agy_global_mcp_config": "%USERPROFILE%/.gemini/config/mcp_config.json",
+    "agy_global_plugins_dir": "%USERPROFILE%/.gemini/config/plugins",
+    "agy_global_skills_dir": "%USERPROFILE%/.gemini/config/skills",
+    "claude_skills_dir": "%USERPROFILE%/.claude/skills"
+  },
+  "constraints": {
+    "allowed_models": [
+      "gemini-4-neon-high",
+      "gemini-4-neon-xhigh"
+    ],
+    "default_model": "gemini-4-neon-high",
+    "forbid_recursion_home": "%USERPROFILE%/.cursor/ztc-fuse/claude-code/home",
+    "allowed_ssh_hosts": [
+      "<GPU_HOST>",
+      "<BOARD_HOST>"
+    ]
+  },
+  "actions": [
+    {
+      "id": "register_workfusion_in_claude_code",
+      "description": "Register ztc-workfusion MCP into target CV research project's .mcp.json (recommended project-scope).",
+      "template_file": ".mcp.example.json",
+      "verify": "Run `/mcp` in Claude Code and call `wf_health_check`."
+    },
+    {
+      "id": "register_ztc_fuse_in_agy",
+      "description": "Register existing standalone ztc-fuse (Claude Opus 5.5 reviewer) into Antigravity CLI (`agy.exe`) without merging codebases.",
+      "script": "setup/register_ztc_fuse_to_agy.ps1",
+      "mcp_entry": {
+        "name": "ztc-fuse",
+        "type": "stdio",
+        "command": "<node.exe>",
+        "args": [
+          "%USERPROFILE%/.cursor/ztc-fuse/claude-code/launcher.js"
+        ],
+        "env": {
+          "CLAUDE_CONFIG_DIR": "%USERPROFILE%/.cursor/ztc-fuse/claude-code/home"
+        },
+        "timeoutSeconds": 960
+      },
+      "verify": "Run `agy.exe mcp list` and `wf_health_check` -> expect `fuse_mcp_registered: true` and `fuse_timeout_ok: true`."
+    },
+    {
+      "id": "sync_cv_skills_to_agy",
+      "description": "Optionally copy selected CV/PyTorch engineering skills from ~/.claude/skills into project .agents/skills or ~/.gemini/config/skills so Gemini 4 Neon can load them on demand.",
+      "script": "setup/sync_cv_skills_to_agy.ps1",
+      "recommended_skills": [
+        "cv-training",
+        "pytorch-training-loop",
+        "ml-debugging",
+        "experiment-tracking",
+        "hyperparameter-tuning",
+        "model-evaluation",
+        "reproducible-ml",
+        "imbalanced-data",
+        "data-cleaning",
+        "yolo",
+        "yolo-datasets",
+        "yolo-training",
+        "yolo-tuning",
+        "yolo-inference",
+        "yolo-models",
+        "yolo-export",
+        "pandas-patterns",
+        "exploratory-data-analysis"
+      ],
+      "verify": "Inspect target skills folder and confirm SKILL.md files exist."
+    },
+    {
+      "id": "deploy_project_rules",
+      "description": "Copy and tailor templates/CLAUDE.md.template and templates/GEMINI.md.template into target CV research workspace.",
+      "templates": [
+        "templates/CLAUDE.md.template",
+        "templates/GEMINI.md.template"
+      ]
+    },
+    {
+      "id": "verify_privacy_and_account_safety",
+      "description": "Manual checklist: disable Antigravity telemetry/model-improvement data sharing for unpublished papers; verify no legacy 3rd-party tools reuse ~/.claude/.credentials.json; verify ~/.cursor/ztc-fuse/claude-code/home does NOT register ztc-workfusion."
+    },
+    {
+      "id": "run_smoke_tests",
+      "description": "Run local zero-quota pytest suite, then run one read-only <GPU_HOST> smoke task via wf_submit_task(read_only=True).",
+      "command": ".venv/Scripts/python.exe -m pytest -q"
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+state/
+.workfusion/
+*.log
+# local working notes and machine-specific config (not for the public repo)
+CLAUDE_HANDOFF.md
+.claude/
+.mcp.json
+*.bak*

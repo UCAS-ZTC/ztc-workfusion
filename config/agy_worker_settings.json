@@ -1,0 +1,8 @@
+{
+  "toolPermission": "always-proceed",
+  "agentMode": "accept-edits",
+  "enableTerminalSandbox": false,
+  "notifications": false,
+  "showTips": false,
+  "showFeedbackSurvey": false
+}

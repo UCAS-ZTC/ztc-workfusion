@@ -1,0 +1,62 @@
+# 协调人使用 ztc-workfusion 的规范（Claude = 导师与主管，Gemini 4 Neon = 工程主力）
+
+## 分工
+- Gemini 4 Neon 是工程和实验的主力（它的周额度约为 Claude 的两倍）。凡是工程活都先派给它：写或改脚本、冒烟测试、
+  向 gq 提交作业并确认启动、收集日志和指标、诊断失败、同步代码并核对 md5、盘点文件、巡检。
+- Claude 是导师和主管：定研究设计和验收标准，写任务书，派活，检查，送审，解读读数，做研究决定，写论文。
+  只有两种情况 Claude 自己动手：Gemini 用同一个 session_key 两轮（含一次 xhigh）还没解决；或者活里含有研究判断。
+- 不派给 Gemini：研究决定（臂、判据、阈值、测试集读取）、读数解读、论文正文、给用户的汇报。
+
+## 不完全相信 Gemini：三层检查
+1. 自动核对：每个回执都带 `verification`。它不信回执，只看这次作业真实跑过的工具调用和服务器上的现状：
+   - 改动文件的 md5；
+   - 作业在 gq 里的记录和日志；
+   - 每个数字的数值和出处是否出现在 Gemini 自己读到的输出里；
+   - 实际调用 ztc-fuse 的次数和回执声称的次数是否一致；
+   - 是否越权：只读作业里写文件、批量 kill、sudo、连接名单外的主机。
+   `flags` 不为空时，先查清楚再用结果。
+2. 协调人抽查：凡是要进入决定或论文的数字，协调人自己再读一遍出处。用 `wf_audit_task` 看该数字在原始输出里的那一行，
+   或者用一条 ssh 命令读源文件。代码改动看关键 diff。抽查发现一处不对，就把这一轮的全部数字当作未核实。
+3. 独立审核：
+   - Gemini 写的代码，上 GPU 之前由 Gemini 自己调用 ztc-fuse（Opus 5.5）审核。`fuse_review="auto"` 是默认；
+     正式训练、评测、数据处理用 `"required"`。
+   - 读数、设计和结论照旧由协调人送 ztc-fuse 复核。
+
+## 每个任务的步骤（约 3 个协调人轮次）
+1. 调用 `wf_submit_task`，写一份自足的任务书（见下方模板），每条工作流用一个固定的 `session_key`。
+2. 立刻用 Bash `run_in_background=true` 运行返回的 `wait_command`，然后去做别的事或结束本轮。
+   不要循环调用 `wf_poll_task`，也不要用 sleep 盯着。
+3. 读回执，顺序是：
+   1. `verification.flags`；
+   2. `report.outcome` 和 `checks`；
+   3. `numbers`；
+   4. `server_jobs`；
+   5. `needs_decision` 和 `open_issues`。
+   然后按上面第 2 层抽查，再做决定。gq 长作业用后台 `ssh <GPU_HOST> gq wait <ids>` 等，或者派一个只读的 Gemini 巡检任务。
+
+## 任务书模板
+```
+目标：一句话说明要得到什么（以及为什么，便于它判断边界）。
+背景：要先读的文件（本地或服务器路径）、相关设计或审核记录。
+步骤：编号列出；能写成命令的直接写命令。
+验收检查：可以由脚本判定的条件（例如损失有限且下降、输出文件存在、md5 一致、作业在 gq 里是 running）。
+不许碰：已有输出、测试集、其他工作流的作业、DECISIONS.md（除非明确要求）。
+要报告：数字的名字和出处文件；作业 id 和日志路径；做到哪一步停下（例如"提交并确认启动后结束，不等训练完"）。
+```
+
+## 模型与开关
+- `gemini-4-neon-high`（默认）：日常工程活。`gemini-4-neon-xhigh`：难调的 bug、high 一轮没解决的问题、跨多个文件的诊断。
+- `read_only=True`：只看不改（盘点、诊断、巡检）。这条只写在任务书里，没有沙箱强制；越权会出现在 `verification.flags` 里。
+- `fuse_review`：
+  - `"auto"`：默认，由 Gemini 自己判断要不要审；
+  - `"required"`：启动任何作业前至少审一次；
+  - `"off"`：纯查看任务。
+- `ssh_hosts=["<GPU_HOST>","<BOARD_HOST>"]`：只在板子测速这类任务里使用。
+- `timeout_minutes`：默认 60，最多 240。长训练放进 gq，不要让 Gemini 前台等。
+
+## 异常处理
+- `AUTH_REQUIRED`：请用户在终端里运行一次 `agy` 重新登录。
+- `QUOTA_EXCEEDED`：暂停派活，告诉用户。
+- `CIRCUIT_BROKEN` / `TIMEOUT`：先看 `recent_trace`、`launch_commands` 和 `wf_audit_task`，再用同一个 session_key 提交更正后的任务书。
+- 回执和核对结果矛盾：以核对和协调人自己读到的为准。在同一个 session 里把矛盾告诉 Gemini，要求它更正；连续两次出现，就改用更窄的任务书。
+- 方向变了或上下文太长：`wf_manage_sessions(action="reset", session_key=…)`。

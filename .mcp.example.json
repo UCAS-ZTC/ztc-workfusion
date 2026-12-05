@@ -1,0 +1,26 @@
+{
+  "mcpServers": {
+    "ztc-workfusion": {
+      "command": "<path to uv.exe>",
+      "args": [
+        "--directory",
+        "<path to this repo, e.g. D:/tools/ztc-workfusion>",
+        "run",
+        "--offline",
+        "--quiet",
+        "ztc-workfusion"
+      ],
+      "env": {
+        "PYTHONUTF8": "1",
+        "UV_LINK_MODE": "copy",
+        "ZTC_WF_AGY_BIN": "<%LOCALAPPDATA%/agy/bin/agy.exe, written out>",
+        "ZTC_WF_DEFAULT_WORKSPACE": "<your project folder, the one with GEMINI.md>",
+        "ZTC_WF_DEFAULT_MODEL": "gemini-4-neon-high",
+        "ZTC_WF_MAX_CONCURRENT": "4",
+        "ZTC_WF_ALLOWED_SSH_HOSTS": "<GPU_HOST>[,<BOARD_HOST>]",
+        "ZTC_WF_DEFAULT_SSH_HOSTS": "<GPU_HOST>",
+        "ZTC_WF_GQ_ROOT": "<GQ_ROOT or off if you do not use gq>"
+      }
+    }
+  }
+}

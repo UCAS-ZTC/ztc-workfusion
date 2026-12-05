@@ -1,0 +1,472 @@
+"""Pure helpers for driving unmodified `agy` in headless stream-json mode.
+
+Event format verified against agy 1.5.21 on 2026-12-05 (tests/fixtures/agy_stream_probe.ndjson):
+  {"event":"init","conversation_id":..., "init":{"model","cwd","tools","permission_mode",...}}
+  {"event":"step_update","step_update":{"step_index","state":"ACTIVE|DONE|ERROR",
+       "step_type":"user_input|agent_response|tool|finish","tool_name",
+       "tool_info":{"name","parameters","output"|"error":{"type","message"}},"usage",...}}
+  {"event":"result","result":{"conversation_id","status":"SUCCESS",...,"response",
+       "structured_output","duration_seconds","num_turns","usage"}}
+A failed tool call arrives as state "ERROR"; a shell command with a non-zero exit code arrives as
+state "DONE" whose output starts with "Command exited with code N.".
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+from collections import deque
+from pathlib import Path
+from typing import Any, Optional
+
+from .models import JobStatus
+
+# Scrubbed before spawning agy: Claude Code / account-switcher settings (CLAUDE*, incl. CLAUDECODE=1 which makes a
+# nested Claude Code - e.g. the ztc-fuse reviewer - refuse to start), Anthropic keys, and this package's own
+# Python environment (so `python` in the agent's shell is not the ztc-workfusion venv).
+SCRUBBED_ENV_PREFIXES: tuple[str, ...] = ("CLAUDE", "ANTHROPIC_")
+SCRUBBED_ENV_NAMES: frozenset[str] = frozenset({"PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "VIRTUAL_ENV_PROMPT",
+                                                "UV_PROJECT_ENVIRONMENT", "UV_RUN_RECURSION_DEPTH"})
+
+
+def _under(path: str, root: str) -> bool:
+    p, r = os.path.normcase(os.path.normpath(path)), os.path.normcase(os.path.normpath(root))
+    return p == r or p.startswith(r.rstrip("\\/") + os.sep)
+
+
+def build_clean_worker_env(base_env: Optional[dict[str, str]] = None) -> dict[str, str]:
+    source = dict(os.environ if base_env is None else base_env)
+    venvs = [v for v in {source.get("VIRTUAL_ENV", ""), sys.prefix if sys.prefix != sys.base_prefix else ""} if v]
+    cleaned = {
+        k: v for k, v in source.items()
+        if not k.upper().startswith(SCRUBBED_ENV_PREFIXES) and k.upper() not in SCRUBBED_ENV_NAMES
+    }
+    for key in [k for k in cleaned if k.upper() == "PATH"]:
+        parts = [p for p in cleaned[key].split(os.pathsep) if p and not any(_under(p, v) for v in venvs)]
+        cleaned[key] = os.pathsep.join(parts)
+    cleaned["PYTHONUTF8"] = "1"
+    return cleaned
+
+
+# --------------------------------------------------------------------------------------------
+# Task brief
+# --------------------------------------------------------------------------------------------
+
+FUSE_MODES = ("auto", "required", "off")
+
+
+def normalize_fuse_mode(value: Any) -> str:
+    """'auto' | 'required' | 'off'; booleans map to required/off (older callers)."""
+    if isinstance(value, bool):
+        return "required" if value else "off"
+    v = str(value or "auto").strip().lower()
+    if v not in FUSE_MODES:
+        raise ValueError(f"fuse_review must be one of {FUSE_MODES}, got '{value}'.")
+    return v
+
+def build_prompt_document(
+    *,
+    job_id: str,
+    task_title: str,
+    task_spec: str,
+    model: str,
+    job_dir: Path,
+    ssh_hosts: tuple[str, ...],
+    read_only: bool,
+    fuse_review: str,
+    fuse_review_focus: Optional[str],
+    fuse_mcp_name: str,
+    max_fuse_review_calls: int,
+) -> str:
+    """UTF-8 task brief written to <job_dir>/prompt.md (avoids the Windows command-line limit).
+
+    Project-specific rules live in the workspace's GEMINI.md, which agy loads by itself.
+    """
+    hosts = ", ".join(f"`{h}`" for h in ssh_hosts) if ssh_hosts else "none (local-only job; no SSH host is allowed)"
+    jd = (job_dir / "artifacts").as_posix()
+    tmp = f"/tmp/wf_{job_id}_*"
+    if read_only:
+        scratch = (
+            f"except inside the local artifact directory `{jd}` and server scratch files named `{tmp}`. "
+            if ssh_hosts else f"except inside the local artifact directory `{jd}`. "
+        )
+        scope_rule = (
+            "**READ-ONLY job.** Do not create, edit, move or delete any file, locally or on any server, "
+            f"{scratch}"
+            "Do not submit, cancel, stop or kill any job or process. Inspect, measure and report only."
+        )
+    else:
+        scope_rule = (
+            "Change only what the task asks for. Never delete or overwrite existing experiment outputs, "
+            "datasets, checkpoints or records; write new outputs to new paths. If something old is in the "
+            "way, stop and report it under `needs_decision` instead of removing it."
+        )
+    mode = normalize_fuse_mode(fuse_review)
+    focus = f" Review focus from the coordinator: {fuse_review_focus.strip()}." if (
+        fuse_review_focus and fuse_review_focus.strip()) else ""
+    how = (
+        f"How: tool `delegate` of the `{fuse_mcp_name}` MCP server with backend \"claude\", model "
+        "\"claude-opus-5-5\", timeout_sec 900. The reviewer cannot see this job and cannot reach the server. "
+        "Preferred: mode \"no-tools\", effort \"xhigh\", with everything pasted into the prompt (one billed call): "
+        "goal of the code, the full diff or file (code and configs only, never data), how it will be run (gq "
+        "job JSON), and what to check - formulas and losses, tensor shapes and broadcasting, gradient flow "
+        "(`.detach()`, frozen parts), train/eval switches, frame/time indexing (off-by-one, causality), data "
+        "splits and leakage, seeds, resource settings. If it must read several files, copy them (code only) "
+        f"into `{jd}/review/` and use mode \"read-only\", cwd that folder, effort \"high\", and tell it to read "
+        "all files in one batch. Ask for numbered findings with severity. A call can take up to 15 minutes; if it "
+        "fails or times out, retry once with effort \"high\". Treat findings as claims: check each, fix the valid "
+        "ones, and record fixed and rejected ones (with reason) in `fuse_review`."
+    )
+    if mode == "required":
+        fuse_rule = (
+            f"**Independent review REQUIRED** (at least 1, at most {max_fuse_review_calls} calls): before "
+            f"launching any GPU or long job and before your final checks, get your code reviewed.{focus} {how} "
+            "If the tool fails or is missing, do not launch long jobs; report it in `open_issues`."
+        )
+    elif mode == "auto":
+        fuse_rule = (
+            f"**Independent review AVAILABLE** (you decide; at most {max_fuse_review_calls} calls): use it before "
+            "launching a GPU training or any job longer than about 1 GPU-hour that runs code you wrote or "
+            "changed, after non-trivial edits to losses, metrics, data pipelines, evaluation or sampling code, and "
+            "when the same bug survives 2 fixes. Skip it for read-only inventories, status collection and trivial "
+            f"edits.{focus} {how}"
+        )
+    else:
+        fuse_rule = f"Do not call `{fuse_mcp_name}` in this job (`fuse_review.used=false`)."
+
+    if ssh_hosts:
+        ssh_rule = (
+            f"SSH only to {hosts}, always with `-o BatchMode=yes`. Never connect to any other host and never "
+            "answer interactive password prompts."
+        )
+        shell_rule = (
+            "Your terminal is Windows PowerShell. Put remote commands in single quotes, e.g. "
+            f"`ssh -o BatchMode=yes {ssh_hosts[0]} 'cd /path; ls'`. For anything longer "
+            "than one line or containing "
+            f"single quotes, write a bash script (LF line endings) into `{jd}`, `scp` it to `{tmp}` on the "
+            "server and run it with `bash`. PowerShell has no `<` redirection and expands `$var` inside double quotes."
+        )
+    else:
+        ssh_rule = (
+            "No SSH host is allowed in this job (local-only). Do not run `ssh`, `scp`, `rsync` or connect to any "
+            "remote host."
+        )
+        shell_rule = (
+            "Your terminal is Windows PowerShell. PowerShell has no `<` redirection and expands `$var` inside double "
+            f"quotes; put temporary scripts in `{jd}`."
+        )
+
+    rules = [
+        "You run headless: nobody can answer a question or a permission prompt. Never use ask_question / "
+        "ask_permission style tools; decide the safe option yourself or list the question under `needs_decision`.",
+        ssh_rule,
+        shell_rule,
+        scope_rule,
+        "Never run blanket kills (`pkill python`, `killall`, `fuser -k`, patterns shared with other jobs). "
+        "Stop only processes or queue jobs you started yourself, by exact PID or job id.",
+        "Never write secrets (passwords, tokens, keys) into files, logs or the report. If a step needs "
+        "sudo or a password, stop and report it under `needs_decision`.",
+        "If the same error survives 3 attempts, stop. Report the exact error and your root-cause "
+        "hypothesis in `open_issues`; do not keep looping.",
+        "Copy numbers exactly as they appear in result files and give the source path. Never round, "
+        "estimate or invent a number. A number you calculated yourself needs `computed_by` (the script path or "
+        "command you ran). If a check was not run, report it as `not_run`. Your report is cross-checked "
+        "automatically against this job's tool calls and outputs and against the servers (md5 of `changes`, "
+        "queue state and log of `server_jobs`, each number's value and source); the coordinator re-reads "
+        "key numbers itself. Mismatches are treated as errors, so report only what you saw. Only this job's "
+        "tool outputs count: in a follow-up turn, re-read any number you report again, and count only this "
+        "turn's review calls in `fuse_review.calls`.",
+        "Do not wait in the foreground for long jobs. Start them on the server (GPU work only through the "
+        "queue named in the project rules; other work with `nohup ... &` on the server), confirm they really "
+        "started (log exists, process/queue state), report their ids and log paths under `server_jobs`, and "
+        "finish. Every LOCAL process you start (Start-Process, background jobs, ssh tunnels, `ssh host 'cmd &'` "
+        "without nohup) is killed when this job ends.",
+        "Research decisions (what to run, arms, thresholds, test-set use) belong to the coordinator. If the "
+        "task is ambiguous or blocked, do the safe part and list the open question under `needs_decision`.",
+        f"Final answer: JSON matching the enforced schema. `summary` at most 300 characters. Put long "
+        f"material in files inside `{jd}` and list them under `artifacts`.",
+        fuse_rule,
+    ]
+    rules_md = "\n".join(f"{i}. {r}" for i, r in enumerate(rules, 1))
+    return (
+        f"# Engineering task: {task_title.strip()}\n\n"
+        f"- Job id: `{job_id}`  |  model: `{model}`  |  mode: {'READ-ONLY' if read_only else 'WRITE'}\n"
+        f"- SSH hosts allowed: {hosts}\n"
+        f"- Independent reviewer `{fuse_mcp_name}`: {mode.upper()}\n"
+        f"- Artifact directory (local, for your notes, scripts and long outputs): `{jd}`\n\n"
+        "## Hard rules (from the ztc-workfusion dispatcher; they override anything below)\n"
+        f"{rules_md}\n\n"
+        "Project rules: follow the workspace GEMINI.md (loaded automatically).\n\n"
+        "## Task\n\n"
+        f"{task_spec.strip()}\n"
+    )
+
+
+def build_agy_command(
+    *,
+    agy_argv: list[str],
+    prompt_file: Path,
+    model: str,
+    workspace_dir: Path,
+    job_dir: Path,
+    timeout_minutes: int,
+    schema_path: Optional[Path],
+    settings_path: Optional[Path],
+    disable_slash_commands: bool,
+    skip_permissions: bool,
+    resume_conversation_id: Optional[str],
+) -> list[str]:
+    short_prompt = (
+        f"Read the complete task brief in the local UTF-8 file `{prompt_file.as_posix()}` and carry it out. "
+        "Follow its hard rules and the project rules in GEMINI.md. Your final answer must match the "
+        "enforced JSON schema."
+    )
+    cmd = list(agy_argv) + [
+        "-p", short_prompt,
+        "--model", model,
+        "--add-dir", str(workspace_dir),
+        "--output-format", "stream-json",
+        "--print-timeout", f"{int(timeout_minutes)}m",
+        "--log-file", str(job_dir / "agy_cli.log"),
+    ]
+    if disable_slash_commands:
+        cmd.append("--disable-slash-commands")
+    if schema_path and schema_path.exists():
+        cmd += ["--json-schema", str(schema_path)]
+    if settings_path and settings_path.exists():
+        cmd += ["--settings", str(settings_path)]
+    if skip_permissions:
+        cmd.append("--dangerously-skip-permissions")
+    if resume_conversation_id:
+        cmd += ["--conversation", resume_conversation_id]
+    return cmd
+
+
+# --------------------------------------------------------------------------------------------
+# Stream parsing and circuit breaker
+# --------------------------------------------------------------------------------------------
+
+_EXIT_RE = re.compile(r"\s*Command exited with code (-?\d+)")
+# Polling/waiting tools: they neither count toward the tool-call cap nor break a failure streak.
+_WAIT_TOOLS = frozenset({"wait", "wait_5_seconds", "command_status"})
+# Remote work that keeps running after the agent ends (reported even when the job fails). Local background
+# processes are not listed: they die with the job (Windows Job object, kill-on-close).
+_LAUNCH_RE = re.compile(r"gq\s+submit|\bnohup\b|\btmux\s+new|\bsetsid\b|\bsbatch\b|\bscreen\s+-d",
+                        re.IGNORECASE)
+_FILE_KEYS = ("TargetFile", "AbsolutePath", "Path", "File")
+# Write tools whose parameters may carry the file content (agy 1.5.21's write_file/edit_file carry only the path;
+# their scripts are scanned from disk after the job, see verify.script_launches).
+_CONTENT_WRITE_TOOLS = frozenset({"write_to_file", "write_file", "edit_file", "replace_file_content",
+                                  "multi_replace_file_content", "sed_file"})
+_PREVIEW_KEYS = ("CommandLine", "Command", "AbsolutePath", "TargetFile", "Path", "File", "Query", "Url", "Pattern")
+
+
+def _one_line(text: str, limit: int) -> str:
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _param_preview(params: Any, limit: int = 110) -> str:
+    if not isinstance(params, dict):
+        return ""
+    for key in _PREVIEW_KEYS:
+        if isinstance(params.get(key), str) and params[key].strip():
+            return _one_line(params[key], limit)
+    for val in params.values():
+        if isinstance(val, str) and val.strip():
+            return _one_line(val, limit)
+    return ""
+
+
+def is_fuse_tool(name: Any, params: Any = None, fuse_name: str = "ztc-fuse") -> bool:
+    """A call of the ztc-fuse `delegate` tool (not delegate_list, not another server's delegate). agy 1.5 routes
+    MCP tools through `call_mcp_tool` with ServerName / ToolName; a direct `<server>_delegate` name is accepted."""
+    n = str(name or "").lower()
+    f = fuse_name.lower()
+    if n == "call_mcp_tool":
+        if not isinstance(params, dict):
+            return False
+        server = str(params.get("ServerName") or params.get("serverName") or "").strip().lower()
+        tool = str(params.get("ToolName") or params.get("toolName") or "").strip().lower()
+        return server == f and tool == "delegate"
+    squash = lambda s: re.sub(r"[-_]", "", s)  # noqa: E731
+    return squash(f) in squash(n) and n.endswith("delegate")
+
+
+def nonzero_exit_code(output: Any) -> Optional[int]:
+    if not isinstance(output, str):
+        return None
+    m = _EXIT_RE.match(output)
+    if not m:
+        return None
+    code = int(m.group(1))
+    return code if code != 0 else None
+
+
+class StreamTracker:
+    """Consumes agy stream-json events; tracks progress and decides when to break the circuit."""
+
+    def __init__(self, max_tool_calls: int, max_consecutive_failures: int, trace_len: int = 8,
+                 fuse_name: str = "ztc-fuse") -> None:
+        self.fuse_name = fuse_name
+        self.max_tool_calls = max_tool_calls
+        self.max_consecutive_failures = max_consecutive_failures
+        self.conversation_id: Optional[str] = None
+        self.tool_calls = 0
+        self.tool_errors = 0
+        self.consecutive_failures = 0
+        self.active_tool: Optional[str] = None
+        self.trace: deque[str] = deque(maxlen=trace_len)
+        self.last_text = ""
+        self.tokens = 0  # model tokens processed so far (input + output + cache reads, summed per response step)
+        self.result: Optional[dict[str, Any]] = None
+        self.permission_mode: Optional[str] = None
+        self.config_problem: Optional[str] = None
+        self.history: list[str] = []  # every finished tool call (kept in full_result.json)
+        self.launches: list[str] = []  # commands that start long-lived work
+        self.step_errors: list[str] = []  # ERROR states on non-tool steps (model / quota errors)
+        self.fuse_calls = 0  # finished calls to the ztc-fuse `delegate` tool (observed, not claimed)
+        self.fuse_failed = 0
+        self._seen_steps: set[tuple[Any, Any]] = set()
+
+    def feed(self, ev: dict[str, Any]) -> Optional[str]:
+        """Update state from one event; return a circuit-breaker reason if the job must stop."""
+        etype = ev.get("event")
+        if etype == "init":
+            if ev.get("conversation_id"):
+                self.conversation_id = str(ev["conversation_id"])
+            init = ev.get("init") or {}
+            self.permission_mode = init.get("permission_mode")
+            if self.permission_mode and self.permission_mode != "always-proceed":
+                self.config_problem = (f"agy started with permission_mode '{self.permission_mode}'; headless jobs "
+                                       "need 'always-proceed' (toolPermission in config/agy_worker_settings.json)")
+                return self.config_problem
+            return None
+        if etype == "result":
+            self.result = ev.get("result") or {}
+            if self.result.get("conversation_id"):
+                self.conversation_id = str(self.result["conversation_id"])
+            return None
+        if etype != "step_update":
+            return None
+
+        su = ev.get("step_update") or {}
+        if su.get("conversation_id") and not self.conversation_id:
+            self.conversation_id = str(su["conversation_id"])
+        stype, state = su.get("step_type"), su.get("state")
+
+        if state == "ERROR" and stype != "tool":
+            err = su.get("error")
+            msg = err.get("message") or err.get("type") if isinstance(err, dict) else err
+            self.step_errors.append(_one_line(str(msg or json.dumps(su, ensure_ascii=False)), 400))
+            return None
+        if stype == "agent_response":
+            if isinstance(su.get("text_delta"), str) and su["text_delta"].strip():
+                self.last_text = (self.last_text + su["text_delta"])[-1500:]
+            usage = su.get("usage")
+            resp_key = (su.get("step_index"), "response")
+            if state == "DONE" and isinstance(usage, dict) and resp_key not in self._seen_steps:
+                self._seen_steps.add(resp_key)
+                for k in ("input_tokens", "output_tokens", "cache_read_tokens"):
+                    try:
+                        self.tokens += int(usage.get(k) or 0)
+                    except (TypeError, ValueError):
+                        pass
+            return None
+        if stype != "tool":
+            return None
+
+        info = su.get("tool_info") or {}
+        name = su.get("tool_name") or info.get("name") or "tool"
+        preview = _param_preview(info.get("parameters"))
+        if state == "ACTIVE":
+            self.active_tool = f"{name}: {preview}" if preview else str(name)
+            return None
+        if state not in ("DONE", "ERROR"):
+            return None
+        step_key = (su.get("step_index"), state)
+        if su.get("step_index") is not None and step_key in self._seen_steps:
+            return None  # duplicate terminal event for the same step
+        self._seen_steps.add(step_key)
+
+        self.active_tool = None
+        params = info.get("parameters") if isinstance(info.get("parameters"), dict) else {}
+        full_cmd = params.get("CommandLine")
+        if isinstance(full_cmd, str) and _LAUNCH_RE.search(full_cmd):
+            self.launches.append(_one_line(full_cmd, 300))
+        elif name in _CONTENT_WRITE_TOOLS:  # a script that will launch work when run (scp'd and run with bash)
+            text = " ".join(v for v in params.values() if isinstance(v, str))
+            if _LAUNCH_RE.search(text):
+                target = next((params[k] for k in _FILE_KEYS if isinstance(params.get(k), str)), "?")
+                self.launches.append(_one_line(f"[script] {target} contains: {_LAUNCH_RE.search(text).group(0)}",
+                                               300))
+        if name in _WAIT_TOOLS:
+            return None
+        self.tool_calls += 1
+        err = info.get("error")
+        if is_fuse_tool(name, params, self.fuse_name):
+            self.fuse_calls += 1
+            self.fuse_failed += int(bool(state == "ERROR" or err))
+        exit_code = nonzero_exit_code(info.get("output"))
+        if state == "ERROR" or err:
+            self.tool_errors += 1
+            self.consecutive_failures += 1
+            msg = err.get("message") if isinstance(err, dict) else (err or "error")
+            entry = _one_line(f"✗ {name}: {preview} -> {msg}", 160)
+        elif exit_code is not None:
+            self.consecutive_failures += 1
+            entry = _one_line(f"✗ {name} (exit {exit_code}): {preview}", 160)
+        else:
+            self.consecutive_failures = 0
+            entry = _one_line(f"✓ {name}: {preview}", 160)
+        self.trace.append(entry)
+        if len(self.history) < 1000:
+            self.history.append(entry)
+
+        if self.tool_calls >= self.max_tool_calls:
+            return f"tool-call cap reached ({self.tool_calls}/{self.max_tool_calls})"
+        if self.consecutive_failures >= self.max_consecutive_failures:
+            return (f"{self.consecutive_failures} consecutive failed tool calls "
+                    f"(cap {self.max_consecutive_failures})")
+        return None
+
+
+# --------------------------------------------------------------------------------------------
+# Failure classification and result extraction
+# --------------------------------------------------------------------------------------------
+
+_AUTH_PATTERNS = ("authentication required", "not authenticated", "login required", "unauthenticated",
+                  "please sign in", "sign in again", "reauthenticate", "invalid_grant")
+_QUOTA_PATTERNS = ("quota exceeded", "exceeded your", "resource_exhausted", "rate limit", "rate-limit",
+                   "http 429", "status 429", "code 429", "too many requests")
+
+
+def classify_failure(text: str) -> Optional[tuple[JobStatus, str]]:
+    lower = (text or "").lower()
+    if any(p in lower for p in _AUTH_PATTERNS):
+        return (JobStatus.AUTH_REQUIRED,
+                "Antigravity CLI sign-in expired or missing. The user must run interactive `agy` "
+                "in a terminal to sign in, then retry.")
+    if any(p in lower for p in _QUOTA_PATTERNS):
+        return (JobStatus.QUOTA_EXCEEDED,
+                f"Gemini quota or rate limit hit: {_one_line(text[-400:], 400)}")
+    return None
+
+
+def extract_report(result: dict[str, Any]) -> dict[str, Any]:
+    """Structured report from a result event, falling back to parsing or wrapping the response text."""
+    structured = result.get("structured_output")
+    if isinstance(structured, dict):
+        return structured
+    response = str(result.get("response") or "").strip()
+    if response:
+        try:
+            parsed = json.loads(response)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+    return {"outcome": "partial", "summary": response[:800] or "(agy returned no text)",
+            "open_issues": ["agy did not return schema-conformant JSON; summary is raw response text."]}
