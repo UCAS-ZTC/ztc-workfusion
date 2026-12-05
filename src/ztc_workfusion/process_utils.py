@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import signal
+import struct
 import subprocess
 import threading
 from pathlib import Path
@@ -20,17 +21,57 @@ if os.name == "nt":
     _k32.CloseHandle.argtypes = (wintypes.HANDLE,)
     _k32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
     _k32.GetProcessTimes.argtypes = (wintypes.HANDLE,) + (ctypes.POINTER(wintypes.FILETIME),) * 4
+    _k32.GetProcessTimes.restype = wintypes.BOOL
     _k32.QueryFullProcessImageNameW.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
                                                 ctypes.POINTER(wintypes.DWORD))
+    _k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
     _k32.CreateJobObjectW.restype = wintypes.HANDLE
     _k32.CreateJobObjectW.argtypes = (wintypes.LPVOID, wintypes.LPCWSTR)
     _k32.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD)
+    _k32.SetInformationJobObject.restype = wintypes.BOOL
+    _k32.QueryInformationJobObject.argtypes = (
+        wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+    )
+    _k32.QueryInformationJobObject.restype = wintypes.BOOL
     _k32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+    _k32.AssignProcessToJobObject.restype = wintypes.BOOL
+    _k32.IsProcessInJob.argtypes = (wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL))
+    _k32.IsProcessInJob.restype = wintypes.BOOL
     _k32.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
+    _k32.TerminateJobObject.restype = wintypes.BOOL
+
+    class _IO_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_uint64),
+            ("WriteOperationCount", ctypes.c_uint64),
+            ("OtherOperationCount", ctypes.c_uint64),
+            ("ReadTransferCount", ctypes.c_uint64),
+            ("WriteTransferCount", ctypes.c_uint64),
+            ("OtherTransferCount", ctypes.c_uint64),
+        ]
+
+    class _JOB_BASIC_ACCOUNTING(ctypes.Structure):
+        _fields_ = [
+            ("TotalUserTime", ctypes.c_int64),
+            ("TotalKernelTime", ctypes.c_int64),
+            ("ThisPeriodTotalUserTime", ctypes.c_int64),
+            ("ThisPeriodTotalKernelTime", ctypes.c_int64),
+            ("TotalPageFaultCount", wintypes.DWORD),
+            ("TotalProcesses", wintypes.DWORD),
+            ("ActiveProcesses", wintypes.DWORD),
+            ("TotalTerminatedProcesses", wintypes.DWORD),
+        ]
+
+    _k32.GetProcessIoCounters.argtypes = (wintypes.HANDLE, ctypes.POINTER(_IO_COUNTERS))
+    _k32.GetProcessIoCounters.restype = wintypes.BOOL
 
     _QUERY_LIMITED = 0x1000
     _SET_QUOTA_TERMINATE = 0x0100 | 0x0001
     _STILL_ACTIVE = 259
+    _JOB_BASIC_ACCOUNTING_INFO = 1
+    _JOB_BASIC_PROCESS_ID_LIST = 3
+    _ERROR_ACCESS_DENIED = 5
+    _ERROR_MORE_DATA = 234
 
 
 CREATE_SUSPENDED = 0x00000004
@@ -104,6 +145,56 @@ def process_identity(pid: Optional[int]) -> Optional[list[Any]]:
         _k32.CloseHandle(h)
 
 
+def _process_stats_checked(
+    pid: Optional[int], *, job_handle: Any = None
+) -> tuple[Optional[dict[str, Any]], bool]:
+    """Return `(stats_or_none, access_denied)`. When `job_handle` is provided, verifies membership via
+    `IsProcessInJob` to guard against PID reuse between listing PIDs and opening the handle."""
+    if not pid or os.name != "nt":
+        return None, False
+    ctypes.set_last_error(0)
+    h = _k32.OpenProcess(_QUERY_LIMITED, False, int(pid))
+    if not h:
+        return None, ctypes.get_last_error() == _ERROR_ACCESS_DENIED
+    try:
+        if job_handle is not None:
+            in_job = wintypes.BOOL(0)
+            if not _k32.IsProcessInJob(h, job_handle, ctypes.byref(in_job)) or not in_job.value:
+                return None, False
+        ft = [wintypes.FILETIME() for _ in range(4)]
+        ctypes.set_last_error(0)
+        if not _k32.GetProcessTimes(h, *(ctypes.byref(f) for f in ft)):
+            return None, ctypes.get_last_error() == _ERROR_ACCESS_DENIED
+        created = (ft[0].dwHighDateTime << 32) | ft[0].dwLowDateTime
+        kernel = (ft[2].dwHighDateTime << 32) | ft[2].dwLowDateTime
+        user = (ft[3].dwHighDateTime << 32) | ft[3].dwLowDateTime
+        buf = ctypes.create_unicode_buffer(4096)
+        size = wintypes.DWORD(4096)
+        name = Path(buf.value).name.lower() if _k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)) else ""
+        io_bytes: Optional[int] = None
+        ioc = _IO_COUNTERS()
+        if _k32.GetProcessIoCounters(h, ctypes.byref(ioc)):
+            io_bytes = int(ioc.ReadTransferCount + ioc.WriteTransferCount + ioc.OtherTransferCount)
+        return {
+            "pid": int(pid),
+            "name": name,
+            "created": int(created),
+            "cpu_seconds": round((kernel + user) / 1e7, 4),
+            "io_bytes": io_bytes,
+        }, False
+    except Exception:  # noqa: BLE001
+        return None, False
+    finally:
+        _k32.CloseHandle(h)
+
+
+def process_stats(pid: Optional[int]) -> Optional[dict[str, Any]]:
+    """Return {pid, name, created, cpu_seconds, io_bytes} for a live Windows process, or None on
+    non-Windows / access errors / exited processes. Uses PROCESS_QUERY_LIMITED_INFORMATION."""
+    info, _ = _process_stats_checked(pid)
+    return info
+
+
 def kill_if_same(pid: Optional[int], identity: Optional[list[Any]]) -> bool:
     """Kill pid's tree only if it is still the very process recorded earlier (same image and start time)."""
     if not pid or not identity:
@@ -167,6 +258,78 @@ class KillOnCloseJob:
             finally:
                 _k32.CloseHandle(ph)
 
+    def _process_ids_locked(self) -> Optional[list[int]]:
+        if self._h is None:
+            return None
+        ptr_size = ctypes.sizeof(ctypes.c_size_t)
+        ptr_fmt = "<Q" if ptr_size == 8 else "<I"
+        cap = 64
+        for _ in range(4):
+            buf = ctypes.create_string_buffer(8 + cap * ptr_size)
+            ret_len = wintypes.DWORD(0)
+            ctypes.set_last_error(0)
+            ok = _k32.QueryInformationJobObject(
+                self._h, _JOB_BASIC_PROCESS_ID_LIST, buf,
+                len(buf), ctypes.byref(ret_len),
+            )
+            num_assigned, num_in_list = struct.unpack_from("<II", buf, 0)
+            if ok:
+                count = min(int(num_in_list), cap)
+                pids = [
+                    int(struct.unpack_from(ptr_fmt, buf, 8 + i * ptr_size)[0])
+                    for i in range(count)
+                ]
+                return [p for p in pids if p]
+            err = ctypes.get_last_error()
+            if err == _ERROR_MORE_DATA and cap < 4096:
+                needed = max(cap * 2, int(num_assigned) + 16)
+                cap = min(needed, 4096)
+                continue
+            return None
+        return None
+
+    def process_ids(self) -> Optional[list[int]]:
+        """PIDs currently assigned to this Job object (JobObjectBasicProcessIdList), or None if unavailable."""
+        if os.name != "nt":
+            return None
+        with self._lock:
+            return self._process_ids_locked()
+
+    def total_cpu_seconds(self) -> Optional[float]:
+        """Cumulative user+kernel CPU seconds for ALL active and terminated processes in this Job object
+        (JobObjectBasicAccountingInformation), or None if unavailable."""
+        if os.name != "nt":
+            return None
+        with self._lock:
+            if self._h is None:
+                return None
+            acct = _JOB_BASIC_ACCOUNTING()
+            ret_len = wintypes.DWORD(0)
+            if not _k32.QueryInformationJobObject(
+                self._h, _JOB_BASIC_ACCOUNTING_INFO, ctypes.byref(acct),
+                ctypes.sizeof(acct), ctypes.byref(ret_len),
+            ):
+                return None
+            return round((int(acct.TotalUserTime) + int(acct.TotalKernelTime)) / 1e7, 4)
+
+    def sample_processes(self) -> Optional[list[dict[str, Any]]]:
+        """Query stats for every live process in this job (verified via `IsProcessInJob`).
+        Returns None when job inspection fails, is empty, or hits ACCESS_DENIED on a live member."""
+        if os.name != "nt":
+            return None
+        with self._lock:
+            pids = self._process_ids_locked()
+            if not pids:
+                return None
+            out: list[dict[str, Any]] = []
+            for pid in pids:
+                info, denied = _process_stats_checked(pid, job_handle=self._h)
+                if denied:
+                    return None
+                if info is not None:
+                    out.append(info)
+            return out if out else None
+
     def terminate(self) -> None:
         with self._lock:
             if self._h is not None:
@@ -177,6 +340,11 @@ class KillOnCloseJob:
             h, self._h = self._h, None
             if h is not None:
                 _k32.CloseHandle(h)  # KILL_ON_JOB_CLOSE: leftover pwsh/ssh children die here
+
+
+def sample_job_processes(job: KillOnCloseJob) -> Optional[list[dict[str, Any]]]:
+    """Query stats for every live process in `job`. Returns None when job inspection is unavailable."""
+    return job.sample_processes()
 
 
 # ------------------------------------------------------------------------------- bounded payloads

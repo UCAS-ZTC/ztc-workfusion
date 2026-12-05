@@ -2,9 +2,10 @@
 
 Behaviour is chosen by environment variables:
   FAKE_AGY_MODE      success | huge_output | plain_text | auth_error | quota_error | circuit_breaker |
-                     nonzero_loop | slow | stall_once | stall_always | mcp_slow | log_progress |
-                     log_bg_only | report_failed | report_blocked | clean_success
+                     nonzero_loop | slow | stall_once | stall_always | stall_then_recover | mcp_slow |
+                     log_progress | log_bg_only | report_failed | report_blocked | clean_success
   FAKE_AGY_DELAY     seconds to sleep before the result (default 0.05; 'slow' sleeps 30)
+  FAKE_AGY_GATE_FILE path whose appearance unblocks 'stall_then_recover' (max wait 30s)
   FAKE_AGY_PIDFILE   write own PID here (cancel tests)
   FAKE_AGY_PIDS_LOG  append own PID (one per line) here (multi-attempt stall tests)
   FAKE_AGY_ARGV_LOG  append argv as one JSON line here
@@ -110,17 +111,35 @@ def main() -> int:
         time.sleep(30.0)
         return 0
     if mode == "stall_once" and not conv_in:
+        if log_file:
+            with open(log_file, "a", encoding="utf-8") as lfh:
+                lfh.write("W1205 09:20:00.000000 1 retry.go:55] HTTP 429 retry backoff 4s\n")
+                lfh.flush()
         _tool(conv, 2, "ssh -o BatchMode=yes gpu-host '/opt/gq/bin/gq submit /tmp/wf_stall.json'")
         _tool(conv, 3, "python check.py", error="transient error")
         _step(conv, 4, "ACTIVE", "tool", tool_name="run_command",
-              tool_info={"name": "run_command", "parameters": {"CommandLine": "ssh gpu-host stuck_step"}})
+              tool_info={"name": "run_command", "parameters": {"CommandLine": "ssh -o BatchMode=yes gpu-host stuck_step"}})
         time.sleep(60.0)
         return 0
     if mode == "stall_always":
         _step(conv, 2, "ACTIVE", "tool", tool_name="run_command",
-              tool_info={"name": "run_command", "parameters": {"CommandLine": "ssh gpu-host eternal_hang"}})
+              tool_info={"name": "run_command", "parameters": {"CommandLine": "ssh -o BatchMode=yes gpu-host eternal_hang"}})
         time.sleep(60.0)
         return 0
+    if mode == "stall_then_recover" and not conv_in:
+        params = {"CommandLine": "ssh -o BatchMode=yes gpu-host 'python eval.py --epochs 5'"}
+        _step(conv, 2, "ACTIVE", "tool", tool_name="run_command",
+              tool_info={"name": "run_command", "parameters": params})
+        gate = os.environ.get("FAKE_AGY_GATE_FILE", "")
+        if gate:
+            end_t = time.monotonic() + 30.0
+            while time.monotonic() < end_t and not os.path.exists(gate):
+                time.sleep(0.05)
+        else:
+            time.sleep(delay)
+        _step(conv, 2, "DONE", "tool", tool_name="run_command",
+              tool_info={"name": "run_command", "parameters": params,
+                         "output": "Command exited with code 0.\n\nCommand output:\neval_done\r\n"})
     if mode == "mcp_slow":
         mcp_params = {"ServerName": "ztc-fuse", "ToolName": "delegate", "Arguments": '{"prompt": "review"}'}
         _step(conv, 10, "ACTIVE", "tool", tool_name="call_mcp_tool",
@@ -165,7 +184,7 @@ def main() -> int:
             time.sleep(0.01)
         return 0
 
-    if mode not in ("mcp_slow", "log_progress"):
+    if mode not in ("mcp_slow", "log_progress", "stall_then_recover"):
         time.sleep(delay)
     _tool(conv, 2, "ssh -o BatchMode=yes gpu-host 'gq top'")
     _tool(conv, 5, "ssh -o BatchMode=yes gpu-host 'cat /repo/log.json'", output_text='{"loss_end": 1.7}')

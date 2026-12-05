@@ -18,6 +18,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from collections import deque
 from pathlib import Path
 from typing import Any, Iterable, Optional
@@ -247,18 +248,23 @@ def build_stall_resume_prompt(
     idle_seconds: float,
     activity: str,
     prompt_file: Path,
-    resume_index: int,
-    max_resumes: int,
+    by: str = "coordinator",
+    supervisor_message: Optional[str] = None,
 ) -> str:
-    """Continuation prompt sent when the supervisor auto-resumes a stalled turn."""
+    """Continuation prompt sent when the supervisor or unattended backstop nudges a stalled turn."""
     mins = round(idle_seconds / 60.0, 1) if idle_seconds >= 60 else round(idle_seconds / 60.0, 2)
     mins_str = str(int(mins)) if idle_seconds >= 60 and mins == int(mins) else str(mins)
     act = _one_line(activity or "unknown", 200)
+    actor = "The unattended backstop" if by == "backstop" else "The supervisor"
+    msg_part = ""
+    if supervisor_message and str(supervisor_message).strip():
+        clean_msg = _one_line(str(supervisor_message).strip(), 1000)
+        msg_part = f'Supervisor message: "{clean_msg}". '
     return (
-        f"The supervisor stopped the previous turn after {mins_str} minutes ({int(round(idle_seconds))} s) "
-        f"without progress (auto-resume {resume_index}/{max_resumes}). "
-        f"Last activity was: {act}. "
-        "Check the current state of files and processes before redoing anything. "
+        f"{actor} interrupted the previous turn after {mins_str} minutes ({int(round(idle_seconds))} s) "
+        f"without progress. Last activity was: {act}. "
+        f"{msg_part}"
+        "Check the current state of files and processes before redoing work. "
         f"Continue the original task (brief at `{prompt_file.as_posix()}`), follow all its hard rules and "
         "GEMINI.md, and finish with the required JSON report matching the enforced schema."
     )
@@ -426,13 +432,15 @@ class StreamTracker:
         self.fuse_failed = 0
         self._seen_steps: set[tuple[Any, Any]] = set()
         self._active_tools: dict[Any, str] = {}
+        self._active_tool_meta: dict[Any, dict[str, Any]] = {}
         self._active_mcp: dict[Any, str] = {}
         self._noid_seq = 0
 
     def begin_attempt(self) -> None:
-        """Reset per-process step state before an auto-resume attempt while keeping accumulated counters."""
+        """Reset per-process step state before a resume attempt while keeping accumulated counters."""
         self._seen_steps.clear()
         self._active_tools.clear()
+        self._active_tool_meta.clear()
         self._active_mcp.clear()
         self.active_tool = None
         self.result = None
@@ -441,6 +449,21 @@ class StreamTracker:
     @property
     def active_mcp(self) -> dict[Any, str]:
         return dict(self._active_mcp)
+
+    def active_tool_details(self, now_mono: Optional[float] = None) -> Optional[dict[str, Any]]:
+        """Metadata for the most recent currently active tool (label, name, full command, active_seconds)."""
+        if not self._active_tool_meta:
+            return None
+        meta = list(self._active_tool_meta.values())[-1]
+        now = time.monotonic() if now_mono is None else now_mono
+        started = float(meta["started_mono"])
+        return {
+            "label": meta["label"],
+            "name": meta["name"],
+            "command": meta["command"],
+            "started_mono": started,
+            "active_seconds": round(max(0.0, now - started), 1),
+        }
 
     def _refresh_active_tool(self) -> None:
         if not self._active_tools:
@@ -481,6 +504,7 @@ class StreamTracker:
             if self.result.get("conversation_id"):
                 self.conversation_id = str(self.result["conversation_id"])
             self._active_tools.clear()
+            self._active_tool_meta.clear()
             self._active_mcp.clear()
             self.active_tool = None
             return None
@@ -526,6 +550,18 @@ class StreamTracker:
                 self._noid_seq += 1
                 akey = ("noid", str(name), self._noid_seq)
             self._active_tools[akey] = label
+            raw_cmd = next(
+                (params[k] for k in ("CommandLine", "Command", "command", "cmd")
+                 if isinstance(params.get(k), str) and params[k].strip()),
+                None,
+            )
+            prev_meta = self._active_tool_meta.get(akey)
+            self._active_tool_meta[akey] = {
+                "label": label,
+                "name": str(name),
+                "command": raw_cmd if raw_cmd is not None else (prev_meta["command"] if prev_meta else None),
+                "started_mono": prev_meta["started_mono"] if prev_meta else time.monotonic(),
+            }
             srv = mcp_tool_server(name, params, known_servers=self._known_mcp_servers, fuse_name=self.fuse_name)
             if srv is not None:
                 prev_srv = self._active_mcp.get(akey)
@@ -537,11 +573,13 @@ class StreamTracker:
             if idx is not None:
                 akey = ("idx", idx)
                 self._active_tools.pop(akey, None)
+                self._active_tool_meta.pop(akey, None)
                 self._active_mcp.pop(akey, None)
             else:
                 match = next((k for k in self._active_tools if k[0] == "noid" and k[1] == str(name)), None)
                 if match is not None:
                     self._active_tools.pop(match, None)
+                    self._active_tool_meta.pop(match, None)
                     self._active_mcp.pop(match, None)
             self._refresh_active_tool()
             return None
@@ -555,11 +593,13 @@ class StreamTracker:
         if idx is not None:
             akey = ("idx", idx)
             self._active_tools.pop(akey, None)
+            self._active_tool_meta.pop(akey, None)
             self._active_mcp.pop(akey, None)
         else:
             match = next((k for k in self._active_tools if k[0] == "noid" and k[1] == str(name)), None)
             if match is not None:
                 self._active_tools.pop(match, None)
+                self._active_tool_meta.pop(match, None)
                 self._active_mcp.pop(match, None)
         self._refresh_active_tool()
         full_cmd = params.get("CommandLine")

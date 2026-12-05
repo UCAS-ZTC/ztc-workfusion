@@ -38,7 +38,12 @@ MIN_STALL_MINUTES: int = 3
 MAX_STALL_MINUTES: int = 120
 DEFAULT_STALL_SECONDS: int = DEFAULT_STALL_MINUTES * 60
 MAX_CONCURRENT_CAP: int = 3
-MAX_STALL_AUTO_RESUMES: int = 2
+DEFAULT_UNATTENDED_MINUTES: int = 120
+MAX_UNATTENDED_MINUTES: int = 10080
+DEFAULT_UNATTENDED_SECONDS: int = DEFAULT_UNATTENDED_MINUTES * 60
+BACKSTOP_MAX_NUDGES: int = 2
+BACKSTOP_CPU_WINDOW_S: float = 1800.0
+BACKSTOP_CPU_THRESHOLD_S: float = 1.0
 
 
 def read_mcp_servers(mcp_config: Path) -> Optional[dict[str, dict[str, object]]]:
@@ -164,6 +169,7 @@ class WorkfusionConfig:
     max_tool_calls: int = 2000
     max_consecutive_failures: int = 12
     stall_seconds: float = float(DEFAULT_STALL_SECONDS)
+    unattended_seconds: float = float(DEFAULT_UNATTENDED_SECONDS)
     default_poll_wait_seconds: int = 0
     max_poll_wait_seconds: int = 600
     max_concurrent_jobs: int = MAX_CONCURRENT_CAP
@@ -182,6 +188,12 @@ class WorkfusionConfig:
         if not math.isfinite(stall) or stall <= 0:
             raise ValueError(f"stall_seconds must be a finite positive number, got {self.stall_seconds!r}.")
         object.__setattr__(self, "stall_seconds", stall)
+        unatt = float(self.unattended_seconds)
+        if not math.isfinite(unatt) or unatt < 0:
+            raise ValueError(
+                f"unattended_seconds must be a finite non-negative number (0 = off), got {self.unattended_seconds!r}."
+            )
+        object.__setattr__(self, "unattended_seconds", unatt)
 
     # ---- derived paths -------------------------------------------------
     @property
@@ -267,6 +279,8 @@ class WorkfusionConfig:
             max_consecutive_failures=_env_int("ZTC_WF_MAX_CONSECUTIVE_FAILURES", 12, 2, 50),
             stall_seconds=float(_env_int("ZTC_WF_STALL_MIN", DEFAULT_STALL_MINUTES,
                                          MIN_STALL_MINUTES, MAX_STALL_MINUTES) * 60),
+            unattended_seconds=float(_env_int("ZTC_WF_UNATTENDED_MIN", DEFAULT_UNATTENDED_MINUTES,
+                                              0, MAX_UNATTENDED_MINUTES) * 60),
             default_poll_wait_seconds=_env_int("ZTC_WF_POLL_DEFAULT_SEC", 0, 0, 600),
             max_poll_wait_seconds=_env_int("ZTC_WF_POLL_MAX_SEC", 600, 5, 3000),
             max_concurrent_jobs=_env_int("ZTC_WF_MAX_CONCURRENT", MAX_CONCURRENT_CAP, 1, MAX_CONCURRENT_CAP),

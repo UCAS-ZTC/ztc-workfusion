@@ -1,6 +1,6 @@
 [project]
 name = "ztc-workfusion"
-version = "0.4.0"
+version = "0.5.0"
 description = "MCP dispatcher: Claude Code coordinator -> unmodified Antigravity CLI (Gemini 4 Neon) engineering jobs, with detached runners and zero-turn waiting."
 readme = "README.md"
 requires-python = ">=3.11"

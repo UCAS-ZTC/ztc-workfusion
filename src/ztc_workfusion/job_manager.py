@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import subprocess
 import time
@@ -16,14 +17,16 @@ from typing import Any, Optional
 
 from .agy_runner import build_prompt_document, normalize_fuse_mode, probe_agy_version
 from .config import FUSE_MIN_TIMEOUT_S, PACKAGE_ROOT, WorkfusionConfig, read_mcp_timeout
+from .diagnostics import DEFAULT_DIAG_MAX_BYTES, bound_diagnostics
 from .fsutil import atomic_write_json, read_json
 from .guardrails import load_rules
-from .jobstore import (RUNNER_START_GRACE_S, JobFiles, JobStore, agy_version_warning,
-                       is_failed_terminal_job, new_job_id, pending_predecessor, read_resolution,
-                       read_status, report_outcome_for, runner_alive, session_queue_entry,
-                       write_resolution, write_status)
+from .jobstore import (RUNNER_START_GRACE_S, SUPERVISOR_ACTIONS, JobFiles, JobStore,
+                       agy_version_warning, append_supervisor_decision, is_failed_terminal_job,
+                       new_job_id, pending_predecessor, read_resolution, read_status,
+                       report_outcome_for, runner_alive, session_queue_entry, write_resolution,
+                       write_status)
 from .models import JobStatus, is_terminal_value
-from .process_utils import kill_if_same, kill_process_tree, truncate_json_payload
+from .process_utils import kill_if_same, kill_process_tree, truncate_json_payload, utf8_size
 from .runner import write_full_result
 from .session_store import SessionStore
 from .verify import load_evidence, number_evidence, verify_report
@@ -53,11 +56,93 @@ class JobManager:
         job_dir = self.store.job_dir(job_id)
         return JobFiles(job_dir) if job_dir and job_dir.is_dir() else None
 
-    def wait_command(self, job_id: str) -> str:
+    def _cli_prefix(self) -> str:
         py = Path(self.config.python_exe).as_posix()
         src = (PACKAGE_ROOT / "src").as_posix()
-        return (f'PYTHONPATH="{src}" "{py}" -m ztc_workfusion.cli wait {job_id} '
-                f'--state-dir "{self.config.state_dir.as_posix()}"')
+        return f'PYTHONPATH="{src}" "{py}" -m ztc_workfusion.cli'
+
+    def wait_command(self, job_id: str, seen_alert: int = 0) -> str:
+        cmd = (f'{self._cli_prefix()} wait {job_id} '
+               f'--state-dir "{self.config.state_dir.as_posix()}"')
+        if seen_alert > 0:
+            cmd += f" --seen-alert {int(seen_alert)}"
+        return cmd
+
+    def supervise_commands(self, job_id: str, alert_id: Optional[int] = None) -> list[str]:
+        prefix = self._cli_prefix()
+        sd = self.config.state_dir.as_posix()
+        a_flag = f" --alert {int(alert_id)}" if alert_id is not None and alert_id > 0 else ""
+        return [
+            f"{prefix} supervise {job_id} --action wait{a_flag} --minutes 30 --note '<reason>' --state-dir \"{sd}\"",
+            f"{prefix} supervise {job_id} --action nudge{a_flag} --message '<hint>' --note '<reason>' --state-dir \"{sd}\"",
+            f"{prefix} supervise {job_id} --action cancel --note '<reason>' --state-dir \"{sd}\"",
+        ]
+
+    def open_alert_payload(self, job_id: str, seen_alert: int = 0) -> Optional[dict[str, Any]]:
+        """Compact alert payload if `job_id` is active and has an OPEN stall_alert with id > seen_alert."""
+        files = self._files(job_id)
+        if files is None:
+            return None
+        st = read_status(files)
+        if not st or is_terminal_value(st.get("status")):
+            return None
+        alert = st.get("stall_alert")
+        if not isinstance(alert, dict) or alert.get("state") != "open":
+            return None
+        raw_id = alert.get("id")
+        if isinstance(raw_id, bool):
+            return None
+        try:
+            aid = int(raw_id)
+        except (TypeError, ValueError):
+            return None
+        if aid <= int(seen_alert):
+            return None
+        decide_with = self.supervise_commands(job_id, alert_id=aid)
+        then_wait = self.wait_command(job_id, seen_alert=aid)
+        raw_diag = alert.get("diagnostics") if isinstance(alert.get("diagnostics"), dict) else {}
+        payload: dict[str, Any] = {
+            "job_id": job_id,
+            "title": st.get("title"),
+            "event": "stall_alert",
+            "alert": {
+                "id": aid,
+                "state": "open",
+                "raised_at": alert.get("raised_at"),
+                "last_progress_at": alert.get("last_progress_at"),
+                "idle_seconds": alert.get("idle_seconds"),
+                "activity": alert.get("activity"),
+                "diagnostics": {},
+            },
+            "decide_with": decide_with,
+            "then_wait": then_wait,
+        }
+        budget = self.config.max_return_bytes
+        diag_budget = budget - utf8_size(payload) - 32
+        if diag_budget >= 64 and raw_diag:
+            payload["alert"]["diagnostics"] = bound_diagnostics(
+                raw_diag, max_bytes=min(DEFAULT_DIAG_MAX_BYTES, diag_budget)
+            )
+        if utf8_size(payload) > budget:
+            payload["alert"]["diagnostics"] = {}
+        # Trim free-text title/activity before falling back so decide_with/then_wait are never sliced mid-quote.
+        for t_cap, a_cap in ((120, 160), (60, 80)):
+            if utf8_size(payload) <= budget:
+                return payload
+            if isinstance(payload.get("title"), str):
+                raw_t = payload["title"].encode("utf-8", errors="replace")
+                if len(raw_t) > t_cap:
+                    payload["title"] = raw_t[:t_cap].decode("utf-8", errors="ignore") + "…"
+            act_s = payload["alert"].get("activity")
+            if isinstance(act_s, str):
+                raw_a = act_s.encode("utf-8", errors="replace")
+                if len(raw_a) > a_cap:
+                    payload["alert"]["activity"] = raw_a[:a_cap].decode("utf-8", errors="ignore") + "…"
+        if utf8_size(payload) > budget:
+            return truncate_json_payload(
+                payload, budget, protected=("job_id", "event", "alert", "decide_with", "then_wait"),
+            )
+        return payload
 
     def _runtime(self) -> dict[str, Any]:
         c = self.config
@@ -72,6 +157,7 @@ class JobManager:
             "known_good_file": str(c.known_good_file),
             "agy_mcp_config": str(c.agy_mcp_config),
             "stall_seconds": c.stall_seconds,
+            "unattended_seconds": c.unattended_seconds,
             "max_tool_calls": c.max_tool_calls,
             "max_consecutive_failures": c.max_consecutive_failures,
             "max_concurrent_jobs": c.max_concurrent_jobs,
@@ -259,9 +345,23 @@ class JobManager:
             "active_tool": st.get("active_tool"),
             "recent_trace": st.get("recent_trace") or [],
             "launch_commands": st.get("launch_commands") or [],
+            "supervisor_log": st.get("supervisor_log") or [],
         }
-        return False, truncate_json_payload({k: v for k, v in progress.items() if v not in (None, [])},
-                                            self.config.max_return_bytes)
+        compact = {k: v for k, v in progress.items() if v not in (None, [])}
+        alert = st.get("stall_alert")
+        if isinstance(alert, dict):
+            alert_copy = dict(alert)
+            raw_diag = alert_copy.get("diagnostics")
+            if isinstance(raw_diag, dict):
+                alert_copy["diagnostics"] = {}
+                probe = dict(compact, stall_alert=alert_copy)
+                diag_budget = self.config.max_return_bytes - utf8_size(probe) - 32
+                if diag_budget >= 64:
+                    alert_copy["diagnostics"] = bound_diagnostics(
+                        raw_diag, max_bytes=min(DEFAULT_DIAG_MAX_BYTES, diag_budget)
+                    )
+            compact["stall_alert"] = alert_copy
+        return False, truncate_json_payload(compact, self.config.max_return_bytes)
 
     async def poll_task(self, job_id: str, wait_seconds: Optional[int] = None) -> dict[str, Any]:
         deadline = time.monotonic() + self.config.clamp_poll_wait_seconds(wait_seconds)
@@ -298,6 +398,120 @@ class JobManager:
                            "Check launch_commands.")
             res["launch_commands"] = st["launch_commands"]
         return res
+
+    async def supervise_task(
+        self,
+        job_id: str,
+        action: str,
+        minutes: float = 30.0,
+        note: Optional[str] = None,
+        message: Optional[str] = None,
+        by: str = "coordinator",
+        alert_id: Optional[int] = None,
+    ) -> tuple[bool, dict[str, Any]]:
+        """Append a supervisor decision (`wait` / `nudge` / `cancel`) for an active job. Returns (ok, payload)."""
+        act = (action or "").strip().lower()
+        if act not in SUPERVISOR_ACTIONS:
+            return False, {
+                "job_id": job_id,
+                "error": f"Invalid action {action!r}; expected one of: wait, nudge, cancel.",
+            }
+        wait_minutes: Optional[float] = None
+        if act == "wait":
+            if isinstance(minutes, bool):
+                return False, {"job_id": job_id, "error": "minutes must be a positive number (<= 1440)."}
+            try:
+                wait_minutes = float(minutes)
+            except (TypeError, ValueError):
+                return False, {"job_id": job_id, "error": f"Invalid minutes value: {minutes!r}."}
+            if not math.isfinite(wait_minutes) or wait_minutes <= 0 or wait_minutes > 1440.0:
+                return False, {
+                    "job_id": job_id,
+                    "error": f"minutes must be finite and in (0, 1440], got {minutes!r}.",
+                }
+        explicit_alert: Optional[int] = None
+        if alert_id is not None:
+            if isinstance(alert_id, bool):
+                return False, {"job_id": job_id, "error": "alert_id must be a positive integer."}
+            try:
+                explicit_alert = int(alert_id)
+            except (TypeError, ValueError):
+                return False, {"job_id": job_id, "error": f"Invalid alert_id value: {alert_id!r}."}
+            if explicit_alert <= 0:
+                return False, {"job_id": job_id, "error": f"alert_id must be >= 1, got {alert_id!r}."}
+        files = self._files(job_id)
+        if files is None:
+            return False, {"job_id": job_id, "error": f"Unknown job_id '{job_id}'."}
+        st = read_status(files)
+        if not is_terminal_value(st.get("status")):
+            self.snapshot(job_id)  # convert dead orphan runner to terminal without touching a live one
+            st = read_status(files)
+        status = st.get("status")
+        if is_terminal_value(status):
+            return False, {
+                "job_id": job_id,
+                "status": status,
+                "error": f"Cannot supervise job '{job_id}': job already ended with terminal status '{status}'.",
+            }
+        if act == "nudge" and status == JobStatus.QUEUED.value:
+            return False, {
+                "job_id": job_id,
+                "status": status,
+                "error": f"Cannot nudge job '{job_id}': status is 'QUEUED' (not running yet).",
+            }
+        cur_alert = st.get("stall_alert") if isinstance(st.get("stall_alert"), dict) else None
+        cur_alert_state = cur_alert.get("state") if cur_alert else None
+        cur_alert_id = cur_alert.get("id") if (cur_alert and isinstance(cur_alert.get("id"), int)
+                                               and not isinstance(cur_alert.get("id"), bool)) else None
+        target_alert_id: Optional[int] = None
+        warning: Optional[str] = None
+        if act in ("wait", "nudge"):
+            if explicit_alert is not None:
+                target_alert_id = explicit_alert
+                if cur_alert_id != explicit_alert or cur_alert_state not in ("open", "acked"):
+                    warning = (
+                        f"Alert #{explicit_alert} is no longer open/acked "
+                        f"(current: #{cur_alert_id} state={cur_alert_state!r}); runner will ignore it as stale."
+                    )
+            elif cur_alert_id is not None and cur_alert_state in ("open", "acked"):
+                target_alert_id = cur_alert_id
+            else:
+                warning = "No stall alert is currently open or acked; decision will apply immediately to this attempt."
+        raw_resumes = st.get("resumes")
+        attempt_res = int(raw_resumes) if isinstance(raw_resumes, int) and not isinstance(raw_resumes, bool) else 0
+        try:
+            record = append_supervisor_decision(
+                files,
+                action=act,
+                by=by,
+                minutes=wait_minutes,
+                note=note,
+                message=message,
+                alert_id=target_alert_id,
+                attempt_resumes=attempt_res if act in ("wait", "nudge") else None,
+            )
+        except (OSError, TimeoutError) as exc:
+            return False, {
+                "job_id": job_id,
+                "status": status,
+                "error": f"Could not write supervisor.json for '{job_id}': {exc}",
+            }
+        assert record is not None
+        if act == "cancel":
+            reason = (str(note).strip() if note else "") or (str(message).strip() if message else "")
+            cancel_res = await self.cancel_task(job_id, reason=reason or "cancelled_by_supervisor")
+            if cancel_res.get("error"):
+                return False, {"job_id": job_id, "decision": record, **cancel_res}
+            return True, {"job_id": job_id, "decision": record, **cancel_res}
+        out: dict[str, Any] = {
+            "job_id": job_id,
+            "status": status,
+            "decision": record,
+            "note": f"Recorded '{act}' decision #{record['id']} in supervisor.json; runner applies it on its next tick.",
+        }
+        if warning:
+            out["warning"] = warning
+        return True, out
 
     def _commit_terminal(self, files: JobFiles, job_id: str, st: dict[str, Any]) -> None:
         """full_result.json first, then status.json (a reader that sees the terminal status finds the result).
@@ -369,6 +583,11 @@ class JobManager:
                 "minutes": round((end - start) / 60, 1) if start else None,
                 "tool_calls": st.get("tool_calls", 0),
             }
+            alert = st.get("stall_alert")
+            if (not is_terminal_value(st.get("status"))
+                    and isinstance(alert, dict)
+                    and alert.get("state") in ("open", "acked")):
+                row["stall_alert"] = {"id": alert.get("id"), "state": alert.get("state")}
             res_info = read_resolution(files)
             if res_info is not None:
                 row["resolution"] = res_info
@@ -487,6 +706,7 @@ class JobManager:
             "state_dir": str(self.config.state_dir),
             "max_concurrent_jobs": self.config.max_concurrent_jobs,
             "stall_seconds": self.config.stall_seconds,
+            "unattended_seconds": self.config.unattended_seconds,
         }
         ws = self.config.default_workspace
         rules_res = load_rules(self.config.rules_file, ws)

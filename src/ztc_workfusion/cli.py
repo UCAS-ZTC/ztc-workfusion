@@ -1,15 +1,17 @@
 """Command line for the coordinator's shell (no MCP round-trips needed).
 
-  python -m ztc_workfusion.cli wait    <job_id> [--timeout-min 720]   # blocks; prints the compact result
-  python -m ztc_workfusion.cli status  <job_id>
-  python -m ztc_workfusion.cli list    [--limit 10] [--active]
-  python -m ztc_workfusion.cli cancel  <job_id> [--reason TEXT]
-  python -m ztc_workfusion.cli resolve <job_id> [--note TEXT]         # mark a failed terminal job resolved
-  python -m ztc_workfusion.cli audit   <job_id> [--reverify] [--max-bytes 16000]   # supervisor's evidence view
+  python -m ztc_workfusion.cli wait      <job_id> [--timeout-min 720] [--seen-alert 0]  # blocks; prints result or alert
+  python -m ztc_workfusion.cli supervise <job_id> --action wait|nudge|cancel [--minutes 30] [--note TEXT] [--message TEXT]
+  python -m ztc_workfusion.cli status    <job_id>
+  python -m ztc_workfusion.cli list      [--limit 10] [--active]
+  python -m ztc_workfusion.cli cancel    <job_id> [--reason TEXT]
+  python -m ztc_workfusion.cli resolve   <job_id> [--note TEXT]       # mark a failed terminal job resolved
+  python -m ztc_workfusion.cli audit     <job_id> [--reverify] [--max-bytes 16000]  # supervisor's evidence view
 
 `wait` is meant to run as a background Bash task: Claude Code re-invokes the coordinator when it
 exits, so waiting for a Gemini job costs no coordinator turns at all.
-Exit codes: 0 success / final state, 2 unknown job or invalid resolve target, 3 wait timed out (job still running).
+Exit codes: 0 success / final state, 2 unknown job or invalid target/decision, 3 wait timed out (job still running),
+4 open stall alert with id > --seen-alert (job still running; read diagnostics, run supervise, then re-run wait).
 """
 
 from __future__ import annotations
@@ -46,6 +48,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_wait.add_argument("job_id")
     p_wait.add_argument("--timeout-min", type=float, default=720.0)
     p_wait.add_argument("--interval", type=float, default=5.0)
+    p_wait.add_argument("--seen-alert", type=int, default=0)
+    p_supervise = sub.add_parser("supervise")
+    p_supervise.add_argument("job_id")
+    p_supervise.add_argument("--action", required=True, choices=("wait", "nudge", "cancel"))
+    p_supervise.add_argument("--minutes", type=float, default=30.0)
+    p_supervise.add_argument("--note", default=None)
+    p_supervise.add_argument("--message", default=None)
+    p_supervise.add_argument("--alert", dest="alert_id", type=int, default=None)
     p_status = sub.add_parser("status")
     p_status.add_argument("job_id")
     p_list = sub.add_parser("list")
@@ -62,7 +72,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_audit.add_argument("--reverify", action="store_true", help="re-run the cross-checks now (servers too)")
     p_audit.add_argument("--max-bytes", type=int, default=16000)
     # also accept --state-dir after the subcommand
-    for p in (p_wait, p_status, p_list, p_cancel, p_resolve, p_audit):
+    for p in (p_wait, p_supervise, p_status, p_list, p_cancel, p_resolve, p_audit):
         p.add_argument("--state-dir", dest="state_dir_sub", default=None)
     args = parser.parse_args(argv)
 
@@ -74,16 +84,37 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     if args.cmd == "wait":
         deadline = time.monotonic() + args.timeout_min * 60
+        seen_alert = max(0, int(args.seen_alert))
         while True:
             terminal, payload = mgr.snapshot(args.job_id)
             if terminal:
                 _print(payload)
                 return 2 if "error" in payload and "status" not in payload else 0
+            alert_payload = mgr.open_alert_payload(args.job_id, seen_alert=seen_alert)
+            if alert_payload is not None:
+                _print(alert_payload)
+                return 4
             if time.monotonic() >= deadline:
                 payload["note"] = f"wait timed out after {args.timeout_min} min; job still running"
                 _print(truncate_json_payload(payload, config.max_return_bytes))
                 return 3
-            time.sleep(max(1.0, args.interval))
+            time.sleep(max(0.2, args.interval))
+    if args.cmd == "supervise":
+        ok, payload = asyncio.run(mgr.supervise_task(
+            args.job_id,
+            action=args.action,
+            minutes=args.minutes,
+            note=args.note,
+            message=args.message,
+            by="coordinator",
+            alert_id=args.alert_id,
+        ))
+        if ok:
+            _print(payload)
+            return 0
+        sys.stderr.write(str(payload.get("error") or "Cannot supervise job.") + "\n")
+        _print(payload)
+        return 2
     if args.cmd == "status":
         terminal, payload = mgr.snapshot(args.job_id)
         _print(payload)

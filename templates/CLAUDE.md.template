@@ -26,6 +26,15 @@
 1. 调用 `wf_submit_task`，写一份自足的任务书（见下方模板），每条工作流用一个固定的 `session_key`。
 2. 立刻用 Bash `run_in_background=true` 运行返回的 `wait_command`，然后去做别的事或结束本轮。
    不要循环调用 `wf_poll_task`，也不要用 sleep 盯着。
+   - 退出码 `0`：任务已结束，按第 3 步验收。
+   - **退出码 `4`（`event: "stall_alert"`，停滞告警）**：**`agy` 没有被自动停止**。按下面顺序处理：
+     1. 读输出的 `alert.diagnostics`（当前活动工具、完整命令行与已持续秒数；本地 Job 对象内各进程的 CPU / I/O 增量与 `non_agy_cpu_30m`；`agy_cli.log` 最后 5 行是否有 429/503 重试；`remote` 中的远程主机与命令）。
+     2. **如果活动命令跑在远程服务器上**，协调人自己连上去看一眼（检查对应远程进程、日志、GPU 占用或 `gq` 队列作业状态），不要凭空猜测是否卡死。
+     3. 用输出 `decide_with` 里的 `supervise` 命令（或 MCP 工具 `wf_supervise_task`）做决定：
+        - 正在正常等待或计算：`--action wait --minutes <N> --note "<原因>"`（保持 `agy` 不动；到期仍无进展会发新 `id` 告警；有进展自动清除）。
+        - 确认卡住或需要换思路：`--action nudge --message "<给 Gemini 的提示>" --note "<原因>"`（停掉本地进程树并续接同一对话，提示词会引用 `message`）。
+        - 任务不再需要或需要重写任务书：`--action cancel --note "<原因>"`（仅停本地进程树，远程已启动作业需另查）。
+     4. 若选了 `wait` 或 `nudge`，立刻把输出里的 `then_wait`（已带 `--seen-alert <id>`）用 Bash `run_in_background=true` 重新挂起等待。
 3. 读回执，顺序是：
    1. `verification.flags`；
    2. `report.outcome` 和 `checks`；
@@ -46,7 +55,7 @@
 
 ## 模型、并发与开关
 - **模型选择**：
-  - `gemini-4-neon-xhigh`：**所有非琐碎工程任务**（不设墙钟超时，可运行数小时，仅在连续 10 分钟无进展时由看门狗中断并自动续接最多 2 次）。
+  - `gemini-4-neon-xhigh`：**所有非琐碎工程任务**（不设墙钟超时，可运行数小时；连续 10 分钟无进展时发停滞告警不自动强杀，由协调人决定 `wait` / `nudge` / `cancel`；无人值守兜底默认 120 分钟且仅在非 `agy` 进程近 30 分钟 CPU < 1 秒时才行动）。
   - `gemini-4-neon-high`：仅用于小型机械修改。
 - **并发上限（≤ 3）**：同时最多运行 **3 个** Gemini 任务（硬上限 3），超出后排队等槽。需要更多并行工作时，协调人改用自己的子代理，不要继续往 Gemini 队列里堆任务。
 - `read_only=True`：只看不改（盘点、诊断、巡检）。这条只写在任务书里，没有沙箱强制；越权会出现在 `verification.flags` 里。

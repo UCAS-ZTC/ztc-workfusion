@@ -721,8 +721,26 @@ def test_stall_deadline_and_parallel_mcp_tracking(tmp_path: Path) -> None:
     assert read_mcp_timeout(reg, "missing") is None
 
 
+def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
+    env = {**os.environ, "PYTHONUTF8": "1", "PYTHONPATH": str(REPO_ROOT / "src")}
+    return subprocess.run(
+        [sys.executable, "-m", "ztc_workfusion.cli", *args],
+        capture_output=True, text=True, encoding="utf-8", env=env, timeout=30,
+    )
+
+
+async def _wait_for_alert(mgr: JobManager, job_id: str, *, seen_alert: int = 0, timeout: float = 15.0) -> dict:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        al = mgr.open_alert_payload(job_id, seen_alert=seen_alert)
+        if al is not None:
+            return al
+        await asyncio.sleep(0.1)
+    raise AssertionError(f"Timed out waiting for open stall_alert > {seen_alert} on {job_id}")
+
+
 @pytest.mark.asyncio
-async def test_stall_watchdog_auto_resumes_and_accumulates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_stall_alert_nudge_resumes_and_accumulates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     argv_log = tmp_path / "argv.jsonl"
     pids_log = tmp_path / "pids.log"
     ver_log = tmp_path / "ver.log"
@@ -731,9 +749,65 @@ async def test_stall_watchdog_auto_resumes_and_accumulates(tmp_path: Path, monke
     monkeypatch.setenv("FAKE_AGY_PIDS_LOG", str(pids_log))
     monkeypatch.setenv("FAKE_AGY_VER_LOG", str(ver_log))
 
-    mgr = JobManager(_config(tmp_path, stall_seconds=1.5))
+    cfg = _config(tmp_path, stall_seconds=1.2, unattended_seconds=0.0)
+    mgr = JobManager(cfg)
     sub = await mgr.submit_task("Stall once", "Run work", fuse_review="off")
-    res = await _wait(mgr, sub["job_id"], timeout=30.0)
+    job_id = sub["job_id"]
+    files = JobFiles(Path(sub["job_dir"]))
+
+    # CLI wait returns exit code 4 with compact alert JSON and does NOT kill agy
+    w = await asyncio.to_thread(
+        _run_cli, "wait", job_id, "--interval", "0.2", "--timeout-min", "0.3", "--state-dir", str(cfg.state_dir)
+    )
+    assert w.returncode == 4, f"stdout={w.stdout!r} stderr={w.stderr!r}"
+    assert len(w.stdout.encode("utf-8")) <= cfg.max_return_bytes + 4
+    alert_ev = json.loads(w.stdout)
+    assert alert_ev["job_id"] == job_id
+    assert alert_ev["title"] == "Stall once"
+    assert alert_ev["event"] == "stall_alert"
+    assert alert_ev["alert"]["id"] == 1
+    assert alert_ev["alert"]["idle_seconds"] >= 1.1
+    assert "stuck_step" in alert_ev["alert"]["activity"]
+    assert f"--seen-alert 1" in alert_ev["then_wait"]
+    decide = alert_ev["decide_with"]
+    assert len(decide) == 3
+    assert any("--action wait" in c for c in decide)
+    assert any("--action nudge" in c for c in decide)
+    assert any("--action cancel" in c for c in decide)
+
+    # Verify agy is STILL ALIVE after the stall limit (never killed automatically)
+    pids_before = [int(x) for x in pids_log.read_text(encoding="utf-8").splitlines() if x.strip()]
+    assert len(pids_before) == 1 and pid_alive(pids_before[0])
+
+    # Verify full diagnostics in status.json (under ~3 KB, ssh host/cmd, log tail, process accounting)
+    st_open = read_status(files)
+    assert st_open["status"] == "RUNNING"
+    sa = st_open["stall_alert"]
+    assert sa["id"] == 1 and sa["state"] == "open"
+    diag = sa["diagnostics"]
+    assert utf8_size(diag) <= 3072
+    assert "stuck_step" in (diag.get("active_tool_command") or "")
+    assert isinstance(diag.get("active_tool_seconds"), (int, float))
+    assert diag.get("remote") == {"kind": "ssh", "host": "gpu-host", "remote_command": "stuck_step"}
+    assert any("HTTP 429" in ln for ln in diag.get("agy_log_tail") or [])
+    if os.name == "nt":
+        procs = diag.get("processes") or []
+        assert any(p["pid"] == st_open["agy_pid"] and p["is_agy"] is True for p in procs)
+        # Note: under a uv venv redirector shim on Windows, agy_pid is the shim launcher and
+        # fake_agy's os.getpid() is its direct python.exe child inside the same KillOnCloseJob.
+        assert any(p["pid"] == pids_before[0] for p in procs)
+
+    # Supervisor issues `nudge` with a message via CLI
+    sup = await asyncio.to_thread(
+        _run_cli, "supervise", job_id, "--action", "nudge",
+        "--message", "check port 8080 first", "--note", "confirmed stuck",
+        "--state-dir", str(cfg.state_dir),
+    )
+    assert sup.returncode == 0, f"stdout={sup.stdout!r} stderr={sup.stderr!r}"
+    sup_out = json.loads(sup.stdout)
+    assert sup_out["decision"]["id"] == 1 and sup_out["decision"]["action"] == "nudge"
+
+    res = await _wait(mgr, job_id, timeout=30.0)
     assert res["status"] == "SUCCESS"
     assert res["resumes"] == 1
     assert "resumed=True" in res["report"]["summary"]
@@ -743,13 +817,17 @@ async def test_stall_watchdog_auto_resumes_and_accumulates(tmp_path: Path, monke
     assert res["tool_errors"] == 1
     assert any("wf_stall.json" in c for c in res.get("launch_commands") or [])
 
-    files = JobFiles(Path(sub["job_dir"]))
     st = read_status(files)
     assert st["resumes"] == 1
     assert st["tokens"] == 2100
     assert isinstance(st["last_progress_at"], (int, float))
-    assert st["last_stall"]["idle_seconds"] >= 1.4
+    assert st["last_stall"]["id"] == 1 and st["last_stall"]["state"] == "nudged"
+    assert st["last_stall"]["idle_seconds"] >= 1.1
     assert "stuck_step" in st["last_stall"]["activity"]
+    assert len(st["supervisor_log"]) == 1
+    assert st["supervisor_log"][0]["action"] == "nudge"
+    assert st["supervisor_log"][0]["by"] == "coordinator"
+    assert st["supervisor_log"][0]["note"] == "confirmed stuck"
 
     # stream.ndjson is appended (two init events) and both attempts' steps were counted by verify.load_evidence
     stream_events = [json.loads(ln) for ln in files.stream.read_text(encoding="utf-8").splitlines() if ln.strip()]
@@ -759,13 +837,15 @@ async def test_stall_watchdog_auto_resumes_and_accumulates(tmp_path: Path, monke
     assert len(ev.steps) == 4  # 2 from attempt 1 + 2 from attempt 2 despite restarted step_index
     assert "loss_end" not in " ".join(res["verification"]["flags"])
 
-    # Second invocation resumed the exact same conversation with the continuation prompt
+    # Second invocation resumed the exact same conversation with the quoted supervisor message
     argvs = [json.loads(ln) for ln in argv_log.read_text(encoding="utf-8").splitlines()]
     assert len(argvs) == 2
     assert "--conversation" not in argvs[0]
     assert argvs[1][argvs[1].index("--conversation") + 1] == res["conversation_id"]
     resume_prompt = argvs[1][argvs[1].index("-p") + 1]
+    assert "The supervisor interrupted" in resume_prompt
     assert "without progress" in resume_prompt and "stuck_step" in resume_prompt
+    assert "check port 8080 first" in resume_prompt
     assert "current state of files and processes" in resume_prompt
 
     # First stalled process was killed, and --version was cached once for the runner start
@@ -775,27 +855,55 @@ async def test_stall_watchdog_auto_resumes_and_accumulates(tmp_path: Path, monke
 
 
 @pytest.mark.asyncio
-async def test_three_stalls_end_in_stalled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_two_backstop_nudges_end_in_stalled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+    from ztc_workfusion import runner as runner_mod
+
     argv_log = tmp_path / "argv.jsonl"
     pids_log = tmp_path / "pids.log"
     monkeypatch.setenv("FAKE_AGY_MODE", "stall_always")
     monkeypatch.setenv("FAKE_AGY_ARGV_LOG", str(argv_log))
     monkeypatch.setenv("FAKE_AGY_PIDS_LOG", str(pids_log))
 
-    mgr = JobManager(_config(tmp_path, stall_seconds=1.0))
+    # Mock process sampler: non-agy child exists but uses 0 CPU across samples (deadlocked/idle)
+    def idle_sampler(_job: object) -> list[dict]:
+        return [
+            {"pid": 999991, "name": "child.exe", "created": 100, "cpu_seconds": 5.0, "io_bytes": 0},
+        ]
+
+    monkeypatch.setattr(runner_mod, "_sample_job_processes", idle_sampler)
+
+    cfg = _config(tmp_path, stall_seconds=0.5, unattended_seconds=0.5)
+    mgr = JobManager(cfg)
+    runner_threads: list[threading.Thread] = []
+
+    def inproc_spawn(job_dir: Path) -> bool:
+        t = threading.Thread(target=runner_mod.main, args=([str(job_dir)],), daemon=True)
+        t.start()
+        runner_threads.append(t)
+        return True
+
+    monkeypatch.setattr(mgr, "_spawn_runner", inproc_spawn)
     sub = await mgr.submit_task("Always stall", "Hang forever", fuse_review="off")
     res = await _wait(mgr, sub["job_id"], timeout=30.0)
+    for t in runner_threads:
+        t.join(timeout=10.0)
+
     assert res["status"] == "STALLED"
     assert res["resumes"] == 2
-    assert "eternal_hang" in res["error"] and "Stalled 3 times" in res["error"]
+    assert "eternal_hang" in res["error"] and "2 unattended backstop nudges" in res["error"]
 
     st = read_status(JobFiles(Path(sub["job_dir"])))
     assert st["status"] == "STALLED" and st["resumes"] == 2
+    assert st["last_stall"]["id"] == 3 and st["last_stall"]["state"] == "stalled"
     assert "eternal_hang" in st["last_stall"]["activity"]
+    assert len(st["supervisor_log"]) == 2
+    assert all(e["by"] == "backstop" and e["action"] == "nudge" for e in st["supervisor_log"])
 
     argvs = [json.loads(ln) for ln in argv_log.read_text(encoding="utf-8").splitlines()]
-    assert len(argvs) == 3  # initial + 2 auto-resumes
+    assert len(argvs) == 3  # initial + 2 backstop nudges
     assert "--conversation" in argvs[1] and "--conversation" in argvs[2]
+    assert "unattended backstop interrupted" in argvs[1][argvs[1].index("-p") + 1]
     pids = [int(x) for x in pids_log.read_text(encoding="utf-8").splitlines() if x.strip()]
     assert len(pids) == 3
     for pid in pids:
@@ -810,32 +918,437 @@ async def test_active_mcp_call_within_allowance_is_not_a_stall(
                    encoding="utf-8")
     monkeypatch.setenv("FAKE_AGY_MODE", "mcp_slow")
     monkeypatch.setenv("FAKE_AGY_DELAY", "2.6")
-    mgr = JobManager(_config(tmp_path, stall_seconds=1.0))
+    mgr = JobManager(_config(tmp_path, stall_seconds=1.0, unattended_seconds=0.0))
     sub = await mgr.submit_task("Long MCP", "Run review", fuse_review="off")
     res = await _wait(mgr, sub["job_id"], timeout=30.0)
     assert res["status"] == "SUCCESS"
     assert res["resumes"] == 0
     st = read_status(JobFiles(Path(sub["job_dir"])))
-    assert "last_stall" not in st
+    assert "last_stall" not in st and "stall_alert" not in st
 
 
 @pytest.mark.asyncio
 async def test_agy_cli_log_progress_vs_background_lines(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    mgr = JobManager(_config(tmp_path, stall_seconds=1.4))
+    mgr = JobManager(_config(tmp_path, stall_seconds=1.2, unattended_seconds=0.0))
 
-    # Model-call lines (:streamGenerateContent) keep a stdout-silent turn alive with zero resumes
+    # Model-call lines (:streamGenerateContent) keep a stdout-silent turn alive with zero alerts/resumes
     monkeypatch.setenv("FAKE_AGY_MODE", "log_progress")
-    monkeypatch.setenv("FAKE_AGY_DELAY", "2.8")
+    monkeypatch.setenv("FAKE_AGY_DELAY", "2.5")
     ok_sub = await mgr.submit_task("Log progress", "Think silently", fuse_review="off")
     ok_res = await _wait(mgr, ok_sub["job_id"], timeout=30.0)
     assert ok_res["status"] == "SUCCESS" and ok_res["resumes"] == 0
+    assert "stall_alert" not in read_status(JobFiles(Path(ok_sub["job_dir"])))
 
-    # Background polling lines (fetchAvailableModels / loadCodeAssist / token refreshed) do NOT count as progress
+    # Background polling lines (fetchAvailableModels / loadCodeAssist / token refreshed) do NOT count as progress:
+    # an open stall_alert is raised (agy stays running until nudged).
     monkeypatch.setenv("FAKE_AGY_MODE", "log_bg_only")
     monkeypatch.setenv("FAKE_AGY_DELAY", "0.05")
     bg_sub = await mgr.submit_task("Bg lines only", "Poll silently", fuse_review="off")
+    alert_ev = await _wait_for_alert(mgr, bg_sub["job_id"], timeout=15.0)
+    assert alert_ev["alert"]["id"] == 1
+    st_bg = read_status(JobFiles(Path(bg_sub["job_dir"])))
+    assert st_bg["status"] == "RUNNING" and st_bg["stall_alert"]["state"] == "open"
+    assert any(
+        tok in " ".join(st_bg["stall_alert"]["diagnostics"].get("agy_log_tail") or [])
+        for tok in ("fetchAvailableModels", "loadCodeAssist", "token refreshed")
+    )
+    ok, _ = await mgr.supervise_task(bg_sub["job_id"], action="nudge", note="bg polling only")
+    assert ok is True
     bg_res = await _wait(mgr, bg_sub["job_id"], timeout=30.0)
     assert bg_res["status"] == "SUCCESS" and bg_res["resumes"] == 1
+
+
+@pytest.mark.asyncio
+async def test_stall_alert_wait_window_realerts_and_progress_clears(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    gate = tmp_path / "unblock.flag"
+    pids_log = tmp_path / "pids.log"
+    monkeypatch.setenv("FAKE_AGY_MODE", "stall_then_recover")
+    monkeypatch.setenv("FAKE_AGY_GATE_FILE", str(gate))
+    monkeypatch.setenv("FAKE_AGY_PIDS_LOG", str(pids_log))
+
+    cfg = _config(tmp_path, stall_seconds=0.8, unattended_seconds=0.0)
+    mgr = JobManager(cfg)
+    sub = await mgr.submit_task("Recoverable eval", "Wait for remote eval", fuse_review="off")
+    job_id = sub["job_id"]
+    files = JobFiles(Path(sub["job_dir"]))
+
+    # 1. First alert opens -> wait exits 4 with id=1
+    w1 = await asyncio.to_thread(
+        _run_cli, "wait", job_id, "--interval", "0.2", "--timeout-min", "0.25", "--state-dir", str(cfg.state_dir)
+    )
+    assert w1.returncode == 4
+    ev1 = json.loads(w1.stdout)
+    assert ev1["alert"]["id"] == 1
+    assert "--seen-alert 1" in ev1["then_wait"]
+    pid0 = int(pids_log.read_text(encoding="utf-8").strip())
+    assert pid_alive(pid0)
+
+    # 2. Acknowledge with `wait` (~1.8 s = 0.03 min): job stays running untouched, state becomes `acked`
+    sup = await asyncio.to_thread(
+        _run_cli, "supervise", job_id, "--action", "wait", "--minutes", "0.03",
+        "--note", "remote eval still running", "--state-dir", str(cfg.state_dir),
+    )
+    assert sup.returncode == 0
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        st_mid = read_status(files)
+        if (st_mid.get("stall_alert") or {}).get("state") == "acked":
+            break
+        await asyncio.sleep(0.05)
+    assert st_mid["stall_alert"]["state"] == "acked"
+    assert st_mid["stall_alert"]["until"] > st_mid["stall_alert"]["acked_at"]
+
+    # 3. `wait --seen-alert 1` waits through the window and returns exit 4 when NEW alert id=2 opens
+    w_in = await asyncio.to_thread(
+        _run_cli, "wait", job_id, "--seen-alert", "1", "--interval", "0.2",
+        "--timeout-min", "0.01", "--state-dir", str(cfg.state_dir),
+    )
+    assert w_in.returncode == 3  # suppressed during acked wait window
+
+    w2 = await asyncio.to_thread(
+        _run_cli, "wait", job_id, "--seen-alert", "1", "--interval", "0.2",
+        "--timeout-min", "0.25", "--state-dir", str(cfg.state_dir),
+    )
+    assert w2.returncode == 4
+    ev2 = json.loads(w2.stdout)
+    assert ev2["alert"]["id"] == 2
+    assert "--seen-alert 2" in ev2["then_wait"]
+    # Still the exact same agy process — never restarted
+    assert [int(x) for x in pids_log.read_text(encoding="utf-8").splitlines() if x.strip()] == [pid0]
+    assert pid_alive(pid0)
+
+    # 4. Progress arrives -> alert is cleared and job finishes SUCCESS with resumes=0
+    gate.write_text("go", encoding="utf-8")
+    w3 = await asyncio.to_thread(
+        _run_cli, "wait", job_id, "--seen-alert", "2", "--interval", "0.2",
+        "--timeout-min", "0.3", "--state-dir", str(cfg.state_dir),
+    )
+    assert w3.returncode == 0
+    final = json.loads(w3.stdout)
+    assert final["status"] == "SUCCESS" and final["resumes"] == 0
+    st_done = read_status(files)
+    assert st_done["stall_alert"]["id"] == 2 and st_done["stall_alert"]["state"] == "cleared"
+    assert st_done["last_stall"]["id"] == 2 and st_done["last_stall"]["state"] == "cleared"
+    assert len(st_done["supervisor_log"]) == 1 and st_done["supervisor_log"][0]["action"] == "wait"
+
+
+@pytest.mark.asyncio
+async def test_supervise_cancel_terminal_refusal_and_mcp_registration(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from ztc_workfusion import config as cfg_mod
+
+    assert not hasattr(cfg_mod, "MAX_STALL_AUTO_RESUMES")
+
+    cfg = _config(tmp_path, stall_seconds=0.8, unattended_seconds=0.0)
+    mcp, mgr = create_server(cfg)
+    tools = await mcp.list_tools()
+    tool_names = {t.name for t in tools}
+    assert "wf_supervise_task" in tool_names and len(tool_names) == 8
+    sup_tool = next(t for t in tools if t.name == "wf_supervise_task")
+    schema = getattr(sup_tool, "input_schema", None) or getattr(sup_tool, "inputSchema", {})
+    props = schema.get("properties") or {}
+    assert {"job_id", "action", "minutes", "note", "message"}.issubset(props.keys())
+
+    # Invalid minutes / unknown job refused
+    ok_bad, bad_payload = await mgr.supervise_task("wf_missing", action="wait", minutes=0)
+    assert ok_bad is False and "minutes" in bad_payload["error"]
+    ok_unk, unk_payload = await mgr.supervise_task("wf_missing", action="wait", minutes=10)
+    assert ok_unk is False and "Unknown" in unk_payload["error"]
+
+    # Cancel active stalled job via CLI supervise
+    pids_log = tmp_path / "pids.log"
+    monkeypatch.setenv("FAKE_AGY_MODE", "stall_always")
+    monkeypatch.setenv("FAKE_AGY_PIDS_LOG", str(pids_log))
+    sub = await mgr.submit_task("Cancel via supervise", "Hang", fuse_review="off")
+    job_id = sub["job_id"]
+    await _wait_for_alert(mgr, job_id, timeout=15.0)
+    pid0 = int(pids_log.read_text(encoding="utf-8").strip())
+
+    c = await asyncio.to_thread(
+        _run_cli, "supervise", job_id, "--action", "cancel", "--note", "abort test",
+        "--state-dir", str(cfg.state_dir),
+    )
+    assert c.returncode == 0, f"stdout={c.stdout!r} stderr={c.stderr!r}"
+    c_out = json.loads(c.stdout)
+    assert c_out["status"] == "CANCELLED"
+    assert not pid_alive(pid0)
+    st = read_status(JobFiles(Path(sub["job_dir"])))
+    assert st["status"] == "CANCELLED"
+    assert len(st["supervisor_log"]) == 1
+    assert st["supervisor_log"][0]["action"] == "cancel" and st["supervisor_log"][0]["note"] == "abort test"
+
+    # Decisions for terminal jobs are refused with a clear message (CLI exit 2 & manager ok=False)
+    for act in ("wait", "nudge", "cancel"):
+        r = await asyncio.to_thread(
+            _run_cli, "supervise", job_id, "--action", act, "--state-dir", str(cfg.state_dir)
+        )
+        assert r.returncode == 2
+        assert "terminal" in r.stderr.lower() or "already ended" in r.stderr.lower()
+        body = json.loads(r.stdout)
+        assert "CANCELLED" in body["error"]
+
+
+@pytest.mark.asyncio
+async def test_backstop_never_acts_when_child_uses_cpu_or_unavailable_or_disabled(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+    from ztc_workfusion import runner as runner_mod
+
+    monkeypatch.setenv("FAKE_AGY_MODE", "stall_always")
+
+    async def _run_case(label: str, sampler: object, unattended_s: float) -> tuple[dict, str]:
+        case_dir = tmp_path / label
+        case_dir.mkdir()
+        monkeypatch.setattr(runner_mod, "_sample_job_processes", sampler)
+        cfg = _config(case_dir, stall_seconds=0.4, unattended_seconds=unattended_s)
+        mgr = JobManager(cfg)
+        threads: list[threading.Thread] = []
+
+        def inproc_spawn(job_dir: Path) -> bool:
+            t = threading.Thread(target=runner_mod.main, args=([str(job_dir)],), daemon=True)
+            t.start()
+            threads.append(t)
+            return True
+
+        monkeypatch.setattr(mgr, "_spawn_runner", inproc_spawn)
+        sub = await mgr.submit_task(f"Backstop {label}", "Hang", fuse_review="off")
+        await _wait_for_alert(mgr, sub["job_id"], timeout=10.0)
+        await asyncio.sleep(1.1)  # well past 0.4s unattended_seconds
+        files = JobFiles(Path(sub["job_dir"]))
+        st_mid = read_status(files)
+        rlog = files.runner_log.read_text(encoding="utf-8") if files.runner_log.exists() else ""
+        await mgr.cancel_task(sub["job_id"], reason="test done")
+        for t in threads:
+            t.join(timeout=10.0)
+        return st_mid, rlog
+
+    # 1. Busy non-agy child (+1.5 CPU-s per sample) -> backstop MUST NOT act
+    counter = {"n": 0}
+
+    def busy_sampler(_job: object) -> list[dict]:
+        counter["n"] += 1
+        return [{"pid": 888881, "name": "worker.exe", "created": 50,
+                 "cpu_seconds": counter["n"] * 1.5, "io_bytes": counter["n"] * 4096}]
+
+    st_busy, log_busy = await _run_case("busy", busy_sampler, 0.4)
+    assert st_busy["status"] == "RUNNING" and st_busy["resumes"] == 0
+    assert st_busy["stall_alert"]["state"] == "open" and st_busy["stall_alert"]["id"] == 1
+    assert "backstop deferred" in log_busy
+
+    # 2. Sampler unavailable (returns None) -> backstop MUST NOT act
+    st_unavail, log_unavail = await _run_case("unavail", lambda _j: None, 0.4)
+    assert st_unavail["status"] == "RUNNING" and st_unavail["resumes"] == 0
+    assert "unavailable" in log_unavail
+
+    # 3. Disabled (unattended_seconds=0) with idle child -> backstop MUST NOT act
+    st_off, log_off = await _run_case(
+        "disabled",
+        lambda _j: [{"pid": 888882, "name": "idle.exe", "created": 51, "cpu_seconds": 0.0, "io_bytes": 0}],
+        0.0,
+    )
+    assert st_off["status"] == "RUNNING" and st_off["resumes"] == 0
+    assert "backstop" not in log_off
+
+
+@pytest.mark.asyncio
+async def test_supervisor_decisions_applied_once_and_log_capped_at_10(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from ztc_workfusion.jobstore import read_supervisor_decisions
+
+    gate = tmp_path / "gate.flag"
+    monkeypatch.setenv("FAKE_AGY_MODE", "stall_then_recover")
+    monkeypatch.setenv("FAKE_AGY_GATE_FILE", str(gate))
+    cfg = _config(tmp_path, stall_seconds=0.8, unattended_seconds=0.0)
+    mgr = JobManager(cfg)
+    sub = await mgr.submit_task("Many decisions", "Wait", fuse_review="off")
+    job_id = sub["job_id"]
+    files = JobFiles(Path(sub["job_dir"]))
+    await _wait_for_alert(mgr, job_id, timeout=15.0)
+
+    # Append 12 wait decisions; runner applies each exactly once and keeps last 10 in supervisor_log
+    for i in range(1, 13):
+        ok, payload = await mgr.supervise_task(job_id, action="wait", minutes=5.0, note=f"w{i}")
+        assert ok is True and payload["decision"]["id"] == i
+
+    assert len(read_supervisor_decisions(files)) == 12
+    deadline = time.monotonic() + 10.0
+    st: dict = {}
+    while time.monotonic() < deadline:
+        st = read_status(files)
+        log = st.get("supervisor_log") or []
+        if log and log[-1]["id"] == 12:
+            break
+        await asyncio.sleep(0.1)
+    assert [e["id"] for e in st["supervisor_log"]] == list(range(3, 13))
+    await asyncio.sleep(0.6)  # extra watchdog ticks must not re-apply any decision
+    assert [e["id"] for e in read_status(files)["supervisor_log"]] == list(range(3, 13))
+
+    # One nudge applies strictly once across the resume boundary
+    ok_n, n_out = await mgr.supervise_task(job_id, action="nudge", message="go ahead", note="n13")
+    assert ok_n is True and n_out["decision"]["id"] == 13
+    res = await _wait(mgr, job_id, timeout=30.0)
+    assert res["status"] == "SUCCESS" and res["resumes"] == 1
+    assert [e["id"] for e in read_status(files)["supervisor_log"]] == list(range(4, 14))
+
+
+def test_diagnostics_helpers_and_unattended_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from ztc_workfusion.diagnostics import (ProcessActivityTracker, bound_diagnostics,
+                                            extract_remote_info, tail_log_lines)
+
+    # Env parsing for ZTC_WF_UNATTENDED_MIN
+    monkeypatch.delenv("ZTC_WF_UNATTENDED_MIN", raising=False)
+    assert WorkfusionConfig.from_env().unattended_seconds == 7200.0
+    monkeypatch.setenv("ZTC_WF_UNATTENDED_MIN", "0")
+    assert WorkfusionConfig.from_env().unattended_seconds == 0.0
+    monkeypatch.setenv("ZTC_WF_UNATTENDED_MIN", "999999")
+    assert WorkfusionConfig.from_env().unattended_seconds == 10080 * 60.0
+    for bad in (-1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="unattended_seconds"):
+            _config(tmp_path, unattended_seconds=bad)
+
+    # ssh / scp remote extraction
+    assert extract_remote_info("ssh -o BatchMode=yes gpu-host 'python train.py --lr 1e-4'") == {
+        "kind": "ssh", "host": "gpu-host", "remote_command": "python train.py --lr 1e-4",
+    }
+    scp_info = extract_remote_info("scp -o BatchMode=yes local.py gpu-host:/repo/local.py")
+    assert scp_info is not None and scp_info["kind"] == "scp" and scp_info["host"] == "gpu-host"
+    assert extract_remote_info("python local_script.py") is None
+
+    # tail_log_lines drops partial leading line when reading mid-file
+    log = tmp_path / "agy_cli.log"
+    assert tail_log_lines(log) == []
+    log.write_text("\n".join(f"line-{i:04d}-" + ("x" * 30) for i in range(100)) + "\n", encoding="utf-8")
+    tail = tail_log_lines(log, count=5, read_window=300)
+    assert len(tail) == 5 and tail[-1].startswith("line-0099-") and tail[0].startswith("line-0095-")
+
+    # ProcessActivityTracker: baseline exclusion, exited child preservation, PID reuse safety, agy exclusion
+    snapshots = [
+        # Baseline: agy (pid 10) + pre-existing idle child (pid 20, cpu 5.0 -> 0 delta at baseline)
+        [{"pid": 10, "name": "agy.exe", "created": 1, "cpu_seconds": 2.0, "io_bytes": 100},
+         {"pid": 20, "name": "old.exe", "created": 2, "cpu_seconds": 5.0, "io_bytes": 500}],
+        # t=10: agy uses +10s (excluded!), old stays 5.0, short-lived child pid 30 spawns & uses 0.7s
+        [{"pid": 10, "name": "agy.exe", "created": 1, "cpu_seconds": 12.0, "io_bytes": 1000},
+         {"pid": 20, "name": "old.exe", "created": 2, "cpu_seconds": 5.0, "io_bytes": 500},
+         {"pid": 30, "name": "short.exe", "created": 3, "cpu_seconds": 0.7, "io_bytes": 200}],
+        # t=20: pid 30 exited, reused by new process (created=4) using 0.5s -> total non-agy = 1.2s
+        [{"pid": 10, "name": "agy.exe", "created": 1, "cpu_seconds": 15.0, "io_bytes": 1200},
+         {"pid": 30, "name": "short2.exe", "created": 4, "cpu_seconds": 0.5, "io_bytes": 300}],
+    ]
+    it = iter(snapshots)
+    tr = ProcessActivityTracker(sampler=lambda _j: next(it))
+    assert tr.non_agy_cpu_delta(1800.0, 0.0) is None
+    tr.sample(None, 0.0, agy_pid=10)  # type: ignore[arg-type]
+    assert tr.non_agy_cpu_delta(1800.0, 0.0) == 0.0
+    tr.sample(None, 10.0, agy_pid=10)  # type: ignore[arg-type]
+    assert tr.non_agy_cpu_delta(1800.0, 10.0) == pytest.approx(0.7, abs=1e-3)
+    tr.sample(None, 20.0, agy_pid=10)  # type: ignore[arg-type]
+    assert tr.non_agy_cpu_delta(1800.0, 20.0) == pytest.approx(1.2, abs=1e-3)
+    rows, total, non_agy = tr.summarize(20.0, agy_pid=10)
+    assert total == 2 and non_agy == pytest.approx(1.2, abs=1e-3)
+    assert rows[0]["pid"] == 10 and rows[0]["is_agy"] is True and rows[0]["cpu_delta_60s"] == pytest.approx(13.0)
+
+    # bound_diagnostics enforces strict UTF-8 byte cap
+    huge = {
+        "active_tool": "run_command: " + "a" * 500,
+        "active_tool_command": "cmd " + "b" * 4000,
+        "processes": [{"pid": i, "name": "p" * 40, "cpu_seconds": i} for i in range(30)],
+        "agy_log_tail": ["L" * 500 for _ in range(10)],
+        "remote": {"kind": "ssh", "host": "gpu-host", "remote_command": "r" * 2000},
+    }
+    assert utf8_size(bound_diagnostics(huge, max_bytes=1024)) <= 1024
+
+    # Docs / instructions cover exit code 4 protocol
+    instr = build_instructions(_config(tmp_path))
+    assert "exit code 4" in instr and "wf_supervise_task" in instr and "ZTC_WF_UNATTENDED_MIN" in instr
+    tmpl = (REPO_ROOT / "templates" / "CLAUDE.md.template").read_text(encoding="utf-8")
+    assert "退出码 `4`" in tmpl and "then_wait" in tmpl and "wf_supervise_task" in tmpl
+
+
+@pytest.mark.asyncio
+async def test_fuse_review_hardening_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from ztc_workfusion.diagnostics import (ProcessActivityTracker, bound_diagnostics,
+                                            redact_secrets, tail_log_lines)
+    from ztc_workfusion.jobstore import append_supervisor_decision
+
+    # 1. Secret redaction preserves normal glog lines while scrubbing credentials
+    normal = "I1205 09:00:00 1 a.go:1] URL: https://x/v1:streamGenerateContent?alt=sse token refreshed"
+    assert redact_secrets(normal) == normal
+    secret_line = "sshpass -p hunter2 curl -H 'Authorization: Bearer tok_secret_123456' 'https://x?key=ABC123&ok=1'"
+    red = redact_secrets(secret_line)
+    for leaked in ("hunter2", "tok_secret_123456", "ABC123"):
+        assert leaked not in red
+    assert "[REDACTED]" in red
+
+    # 2. tail_log_lines keeps a single trailing line longer than read_window
+    big_log = tmp_path / "big.log"
+    big_log.write_text("Z" * 1000, encoding="utf-8")
+    tail = tail_log_lines(big_log, count=5, max_line_bytes=80, read_window=200)
+    assert len(tail) == 1 and "Z" * 20 in tail[0]
+
+    # 3. bound_diagnostics returns {} on tiny budget
+    assert bound_diagnostics({"active_tool": "x", "process_count": 1}, max_bytes=10) == {}
+
+    # 4. ProcessActivityTracker: empty sample -> None, require_two_samples -> None after 1 sample,
+    #    and job_cpu_sampler captures short-lived children exited between snapshots.
+    rows_seq = [
+        [],
+        [{"pid": 10, "name": "agy.exe", "created": 1, "cpu_seconds": 1.0, "io_bytes": 0}],
+        [{"pid": 10, "name": "agy.exe", "created": 1, "cpu_seconds": 1.2, "io_bytes": 0}],
+    ]
+    job_cpu_seq = [1.0, 3.0]  # +2.0 total job CPU while agy only used +0.2 -> +1.8 from exited child
+    rit = iter(rows_seq)
+    jit = iter(job_cpu_seq)
+    pt = ProcessActivityTracker(sampler=lambda _j: next(rit), job_cpu_sampler=lambda _j: next(jit))
+    assert pt.sample(None, 0.0, agy_pid=10) is None  # type: ignore[arg-type]
+    assert not pt.available
+    assert pt.sample(None, 10.0, agy_pid=10) is not None  # type: ignore[arg-type]
+    assert pt.non_agy_cpu_delta(1800.0, 10.0, require_two_samples=True) is None
+    assert pt.sample(None, 70.0, agy_pid=10) is not None  # type: ignore[arg-type]
+    assert pt.non_agy_cpu_delta(1800.0, 70.0, require_two_samples=True) == pytest.approx(1.8, abs=1e-3)
+
+    # 5. Atomic only_if_all_applied + note/message byte caps
+    jf = JobFiles(tmp_path / "sup_atomic")
+    jf.dir.mkdir()
+    r1 = append_supervisor_decision(jf, action="wait", minutes=10, note="n" * 600, message="m" * 2000)
+    assert r1 is not None and r1["id"] == 1
+    assert len(r1["note"].encode("utf-8")) <= 304
+    assert len(r1["message"].encode("utf-8")) <= 1004
+    assert append_supervisor_decision(jf, action="nudge", by="backstop", only_if_all_applied=set()) is None
+    r2 = append_supervisor_decision(jf, action="nudge", by="backstop", only_if_all_applied={"1"})
+    assert r2 is not None and r2["id"] == 2
+
+    # 6. Stale nudge with mismatched alert_id is ignored instead of killing a running job
+    gate = tmp_path / "stale_gate.flag"
+    pids_log = tmp_path / "stale_pids.log"
+    monkeypatch.setenv("FAKE_AGY_MODE", "stall_then_recover")
+    monkeypatch.setenv("FAKE_AGY_GATE_FILE", str(gate))
+    monkeypatch.setenv("FAKE_AGY_PIDS_LOG", str(pids_log))
+    cfg = _config(tmp_path, stall_seconds=0.8, unattended_seconds=0.0)
+    mgr = JobManager(cfg)
+    sub = await mgr.submit_task("T" * 400, "Wait", fuse_review="off")
+    job_id = sub["job_id"]
+    files = JobFiles(Path(sub["job_dir"]))
+    al = await _wait_for_alert(mgr, job_id, timeout=15.0)
+    assert al["alert"]["id"] == 1
+    assert any("--alert 1" in c and "'<reason>'" in c for c in al["decide_with"])
+    assert utf8_size(al) <= cfg.max_return_bytes
+    pid0 = int(pids_log.read_text(encoding="utf-8").strip())
+
+    # Send a nudge targeting wrong/stale alert #99 -> must be ignored, NOT kill agy
+    ok_stale, stale_out = await mgr.supervise_task(job_id, action="nudge", alert_id=99, note="late")
+    assert ok_stale is True and "warning" in stale_out
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        st_s = read_status(files)
+        if st_s.get("supervisor_log"):
+            break
+        await asyncio.sleep(0.05)
+    assert "ignored: stale alert #99" in st_s["supervisor_log"][0]["note"]
+    assert pid_alive(pid0) and st_s["resumes"] == 0
+    gate.write_text("go", encoding="utf-8")
+    res = await _wait(mgr, job_id, timeout=30.0)
+    assert res["status"] == "SUCCESS" and res["resumes"] == 0
 
 
 @pytest.mark.asyncio
@@ -1154,8 +1667,8 @@ async def test_mcp_stdio_end_to_end(tmp_path: Path) -> None:
         async with ClientSession(read_stream, write_stream) as session:
             await session.initialize()
             names = {t.name for t in (await session.list_tools()).tools}
-            assert names == {"wf_submit_task", "wf_poll_task", "wf_cancel_task", "wf_list_jobs",
-                             "wf_manage_sessions", "wf_health_check", "wf_audit_task"}
+            assert names == {"wf_submit_task", "wf_supervise_task", "wf_poll_task", "wf_cancel_task",
+                             "wf_list_jobs", "wf_manage_sessions", "wf_health_check", "wf_audit_task"}
             h = json.loads((await session.call_tool("wf_health_check", {})).content[0].text)
             assert h["agy_available"] is True and h["settings_problem"] is None
             assert h["allowed_models"] == ["gemini-4-neon-high", "gemini-4-neon-xhigh"]

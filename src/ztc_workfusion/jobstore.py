@@ -9,6 +9,7 @@
   runner.log        runner diagnostics
   runner.lock       held by the live runner (OS lock; free = runner gone)
   cancel.request    created by wf_cancel_task; the runner kills agy and exits CANCELLED
+  supervisor.json   ordered supervisor decisions (wait|nudge|cancel), each applied once by the runner
   full_result.json  final payload (report or error), never truncated
   resolution.json   written when a failed terminal job is resolved or superseded
 
@@ -25,11 +26,14 @@ import uuid
 from pathlib import Path
 from typing import Any, Optional
 
-from .fsutil import atomic_create_json_if_absent, atomic_write_json, is_lock_held_elsewhere, read_json
+from .fsutil import (FileLock, atomic_create_json_if_absent, atomic_write_json,
+                     is_lock_held_elsewhere, read_json)
 from .models import JobStatus, is_terminal_value
 
 JOB_ID_RE = re.compile(r"^wf_\d{8}_\d{6}_[0-9a-f]{6}$")
 RESOLUTION_ACTORS = frozenset({"coordinator", "user", "auto"})
+SUPERVISOR_ACTIONS = frozenset({"wait", "nudge", "cancel"})
+SUPERVISOR_ACTORS = frozenset({"coordinator", "user", "backstop"})
 FAILED_REPORT_OUTCOMES = frozenset({"failed", "blocked"})
 SUCCEEDED_REPORT_OUTCOMES = frozenset({"success", "partial"})
 
@@ -56,6 +60,8 @@ class JobFiles:
     runner_log = property(lambda self: self.dir / "runner.log")
     runner_lock = property(lambda self: self.dir / "runner.lock")
     cancel = property(lambda self: self.dir / "cancel.request")
+    supervisor = property(lambda self: self.dir / "supervisor.json")
+    supervisor_lock = property(lambda self: self.dir / "supervisor.lock")
     full_result = property(lambda self: self.dir / "full_result.json")
     resolution = property(lambda self: self.dir / "resolution.json")
 
@@ -96,6 +102,98 @@ def read_status(files: JobFiles) -> dict[str, Any]:
 
 def write_status(files: JobFiles, data: dict[str, Any]) -> None:
     atomic_write_json(files.status, data)
+
+
+def read_supervisor_decisions(files: JobFiles) -> list[dict[str, Any]]:
+    """Read appended supervisor decisions from `<job_dir>/supervisor.json`. Tolerates missing/empty files."""
+    data = read_json(files.supervisor, default=None)
+    if isinstance(data, dict):
+        items = data.get("decisions")
+        return [d for d in items if isinstance(d, dict)] if isinstance(items, list) else []
+    if isinstance(data, list):
+        return [d for d in data if isinstance(d, dict)]
+    return []
+
+
+def _trim_utf8(text: str, max_bytes: int) -> str:
+    raw = text.encode("utf-8", errors="replace")
+    if len(raw) <= max_bytes:
+        return text
+    return raw[:max_bytes].decode("utf-8", errors="ignore") + "…"
+
+
+_MAX_SUPERVISOR_NOTE_BYTES = 300
+_MAX_SUPERVISOR_MESSAGE_BYTES = 1000
+
+
+def append_supervisor_decision(
+    files: JobFiles,
+    *,
+    action: str,
+    by: str = "coordinator",
+    minutes: Optional[float] = None,
+    note: Optional[str] = None,
+    message: Optional[str] = None,
+    alert_id: Optional[int] = None,
+    attempt_resumes: Optional[int] = None,
+    only_if_all_applied: Optional[set[str]] = None,
+    created_at: Optional[float] = None,
+) -> Optional[dict[str, Any]]:
+    """Atomically append one supervisor decision with a unique monotonic `id` under `supervisor.lock`.
+
+    When `only_if_all_applied` is given (used by the unattended backstop), aborts and returns `None`
+    if any valid decision in `supervisor.json` has an `id` not yet in `only_if_all_applied`.
+    """
+    act = str(action or "").strip().lower()
+    if act not in SUPERVISOR_ACTIONS:
+        raise ValueError(f"action must be one of {sorted(SUPERVISOR_ACTIONS)}, got {action!r}.")
+    if by not in SUPERVISOR_ACTORS:
+        raise ValueError(f"supervisor 'by' must be one of {sorted(SUPERVISOR_ACTORS)}, got {by!r}.")
+    with FileLock(files.supervisor_lock):
+        raw = read_json(files.supervisor, default=None)
+        if isinstance(raw, dict) and isinstance(raw.get("decisions"), list):
+            decisions = [d for d in raw["decisions"] if isinstance(d, dict)]
+            next_id = raw.get("next_id")
+        elif isinstance(raw, list):
+            decisions = [d for d in raw if isinstance(d, dict)]
+            next_id = None
+        else:
+            decisions = []
+            next_id = None
+        if only_if_all_applied is not None:
+            for d in decisions:
+                did = d.get("id")
+                if did is None or isinstance(did, bool):
+                    continue
+                if str(did) not in only_if_all_applied:
+                    if str(d.get("action") or "").strip().lower() in SUPERVISOR_ACTIONS:
+                        return None
+        max_existing = 0
+        for d in decisions:
+            did = d.get("id")
+            if isinstance(did, int) and not isinstance(did, bool) and did > max_existing:
+                max_existing = did
+        if not isinstance(next_id, int) or isinstance(next_id, bool) or next_id <= max_existing:
+            next_id = max_existing + 1
+        note_clean = _trim_utf8(str(note).strip(), _MAX_SUPERVISOR_NOTE_BYTES) if note and str(note).strip() else ""
+        record: dict[str, Any] = {
+            "id": next_id,
+            "action": act,
+            "by": by,
+            "note": note_clean,
+            "created_at": round(time.time(), 2) if created_at is None else created_at,
+        }
+        if alert_id is not None and not isinstance(alert_id, bool):
+            record["alert_id"] = int(alert_id)
+        if attempt_resumes is not None and not isinstance(attempt_resumes, bool):
+            record["attempt_resumes"] = int(attempt_resumes)
+        if act == "wait":
+            record["minutes"] = float(30.0 if minutes is None else minutes)
+        if message is not None and str(message).strip():
+            record["message"] = _trim_utf8(str(message).strip(), _MAX_SUPERVISOR_MESSAGE_BYTES)
+        decisions.append(record)
+        atomic_write_json(files.supervisor, {"next_id": next_id + 1, "decisions": decisions})
+        return record
 
 
 def read_resolution(files: JobFiles) -> Optional[dict[str, Any]]:
