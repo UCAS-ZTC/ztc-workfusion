@@ -10,3 +10,4 @@ CLAUDE_HANDOFF.md
 .claude/
 .mcp.json
 *.bak*
+local.env

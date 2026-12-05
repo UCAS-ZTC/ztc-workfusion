@@ -14,6 +14,43 @@ from typing import Optional
 # <repo>/src/ztc_workfusion/config.py -> parents[2] is <repo>
 PACKAGE_ROOT = Path(__file__).resolve().parents[2]
 
+# Machine-specific settings (host aliases, queue root) can live in an untracked `local.env` next to
+# pyproject.toml, as KEY=VALUE lines. MCP hosts restart a server without re-reading their own config
+# (`/mcp` reconnect keeps the env it started with), so a file the server reads itself takes effect on a
+# reconnect. Only ZTC_WF_* keys are read; a variable already set in the environment wins.
+LOCAL_ENV_FILE: Path = PACKAGE_ROOT / "local.env"
+LOCAL_ENV_STATE: dict[str, object] = {"file": None, "keys": [], "error": None}
+
+
+def load_local_env() -> dict[str, object]:
+    """Load ZTC_WF_* defaults from the local env file into os.environ (setdefault). Never raises."""
+    raw = os.environ.get("ZTC_WF_LOCAL_ENV", "").strip()
+    if raw.lower() in {"off", "none", "-"}:
+        LOCAL_ENV_STATE.update(file=None, keys=[], error=None)
+        return LOCAL_ENV_STATE
+    path = Path(raw) if raw else LOCAL_ENV_FILE
+    if not path.is_file():
+        LOCAL_ENV_STATE.update(file=None, keys=[], error=None)
+        return LOCAL_ENV_STATE
+    keys: list[str] = []
+    try:
+        for line in path.read_text(encoding="utf-8-sig").splitlines():
+            s = line.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            key, value = (p.strip() for p in s.split("=", 1))
+            if not key.startswith("ZTC_WF_") or key == "ZTC_WF_LOCAL_ENV":
+                continue
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                value = value[1:-1]
+            if key not in os.environ:
+                os.environ[key] = value
+                keys.append(key)
+        LOCAL_ENV_STATE.update(file=str(path), keys=keys, error=None)
+    except (OSError, UnicodeDecodeError) as exc:
+        LOCAL_ENV_STATE.update(file=str(path), keys=keys, error=f"{type(exc).__name__}: {exc}")
+    return LOCAL_ENV_STATE
+
 # Model ids verified with `agy models` (agy 1.5.21, 2026-12-05).
 ALLOWED_MODELS: tuple[str, ...] = ("gemini-4-neon-high", "gemini-4-neon-xhigh")
 DEFAULT_MODEL: str = "gemini-4-neon-high"
@@ -248,6 +285,7 @@ class WorkfusionConfig:
 
     @classmethod
     def from_env(cls) -> "WorkfusionConfig":
+        load_local_env()
         default_model = _env_str("ZTC_WF_DEFAULT_MODEL", DEFAULT_MODEL)
         if default_model not in ALLOWED_MODELS:
             default_model = DEFAULT_MODEL

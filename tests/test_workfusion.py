@@ -495,6 +495,45 @@ def test_env_sets_ssh_hosts_and_gq_root(monkeypatch: pytest.MonkeyPatch) -> None
         assert WorkfusionConfig.from_env().gq_root is None
 
 
+def test_local_env_file_fills_unset_vars_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from ztc_workfusion.config import LOCAL_ENV_STATE
+    keys = ("ZTC_WF_ALLOWED_SSH_HOSTS", "ZTC_WF_DEFAULT_SSH_HOSTS", "ZTC_WF_GQ_ROOT", "ZTC_WF_MAX_CONCURRENT")
+    for var in keys:  # setenv first so monkeypatch restores the original state, then remove
+        monkeypatch.setenv(var, "x")
+        monkeypatch.delenv(var)
+    monkeypatch.setenv("OTHER_VAR_FROM_TEST", "keep")
+    env_file = tmp_path / "local.env"
+    env_file.write_text(
+        "\ufeff# machine-specific (BOM as written by Notepad)\n\n"
+        "ZTC_WF_ALLOWED_SSH_HOSTS=gpu-host,board-host\n"
+        "ZTC_WF_DEFAULT_SSH_HOSTS = 'gpu-host'\n"
+        'ZTC_WF_GQ_ROOT="/opt/gq"\n'
+        "ZTC_WF_MAX_CONCURRENT=2\n"
+        "OTHER_VAR_FROM_TEST=overwritten\n"
+        "ZTC_WF_LOCAL_ENV=elsewhere\n"
+        "not a setting\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ZTC_WF_MAX_CONCURRENT", "1")  # already set in the environment: wins over the file
+    monkeypatch.setenv("ZTC_WF_LOCAL_ENV", str(env_file))
+    cfg = WorkfusionConfig.from_env()
+    assert cfg.allowed_ssh_hosts == ("gpu-host", "board-host")
+    assert cfg.default_ssh_hosts == ("gpu-host",)
+    assert cfg.gq_root == "/opt/gq"
+    assert cfg.max_concurrent_jobs == 1
+    assert os.environ["OTHER_VAR_FROM_TEST"] == "keep"
+    assert LOCAL_ENV_STATE["file"] == str(env_file)
+    assert sorted(LOCAL_ENV_STATE["keys"]) == ["ZTC_WF_ALLOWED_SSH_HOSTS", "ZTC_WF_DEFAULT_SSH_HOSTS", "ZTC_WF_GQ_ROOT"]
+
+    # Off and missing files load nothing and never raise.
+    monkeypatch.setenv("ZTC_WF_LOCAL_ENV", "off")
+    WorkfusionConfig.from_env()
+    assert LOCAL_ENV_STATE["file"] is None and LOCAL_ENV_STATE["keys"] == []
+    monkeypatch.setenv("ZTC_WF_LOCAL_ENV", str(tmp_path / "missing.env"))
+    WorkfusionConfig.from_env()
+    assert LOCAL_ENV_STATE["file"] is None
+
+
 @pytest.mark.asyncio
 async def test_health_check_warns_when_no_ssh_host_configured(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("FAKE_AGY_HAS_FUSE", "1")

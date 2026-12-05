@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .agy_runner import build_prompt_document, normalize_fuse_mode, probe_agy_version
-from .config import FUSE_MIN_TIMEOUT_S, PACKAGE_ROOT, WorkfusionConfig, read_mcp_timeout
+from .config import FUSE_MIN_TIMEOUT_S, LOCAL_ENV_STATE, PACKAGE_ROOT, WorkfusionConfig, read_mcp_timeout
 from .diagnostics import DEFAULT_DIAG_MAX_BYTES, bound_diagnostics
 from .fsutil import atomic_write_json, read_json
 from .guardrails import load_rules
@@ -714,6 +714,10 @@ class JobManager:
         res["rules_ok"] = rules_res.ok
         res["rules_active"] = list(rules_res.active_names)
         res["rules_error"] = rules_res.error
+        res["local_env_file"] = LOCAL_ENV_STATE.get("file")
+        res["local_env_keys"] = list(LOCAL_ENV_STATE.get("keys") or [])
+        if LOCAL_ENV_STATE.get("error"):
+            res["local_env_error"] = LOCAL_ENV_STATE["error"]
         if ws:
             res["default_workspace"] = ws
             res["workspace_has_GEMINI_md"] = (Path(ws) / "GEMINI.md").is_file()

@@ -190,6 +190,18 @@ uv run pytest -q          # 用模拟的 agy，不花 Gemini 额度，也不连�
 ```
 如需连接远程服务器，请在 `env` 里配置 `ZTC_WF_ALLOWED_SSH_HOSTS`（允许的 SSH 别名白名单）、`ZTC_WF_DEFAULT_SSH_HOSTS`（任务未指定主机时的默认主机，不设时默认取白名单第一项）和 `ZTC_WF_GQ_ROOT`（服务器上的 gq 队列根目录；不用 gq 时留空或设为 `off`）。以上均留空时，服务默认仅允许本地任务并关闭 gq 队列核对。
 
+这些与本机有关的值（主机别名、服务器路径）也可以写进仓库根目录的 `local.env`（已在 `.gitignore` 里，不会上传），每行一个 `KEY=VALUE`，以 `#` 开头的行是注释：
+
+```
+ZTC_WF_ALLOWED_SSH_HOSTS=<GPU_HOST>,<BOARD_HOST>
+ZTC_WF_DEFAULT_SSH_HOSTS=<GPU_HOST>
+ZTC_WF_GQ_ROOT=<GQ_ROOT>
+```
+
+服务每次启动都会重新读取 `local.env`，只读 `ZTC_WF_` 开头的变量；`.mcp.json` 的 `env` 里已设置的变量优先。
+Claude Code 在 `/mcp` 重连时不会重新读取 `.mcp.json` 的 `env`，所以常改的值放在 `local.env` 里，改完重连即可生效。
+`wf_health_check` 的 `local_env_file` 和 `local_env_keys` 字段显示实际读到的文件和变量。
+
 新开 Claude Code 会话时会提示是否批准这个项目级 MCP。如果想免去这一步，可以在项目的 `.claude/settings.local.json` 里写
 `{"enabledMcpjsonServers": ["ztc-workfusion"]}`。
 
@@ -461,6 +473,7 @@ python -m ztc_workfusion.cli audit     <job_id> [--reverify] [--max-bytes 16000]
 | `ZTC_WF_GQ_ROOT` | 空（关闭） | 服务器上 gq 队列的根目录（例如 `<GQ_ROOT>`）；未设置或设为 `off` / `none` / `-` 时关闭队列核对 |
 | `ZTC_WF_VERIFY_REMOTE` | 1 | 核对时是否 ssh 到服务器（md5、队列、日志） |
 | `ZTC_WF_RULES_FILE` | 空（自动查找 `<workspace>/.workfusion/rules.json`） | 可选的研究护栏 JSON 文件路径（不入库；设 `off`/`none`/`-` 可关闭） |
+| `ZTC_WF_LOCAL_ENV` | `<repo>/local.env` | 本机配置文件路径（不入库；文件里的值只在环境变量未设置时生效；设 `off`/`none`/`-` 可关闭） |
 | `ZTC_WF_STATE_DIR` | `<repo>/state` | 任务索引、会话映射和锁文件的位置 |
 | `ZTC_WF_SCHEMA_PATH` / `ZTC_WF_SETTINGS_PATH` | 仓库内的文件 | 回执 Schema / agy 设置文件 |
 | `ZTC_WF_DISABLE_SLASH_COMMANDS` | 1 | 给 agy 加 `--disable-slash-commands` |
