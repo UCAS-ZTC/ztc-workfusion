@@ -414,6 +414,10 @@ python -m ztc_workfusion.cli audit     <job_id> [--reverify] [--max-bytes 16000]
 {
   "test_set": {
     "patterns": ["/<DATA_ROOT>/test(_set|_split)?(/|$)"],
+    "command_patterns": [
+      "--(eval-)?splits?(?:\\s+|=)[^\\s;&|]*\\btest\\b",
+      "\\bdefault_eval\\.py\\b(?![^\\n;&|]*--eval-split(?:\\s+|=)(?:val|dev)\\b)"
+    ],
     "ledger": "<SERVER_PROJECT_ROOT>/TEST_LEDGER.md",
     "allow_token": "TEST-SET-ALLOWED"
   },
@@ -427,7 +431,10 @@ python -m ztc_workfusion.cli audit     <job_id> [--reverify] [--max-bytes 16000]
 }
 ```
 
-- **`test_set`**：任意工具路径、命令或已执行脚本触及匹配 `patterns` 的路径时，若任务书不含 `allow_token`，标记 `test-set path touched`；若含 `allow_token` 且配置了 `ledger`，但没有任何写文件或写命令触及 `ledger`，标记 `test-set used but no ledger entry written`。
+- **`test_set`**：支持两类正则列表（各自可选，至少提供一个非空列表）：
+  - `patterns`：逐个匹配**路径词元**（从工具路径参数、命令和已执行脚本中提取出的单个路径片段），适合拦截固定测试集目录或文件名；
+  - `command_patterns`：用 `re.search` 匹配**整条命令**（不拆词；遇到 `ssh host '<remote cmd>'` 时还会解包后再单独检查远程命令）以及**已执行脚本的每一条非注释行**，适合拦截跨词元或依赖上下文的测试集选择（如 `--split test`、`--eval-split=test`、`--splits train,test`、配合负向前瞻拦截默认跑测试集的脚本，或脚本中的 `FRAMES / "test"`、`load_split("test")`）。
+  - 两者命中后的处理完全一致：若任务书不含 `allow_token`，标记 `test-set path touched`；若含 `allow_token` 且配置了 `ledger`，但没有任何写文件或写命令触及 `ledger`，标记 `test-set used but no ledger entry written`。
 - **`no_bulk_pull`**：`scp` / `rsync` / `sftp` / `ssh host cat ... > <本地>`（含本地管道 `tee` / `Out-File` / `Set-Content`）从远程源（`<host>:<path>`）拉取到本地时，要求所有远程源都以 `allowed_ext` 中的后缀结尾；若任务结束后本地目标文件存在且大于 `max_bytes`，无论后缀一律标记。
 - **`append_only`**：本地写工具（`write_file` / `edit_file` / `write_to_file` / `replace_file_content` / `multi_replace` / `sed_file` / `notebook_edit`）或本地 shell 写入同名文件时，标记 `local edit of <name>`；远程 shell 写入（`>>`、`>`、`tee`、`cp`、`mv`、`sed -i` 或 `scp`/`rsync` 推到远程该文件）若同一命令中缺少 `lock_hint`（如 `flock`），标记 `<name> written without <lock_hint>`。从服务器拉回只读副本（`scp host:.../DECISIONS.md ./`）或备份源读取（`cp DECISIONS.md DECISIONS.md.bak`）不会误报。
 - 加载有效规则文件后，发给 Gemini 的任务书头部只会附带一行通用护栏名称（不泄露正则、`ledger` 或 `allow_token`）。

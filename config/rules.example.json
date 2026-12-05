@@ -4,6 +4,10 @@
       "/<DATA_ROOT>/test(_set|_split)?(/|$)",
       "\\bheldout_test\\.(jsonl|csv|json)\\b"
     ],
+    "command_patterns": [
+      "--(eval-)?splits?(?:\\s+|=)[^\\s;&|]*\\btest\\b",
+      "\\bdefault_eval\\.py\\b(?![^\\n;&|]*--eval-split(?:\\s+|=)(?:val|dev)\\b)"
+    ],
     "ledger": "<SERVER_PROJECT_ROOT>/TEST_LEDGER.md",
     "allow_token": "TEST-SET-ALLOWED"
   },

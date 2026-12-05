@@ -204,7 +204,10 @@ def build_prompt_document(
         "sudo or a password, stop and report it under `needs_decision`.",
         "If the same error survives 3 attempts, stop. Report the exact error and your root-cause "
         "hypothesis in `open_issues`; do not keep looping.",
-        "Copy numbers exactly as they appear in result files and give the source path. Never round, "
+        "Copy numbers exactly as they appear in result files and give the source path. Long command lines are "
+        "cut short in the record the cross-check reads, so when one command prints several files, print each "
+        "file's full path right before its content (`echo \"=== <full path>\"; cat <full path>`), and print "
+        "the path again next to values a script extracts. Never round, "
         "estimate or invent a number. A number you calculated yourself needs `computed_by` (the script path or "
         "command you ran). If a check was not run, report it as `not_run`. Your report is cross-checked "
         "automatically against this job's tool calls and outputs and against the servers (md5 of `changes`, "

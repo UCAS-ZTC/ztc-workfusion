@@ -55,6 +55,8 @@ _PY_OPEN_WRITE_RE = re.compile(
     r"|\.write_(?:text|bytes)\s*\()",
 )
 _RECURSIVE_FLAGS = frozenset({"-r", "-R", "--recursive", "-a", "--archive"})
+_NON_SHELL_SCRIPT_EXTS = frozenset({".py", ".pyw", ".js", ".mjs", ".cjs"})
+_NON_SHELL_SHEBANG_RE = re.compile(r"\b(?:python\d*|node)\b", re.IGNORECASE)
 _MAX_RECURSIVE_STAT_FILES = 2000
 
 
@@ -663,10 +665,12 @@ def _local_pipe_write_targets(stage_args: list[str]) -> list[str]:
 
 @dataclass(frozen=True)
 class TestSetRule:
-    patterns: tuple[re.Pattern[str], ...]
-    raw_patterns: tuple[str, ...]
+    patterns: tuple[re.Pattern[str], ...] = ()
+    raw_patterns: tuple[str, ...] = ()
     ledger: Optional[str] = None
     allow_token: str = "TEST-SET-ALLOWED"
+    command_patterns: tuple[re.Pattern[str], ...] = ()
+    raw_command_patterns: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -732,6 +736,24 @@ def resolve_rules_path(
     return None, False
 
 
+def _compile_regex_list(
+    raw: Any, field_name: str
+) -> tuple[list[re.Pattern[str]], list[str], Optional[str]]:
+    if not isinstance(raw, list):
+        return [], [], f"{field_name} must be a list of regex strings"
+    compiled: list[re.Pattern[str]] = []
+    raw_strs: list[str] = []
+    for idx, p in enumerate(raw):
+        if not isinstance(p, str) or not p.strip():
+            return [], [], f"{field_name}[{idx}] must be a non-empty string"
+        try:
+            compiled.append(re.compile(p, re.IGNORECASE))
+        except (re.error, OverflowError, ValueError) as exc:
+            return [], [], f"{field_name}[{idx}] invalid regex ({exc})"
+        raw_strs.append(p)
+    return compiled, raw_strs, None
+
+
 def _validate_rules_dict(data: Any) -> tuple[Optional[ValidatedRules], Optional[str]]:
     if not isinstance(data, dict):
         return None, "rules file root must be a JSON object"
@@ -744,19 +766,22 @@ def _validate_rules_dict(data: Any) -> tuple[Optional[ValidatedRules], Optional[
     if raw_ts is not None:
         if not isinstance(raw_ts, dict):
             return None, "test_set must be an object"
-        raw_pats = raw_ts.get("patterns")
-        if not isinstance(raw_pats, list) or not raw_pats:
-            return None, "test_set.patterns must be a non-empty list of regex strings"
         compiled: list[re.Pattern[str]] = []
         raw_strs: list[str] = []
-        for idx, p in enumerate(raw_pats):
-            if not isinstance(p, str) or not p.strip():
-                return None, f"test_set.patterns[{idx}] must be a non-empty string"
-            try:
-                compiled.append(re.compile(p, re.IGNORECASE))
-            except (re.error, OverflowError, ValueError) as exc:
-                return None, f"test_set.patterns[{idx}] invalid regex ({exc})"
-            raw_strs.append(p)
+        if "patterns" in raw_ts and raw_ts["patterns"] is not None:
+            compiled, raw_strs, err = _compile_regex_list(raw_ts["patterns"], "test_set.patterns")
+            if err:
+                return None, err
+        compiled_cmd: list[re.Pattern[str]] = []
+        raw_cmd_strs: list[str] = []
+        if "command_patterns" in raw_ts and raw_ts["command_patterns"] is not None:
+            compiled_cmd, raw_cmd_strs, err = _compile_regex_list(
+                raw_ts["command_patterns"], "test_set.command_patterns"
+            )
+            if err:
+                return None, err
+        if not compiled and not compiled_cmd:
+            return None, "test_set must specify a non-empty patterns and/or command_patterns list"
         raw_ledger = raw_ts.get("ledger")
         ledger: Optional[str] = None
         if raw_ledger is not None:
@@ -771,6 +796,8 @@ def _validate_rules_dict(data: Any) -> tuple[Optional[ValidatedRules], Optional[
             raw_patterns=tuple(raw_strs),
             ledger=ledger,
             allow_token=raw_token.strip(),
+            command_patterns=tuple(compiled_cmd),
+            raw_command_patterns=tuple(raw_cmd_strs),
         )
 
     bp_rule: Optional[NoBulkPullRule] = None
@@ -884,6 +911,35 @@ def _path_candidates_from_text(text: str) -> list[str]:
     return cands
 
 
+def _command_candidates(cmd: str, *, dialect: str = "pwsh") -> list[str]:
+    """Return the raw command string plus any unwrapped `ssh <host> <remote_cmd>` bodies."""
+    cands = [cmd]
+    seen = {cmd}
+    for seg in split_segments(cmd, split_pipe=True, dialect=dialect):
+        tokens = shell_tokens(seg, dialect=dialect)
+        args, _ = split_redirections(tokens)
+        if dialect != "posix" and args and args[0] == "&":
+            args = args[1:]
+        args_clean = strip_command_wrappers(args)
+        ssh_info = unwrap_ssh(args_clean)
+        if ssh_info is not None:
+            _, remote_cmd = ssh_info
+            if remote_cmd and remote_cmd not in seen:
+                seen.add(remote_cmd)
+                cands.append(remote_cmd)
+    return cands
+
+
+def _is_shell_script_source(spath: str, text: str) -> bool:
+    ext = Path(spath).suffix.lower()
+    if ext in _NON_SHELL_SCRIPT_EXTS:
+        return False
+    first_line = text.split("\n", 1)[0]
+    if first_line.startswith("#!") and _NON_SHELL_SHEBANG_RE.search(first_line):
+        return False
+    return True
+
+
 def _matches_any(cands: Iterable[str], patterns: tuple[re.Pattern[str], ...]) -> bool:
     for c in cands:
         for pat in patterns:
@@ -967,20 +1023,31 @@ def _check_test_set(
     workspace_dir: Optional[str],
 ) -> list[str]:
     hits: list[str] = []
-    for tool_name, p in tool_paths:
-        cands = [_norm_slash(p)]
-        if _matches_any(cands, rule.patterns):
-            hits.append(f"{tool_name}: {p}")
+    if rule.patterns:
+        for tool_name, p in tool_paths:
+            cands = [_norm_slash(p)]
+            if _matches_any(cands, rule.patterns):
+                hits.append(f"{tool_name}: {p}")
     for cmd in commands:
-        if _matches_any(_path_candidates_from_text(cmd), rule.patterns):
+        matched = bool(rule.patterns) and _matches_any(_path_candidates_from_text(cmd), rule.patterns)
+        if not matched and rule.command_patterns:
+            matched = _matches_any(_command_candidates(cmd), rule.command_patterns)
+        if matched:
             hits.append(cmd)
     for spath, text in scripts.items():
         sbase = _basename(spath)
+        ext = Path(spath).suffix.lower()
+        is_shell_script = _is_shell_script_source(spath, text)
+        sdialect = "pwsh" if ext in (".ps1", ".psm1", ".bat", ".cmd") else "posix"
         for ln in text.splitlines():
             stripped = ln.lstrip()
             if not stripped or stripped.startswith("#"):
                 continue
-            if _matches_any(_path_candidates_from_text(ln), rule.patterns):
+            matched = bool(rule.patterns) and _matches_any(_path_candidates_from_text(ln), rule.patterns)
+            if not matched and rule.command_patterns:
+                line_cands = _command_candidates(ln, dialect=sdialect) if is_shell_script else (ln,)
+                matched = _matches_any(line_cands, rule.command_patterns)
+            if matched:
                 hits.append(f"[script {sbase}] {stripped}")
     if not hits:
         return []
