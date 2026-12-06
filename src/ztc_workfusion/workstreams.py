@@ -498,7 +498,14 @@ def render_workstream_markdown(
 
     oi = [x for x in (data.get("open_issues") or []) if isinstance(x, str) and x.strip()]
     nd = [x for x in (data.get("needs_decision") or []) if isinstance(x, str) and x.strip()]
-    lines.extend(["", "## Open issues (last turn)", ""])
+    last_jid = all_turns[-1].get("job_id") if all_turns and isinstance(all_turns[-1], dict) else None
+    src_jid = data.get("issues_from_job_id")
+    src_note = (
+        f" (from `{src_jid}`)"
+        if (isinstance(src_jid, str) and src_jid and last_jid and src_jid != last_jid and (oi or nd))
+        else ""
+    )
+    lines.extend(["", f"## Open issues (last turn){src_note}", ""])
     if not oi:
         lines.append("- (none)")
     else:
@@ -507,7 +514,7 @@ def render_workstream_markdown(
         if len(oi) > max_issues:
             lines.append(f"- … (+{len(oi) - max_issues} more)")
 
-    lines.extend(["", "## Needs decision (last turn)", ""])
+    lines.extend(["", f"## Needs decision (last turn){src_note}", ""])
     if not nd:
         lines.append("- (none)")
     else:
@@ -533,13 +540,16 @@ def bound_workstream_markdown(data: dict[str, Any], max_bytes: int = DEFAULT_WOR
         (4, 120, 80, 2),
         (2, 80, 50, 0),
     ):
-        # Binary-search / step down keeping the newest K turns.
-        for k in range(len(turns), -1, -1):
-            sliced = turns[-k:] if k > 0 else []
+        # Binary search for the largest suffix of newest K turns fitting in `budget`.
+        lo, hi = 0, len(turns)
+        best: Optional[str] = None
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            sliced = turns[-mid:] if mid > 0 else []
             cand = render_workstream_markdown(
                 data,
                 turns_slice=sliced,
-                omitted_older=len(turns) - k,
+                omitted_older=len(turns) - mid,
                 max_bytes_note=budget,
                 max_issues=m_iss,
                 issue_cap=i_cap,
@@ -547,7 +557,12 @@ def bound_workstream_markdown(data: dict[str, Any], max_bytes: int = DEFAULT_WOR
                 max_nums=m_nums,
             )
             if _utf8_len(cand) <= budget:
-                return cand
+                best = cand
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        if best is not None:
+            return best
     return _clip_utf8(render_workstream_markdown(data, turns_slice=[], omitted_older=len(turns), max_bytes_note=budget, max_issues=0), budget)
 
 
@@ -559,15 +574,21 @@ def _collect_job_dirs_for_key(
     store = JobStore(jobs_index_dir)
     out: list[Path] = []
     for jid in store.all_ids():
-        idx = store.read_entry(jid)
-        if idx is None or not idx.get("job_dir"):
-            continue
-        # Fast path: newer index records carry `session_key` directly; legacy records omit it and are inspected below.
-        if "session_key" in idx:
-            ik = idx.get("session_key")
-            if (ik.strip() if isinstance(ik, str) else None) != session_key:
+        try:
+            idx = store.read_entry(jid)
+            if not isinstance(idx, dict):
                 continue
-        out.append(Path(idx["job_dir"]))
+            raw_jdir = idx.get("job_dir")
+            if not isinstance(raw_jdir, str) or not raw_jdir.strip():
+                continue
+            # Fast path: newer index records always carry `session_key` (including None for keyless jobs).
+            if "session_key" in idx:
+                ik = idx.get("session_key")
+                if (ik.strip() if isinstance(ik, str) else None) != session_key:
+                    continue
+            out.append(Path(raw_jdir))
+        except (OSError, TypeError, ValueError):
+            continue
     for jd in extra_job_dirs:
         out.append(Path(jd))
     return out
@@ -619,33 +640,45 @@ def rebuild_all_workstreams(
     jobs_with_key = 0
 
     for jid in store.all_ids():
-        idx = store.read_entry(jid)
-        if idx is None or not idx.get("job_dir"):
+        try:
+            idx = store.read_entry(jid)
+            if not isinstance(idx, dict):
+                continue
+            raw_jdir = idx.get("job_dir")
+            if not isinstance(raw_jdir, str) or not raw_jdir.strip():
+                continue
+            p = Path(raw_jdir)
+            if not p.is_dir():
+                continue
+            jobs_scanned += 1
+            ik = idx.get("session_key")
+            key: Optional[str] = ik.strip() if isinstance(ik, str) and ik.strip() else None
+            if key is None and "session_key" not in idx:
+                files = JobFiles(p)
+                st = read_status(files)
+                spec_raw = read_json(files.spec, default=None)
+                spec = spec_raw if isinstance(spec_raw, dict) else None
+                key = _job_session_key(files, st, spec)
+            if not key:
+                continue
+            jobs_with_key += 1
+            grouped.setdefault(key, []).append(p)
+        except Exception:  # noqa: BLE001 - one corrupt index/job entry must not abort rebuild
             continue
-        p = Path(idx["job_dir"])
-        if not p.is_dir():
-            continue
-        jobs_scanned += 1
-        ik = idx.get("session_key")
-        key: Optional[str] = ik.strip() if isinstance(ik, str) and ik.strip() else None
-        if key is None and "session_key" not in idx:
-            files = JobFiles(p)
-            st = read_status(files)
-            spec_raw = read_json(files.spec, default=None)
-            spec = spec_raw if isinstance(spec_raw, dict) else None
-            key = _job_session_key(files, st, spec)
-        if not key:
-            continue
-        jobs_with_key += 1
-        grouped.setdefault(key, []).append(p)
 
     rebuilt_keys: list[str] = []
+    skipped_keys: list[str] = []
     live_slugs: set[str] = set()
     for key in sorted(grouped):
         slug = session_slug(key)
         live_slugs.add(slug)
         lock = FileLock(workstream_lock_path(locks_dir, key))
-        if not lock.acquire(timeout=15.0):
+        try:
+            acquired = lock.acquire(timeout=15.0)
+        except OSError:
+            acquired = False
+        if not acquired:
+            skipped_keys.append(key)
             continue
         try:
             data = build_workstream_data(key, grouped[key])
@@ -656,6 +689,8 @@ def rebuild_all_workstreams(
             atomic_write_json(json_path, data)
             atomic_write_text(md_path, render_workstream_markdown(data))
             rebuilt_keys.append(key)
+        except OSError:
+            skipped_keys.append(key)
         finally:
             lock.release()
 
@@ -690,6 +725,7 @@ def rebuild_all_workstreams(
     return {
         "rebuilt": len(rebuilt_keys),
         "keys": rebuilt_keys,
+        "skipped_keys": skipped_keys,
         "jobs_scanned": jobs_scanned,
         "jobs_with_session_key": jobs_with_key,
         "pruned": pruned,

@@ -74,6 +74,9 @@ class JobFiles:
     flag_verdicts_lock = property(lambda self: self.dir / "flag_verdicts.lock")
 
 
+_UNSET: Any = object()
+
+
 class JobStore:
     def __init__(self, index_dir: Path) -> None:
         self.index_dir = Path(index_dir)
@@ -85,7 +88,7 @@ class JobStore:
         title: str,
         claude_session: Optional[dict[str, Any]] = None,
         write_scope: Optional[list[str]] = None,
-        session_key: Optional[str] = None,
+        session_key: Any = _UNSET,
     ) -> None:
         entry: dict[str, Any] = {
             "job_id": job_id,
@@ -97,7 +100,7 @@ class JobStore:
             entry["claude_session"] = claude_session
         if write_scope is not None:
             entry["write_scope"] = list(write_scope)
-        if session_key is not None:
+        if session_key is not _UNSET:
             entry["session_key"] = session_key
         atomic_write_json(self.index_dir / f"{job_id}.json", entry)
 

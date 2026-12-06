@@ -106,7 +106,11 @@ def main() -> int:
     if conv_in and os.environ.get("FAKE_AGY_REJECT_MODEL_SWITCH") == "1":
         orig_m = os.environ.get("FAKE_AGY_ORIG_MODEL", "gemini-4-neon-xhigh")
         if model != orig_m:
-            sys.stderr.write(f"Error: cannot switch model from {orig_m} to {model} when resuming conversation.\n")
+            msg = os.environ.get(
+                "FAKE_AGY_REJECT_MODEL_MSG",
+                f"Error: cannot switch model from {orig_m} to {model} when resuming conversation.",
+            )
+            sys.stderr.write(msg + "\n")
             return 1
     init_model = os.environ.get("FAKE_AGY_FORCE_INIT_MODEL") if conv_in else None
     _emit({"event": "init", "conversation_id": conv,

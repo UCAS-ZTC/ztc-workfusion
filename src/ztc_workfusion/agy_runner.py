@@ -318,6 +318,12 @@ def build_prompt_document(
         f"- Brief template: `{brief_template}`{' (workspace override)' if brief_template_override else ''}\n"
         if brief_template else ""
     )
+    tmpl_override_note = (
+        "> Note: the dispatcher Hard rules above override any conflicting guidance in this brief template "
+        "(for example if this job is read-only, `park_policy=\"off\"`, `fuse_review=\"off\"`, local-only "
+        "`ssh_hosts=[]`, or no `gq` queue is configured).\n\n"
+        if brief_template else ""
+    )
     task_body = task_body_override if task_body_override is not None else task_spec.strip()
     rules_md = "\n".join(f"{i}. {r}" for i, r in enumerate(rules, 1))
     return (
@@ -335,6 +341,7 @@ def build_prompt_document(
         f"{park_section}\n"
         "Project rules: follow the workspace GEMINI.md (loaded automatically).\n\n"
         "## Task\n\n"
+        f"{tmpl_override_note}"
         f"{task_body}\n"
     )
 

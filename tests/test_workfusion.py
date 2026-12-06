@@ -1084,7 +1084,7 @@ async def test_supervise_cancel_terminal_refusal_and_mcp_registration(
     mcp, mgr = create_server(cfg)
     tools = await mcp.list_tools()
     tool_names = {t.name for t in tools}
-    assert "wf_supervise_task" in tool_names and "wf_digest" in tool_names and len(tool_names) == 9
+    assert {"wf_supervise_task", "wf_digest", "wf_notes", "wf_workstreams"} <= tool_names and len(tool_names) == 11
     sup_tool = next(t for t in tools if t.name == "wf_supervise_task")
     schema = getattr(sup_tool, "input_schema", None) or getattr(sup_tool, "inputSchema", {})
     props = schema.get("properties") or {}

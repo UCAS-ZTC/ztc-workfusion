@@ -2849,8 +2849,9 @@ def _execute(
         res_status = str((tracker.result or {}).get("status", "")).upper()
         stop_kind = stop.get("kind")
 
-        # If agy explicitly refuses switching models when resuming a parked conversation (and ran no tools),
-        # fall back to the job's original model and disable further switches for this job.
+        # If a switched-model park resume fails without SUCCESS and without running any tools (excluding
+        # auth/quota/conversation-lost errors where retrying on the original model cannot help), fall back
+        # once to the job's original model regardless of exact refusal wording and disable further switches.
         if (
             park_resumes > 0
             and attempt_model != spec["model"]
@@ -2863,14 +2864,31 @@ def _execute(
             err_blob = " ".join(
                 str(x) for x in ((tracker.result or {}).get("error"), part_err, new_step_errs) if x
             )
-            if _MODEL_SWITCH_ERR_RE.search(err_blob):
+            is_known_non_switch = bool(
+                classify_failure(err_blob) is not None or _CONV_LOST_RE.search(err_blob)
+            )
+            if not is_known_non_switch:
                 model_switch_disabled = True
-                last_fallback_reason = " ".join(err_blob.split())[:240]
+                snippet = " ".join(err_blob.split())[:220]
+                if _MODEL_SWITCH_ERR_RE.search(err_blob):
+                    last_fallback_reason = snippet or f"model switch to '{attempt_model}' rejected"
+                elif tracker.init_model is None:
+                    detail = snippet or f"exit={returncode}"
+                    last_fallback_reason = (
+                        f"resume with '{attempt_model}' failed before init ({detail}); "
+                        f"retried with original model '{spec['model']}'"
+                    )[:240]
+                else:
+                    detail = snippet or f"exit={returncode}"
+                    last_fallback_reason = (
+                        f"resume with '{attempt_model}' failed with zero tool calls ({detail}); "
+                        f"retried with original model '{spec['model']}'"
+                    )[:240]
                 del tracker.step_errors[pre_attempt_step_err_n:]
                 _append_runner_log(
                     files,
-                    f"agy rejected model switch to '{attempt_model}' on park_resume #{park_resumes}; "
-                    f"retrying with original model '{spec['model']}' ({last_fallback_reason})",
+                    f"park_resume #{park_resumes} with '{attempt_model}' failed without tool calls; "
+                    f"falling back to original model '{spec['model']}' ({last_fallback_reason})",
                 )
                 _safe_sw_update(
                     sw, force=True, current_model=spec["model"],
@@ -2881,25 +2899,43 @@ def _execute(
         if park_resumes > 0 and pending_park_resume_record:
             requested_m = configured_park_resume_model or spec["model"]
             observed_m = tracker.init_model
-            actual_m = observed_m or attempt_model
-            silent_kept = (
-                attempt_model != spec["model"]
+            orig_m = str(spec["model"])
+            verified_m = observed_m is not None
+            switched_m = bool(
+                observed_m is not None
+                and observed_m.casefold() == attempt_model.casefold()
+                and observed_m.casefold() != orig_m.casefold()
+            )
+            silent_kept = bool(
+                attempt_model.casefold() != orig_m.casefold()
                 and observed_m is not None
-                and observed_m != attempt_model
+                and observed_m.casefold() == orig_m.casefold()
+            )
+            unexpected_model = bool(
+                observed_m is not None
+                and observed_m.casefold() != attempt_model.casefold()
+                and not silent_kept
             )
             if silent_kept:
                 model_switch_disabled = True
                 _append_runner_log(
                     files,
-                    f"agy init reported model '{observed_m}' instead of requested '{attempt_model}' "
+                    f"agy init reported original model '{observed_m}' instead of requested '{attempt_model}' "
                     f"on park_resume #{park_resumes}; keeping original model for subsequent resumes",
+                )
+            elif unexpected_model:
+                _append_runner_log(
+                    files,
+                    f"agy init reported unexpected model label '{observed_m}' for requested '{attempt_model}' "
+                    f"on park_resume #{park_resumes}",
                 )
             rec_m: dict[str, Any] = {
                 "park_resume": park_resumes,
                 "park_count": park_count,
                 "requested_model": requested_m,
-                "actual_model": actual_m,
-                "switched": actual_m != spec["model"],
+                "actual_model": observed_m,
+                "verified": verified_m,
+                "switched": switched_m,
             }
             if last_fallback_reason:
                 rec_m["fallback"] = True
@@ -2912,14 +2948,17 @@ def _execute(
             elif (
                 model_switch_disabled
                 and configured_park_resume_model
-                and configured_park_resume_model != spec["model"]
+                and configured_park_resume_model.casefold() != orig_m.casefold()
             ):
                 rec_m["fallback"] = True
                 rec_m["fallback_reason"] = "model switch disabled after earlier resume fallback"
             park_resume_models.append(rec_m)
             pending_park_resume_record = False
             last_fallback_reason = None
-            _safe_sw_update(sw, force=True, park_resume_models=list(park_resume_models), current_model=actual_m)
+            _safe_sw_update(
+                sw, force=True, park_resume_models=list(park_resume_models),
+                current_model=observed_m or attempt_model,
+            )
 
         # Check for `outcome: "parked"` on any SUCCESS turn (before treating as terminal or nudge).
         if res_status == "SUCCESS" and stop_kind not in ("breaker", "config"):
@@ -2997,21 +3036,30 @@ def _execute(
                     "wait_for": norm_park["wait_for"],
                     "resume_prompt": norm_park["resume_prompt"],
                     "summary": turn_summary,
-                    "open_issues": [
-                        str(x).strip()[:300]
-                        for x in (cand_report.get("open_issues") or [])[:20]
-                        if isinstance(x, str) and x.strip()
-                    ],
-                    "needs_decision": [
-                        str(x).strip()[:300]
-                        for x in (cand_report.get("needs_decision") or [])[:20]
-                        if isinstance(x, str) and x.strip()
-                    ],
-                    "numbers": [
-                        {"name": str(n.get("name") or "?")[:40], "value": str(n.get("value") if n.get("value") is not None else "")[:32]}
-                        for n in (cand_report.get("numbers") or [])[:12]
-                        if isinstance(n, dict)
-                    ],
+                    "open_issues": (
+                        [
+                            str(x).strip()[:300]
+                            for x in cand_report["open_issues"][:20]
+                            if isinstance(x, str) and x.strip()
+                        ]
+                        if isinstance(cand_report.get("open_issues"), list) else []
+                    ),
+                    "needs_decision": (
+                        [
+                            str(x).strip()[:300]
+                            for x in cand_report["needs_decision"][:20]
+                            if isinstance(x, str) and x.strip()
+                        ]
+                        if isinstance(cand_report.get("needs_decision"), list) else []
+                    ),
+                    "numbers": (
+                        [
+                            {"name": str(n.get("name") or "?")[:40], "value": str(n.get("value") if n.get("value") is not None else "")[:32]}
+                            for n in cand_report["numbers"][:12]
+                            if isinstance(n, dict)
+                        ]
+                        if isinstance(cand_report.get("numbers"), list) else []
+                    ),
                     "park_count": next_park_count,
                     "park_resumes": park_resumes,
                     "parked_seconds_total": parked_seconds_total,
@@ -3083,6 +3131,7 @@ def _execute(
                     "status": JobStatus.PARKED.value,
                     "waiting_for": f"parked: waiting on {summarize_wait_for(norm_park['wait_for'], {})}",
                     "active_tool": None,
+                    "current_model": None,
                     "agy_pid": None,
                     "agy_identity": None,
                     "conversation_id": tracker.conversation_id,
@@ -3287,6 +3336,7 @@ def _execute(
         "resumes": resumes,
         "agy_version": agy_version,
         "stall_minutes": sup_state["stall_minutes"],
+        "current_model": None,
         "parked": None,
     }
     if park_count > 0:
@@ -3314,8 +3364,10 @@ def _execute(
         commit_fields["claude_session"] = updated_cs
     _remove_park_state(files)
     _clear_recover_stamp(files)
-    committed = sw.commit(spec, tracker, report, full_stderr, verification=verification, **commit_fields)
-    if committed and isinstance(report, dict) and report.get("notes_suggestions"):
+    # Append idempotent notes_suggestions before terminal commit so a coordinator woken by `wait`
+    # immediately sees the updated inbox count in `wf_digest`.
+    if (not disk_terminal and not sw.externally_terminated
+            and isinstance(report, dict) and report.get("notes_suggestions")):
         try:
             added_notes = append_notes_suggestions(
                 workspace, report.get("notes_suggestions"), job_id=str(spec["job_id"]),
@@ -3324,6 +3376,7 @@ def _execute(
                 _append_runner_log(files, f"appended {len(added_notes)} note suggestion(s) to notes_inbox.md")
         except Exception as exc:  # noqa: BLE001
             _append_runner_log(files, f"notes_inbox append failed: {exc}")
+    committed = sw.commit(spec, tracker, report, full_stderr, verification=verification, **commit_fields)
     # Run best-effort sessions.upsert AFTER commit (while session_lock is still held) so a transient
     # sessions.lock timeout can never drop a finished SUCCESS report, and externally terminated jobs
     # do not write a mismatched SUCCESS last_status.
@@ -3629,7 +3682,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 qe = _queue_entry(spec)
                 if qe is not None:
                     _unlink_quiet(qe)
-                _refresh_workstream_quiet(spec, spec["runtime"], files)
+                _refresh_workstream_quiet(spec, spec.get("runtime") or {}, files)
         return 1
     except Exception as exc:  # always leave a terminal status behind on unexpected bugs (avoids crash-respawn loops)
         log_fh.write(traceback.format_exc())
@@ -3660,7 +3713,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                         )
                     except Exception:
                         pass
-                _refresh_workstream_quiet(spec, spec["runtime"], files)
+                _refresh_workstream_quiet(spec, spec.get("runtime") or {}, files)
         return 1
     finally:
         log_fh.write(f"{utc_timestamp()} runner exit\n")

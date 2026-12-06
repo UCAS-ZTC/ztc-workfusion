@@ -21,23 +21,24 @@ import unicodedata
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
-from .fsutil import FileLock, atomic_write_text
+from .fsutil import FileLock, atomic_write_json, atomic_write_text, read_json
 
 MAX_NOTES_PER_TURN: int = 10
 MAX_NOTE_TEXT_CHARS: int = 400
 MAX_NOTE_TOPIC_CHARS: int = 60
 MAX_NOTE_EVIDENCE_CHARS: int = 300
+MAX_TOMBSTONES: int = 5000
 LEARNED_FACTS_HEADING: str = "## Learned facts"
 
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _META_PREFIX = "<!-- wf-note: "
 _META_SUFFIX = " -->"
 _FALLBACK_BULLET_RE = re.compile(
-    r"^\s*-\s+(?:`?\[([0-9a-fA-F]{6,16})\]`?\s+)?(?:\*\*([^*]+)\*\*:\s*)?(.+?)\s*$"
+    r"^\s*-\s+(?:`?\[([0-9a-fA-F]{6,20}(?:-\d+)?)\]`?\s+)?(?:\*\*(.+?)\*\*:\s*)?(.+?)\s*$"
 )
-_FENCE_RE = re.compile(r"^\s*(```+|~~~+)")
-_HEADING_L12_RE = re.compile(r"^\s*#{1,2}(?!#)\s+")
-_LEARNED_HEADING_RE = re.compile(r"^\s*##\s+Learned\s+facts\s*$")
+_FENCE_RE = re.compile(r"^ {0,3}(```+|~~~+)")
+_HEADING_L12_RE = re.compile(r"^ {0,3}#{1,2}(?!#)\s+")
+_LEARNED_HEADING_RE = re.compile(r"^ {0,3}##\s+Learned\s+facts(?:\s+#+)?\s*$", re.IGNORECASE)
 _INBOX_HEADER = (
     "# Notes Inbox\n\n"
     "<!-- Managed by ztc-workfusion. Use `ztc-wf notes` or `wf_notes` to list, accept, or reject entries. -->\n"
@@ -50,6 +51,52 @@ def inbox_path(workspace_dir: Path) -> Path:
 
 def inbox_lock_path(workspace_dir: Path) -> Path:
     return Path(workspace_dir) / ".workfusion" / "notes_inbox.lock"
+
+
+def inbox_seen_path(workspace_dir: Path) -> Path:
+    """Tombstone store of SHA-1 hashes of accepted/rejected normalized note texts."""
+    return Path(workspace_dir) / ".workfusion" / "notes_inbox_seen.json"
+
+
+def _note_hash(norm_text: str) -> str:
+    return hashlib.sha1(norm_text.encode("utf-8")).hexdigest()
+
+
+def _split_lf(text: str) -> list[str]:
+    """Split strictly on '\\n' (never on lone '\\r', '\\x0c', '\\u2028', '\\u2029'), dropping one final empty slot."""
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return lines
+
+
+def _read_seen_hashes(workspace_dir: Path) -> tuple[list[str], list[str]]:
+    raw = read_json(inbox_seen_path(workspace_dir), default=None)
+    if not isinstance(raw, dict):
+        return [], []
+    acc = [str(x) for x in (raw.get("accepted") or []) if isinstance(x, str) and x.strip()]
+    rej = [str(x) for x in (raw.get("rejected") or []) if isinstance(x, str) and x.strip()]
+    return acc[-MAX_TOMBSTONES:], rej[-MAX_TOMBSTONES:]
+
+
+def _record_seen_hashes(workspace_dir: Path, kind: str, norm_texts: Iterable[str]) -> None:
+    acc, rej = _read_seen_hashes(workspace_dir)
+    target_list = acc if kind == "accepted" else rej
+    existing = set(target_list)
+    changed = False
+    for nt in norm_texts:
+        if not nt:
+            continue
+        h = _note_hash(nt)
+        if h not in existing:
+            existing.add(h)
+            target_list.append(h)
+            changed = True
+    if not changed:
+        return
+    if len(target_list) > MAX_TOMBSTONES:
+        del target_list[:-MAX_TOMBSTONES]
+    atomic_write_json(inbox_seen_path(workspace_dir), {"version": 1, "accepted": acc, "rejected": rej})
 
 
 def _clean_line(raw: Any, limit: int) -> str:
@@ -91,11 +138,15 @@ def _encode_meta(entry: dict[str, str]) -> str:
     return f"{_META_PREFIX}{safe}{_META_SUFFIX}"
 
 
+def _escape_display_html_comment(text: str) -> str:
+    return text.replace("<!--", "&lt;!--").replace("-->", "--&gt;")
+
+
 def _format_inbox_bullet(entry: dict[str, str]) -> str:
     nid = entry["id"]
-    topic = entry["topic"]
-    text = entry["text"]
-    ev = entry.get("evidence") or ""
+    topic = _escape_display_html_comment(entry["topic"])
+    text = _escape_display_html_comment(entry["text"])
+    ev = _escape_display_html_comment(entry.get("evidence") or "")
     jid = entry.get("job_id") or ""
     date_s = entry.get("date") or ""
     meta_bits: list[str] = []
@@ -131,16 +182,16 @@ def _extract_bullet_norm_text(line: str) -> Optional[str]:
     if not s.startswith("- "):
         return None
     body = s[2:].strip()
-    m = re.match(r"^\*\*[^*]+\*\*:\s*(.+)$", body)
+    m = re.match(r"^\*\*(.+?)\*\*:\s*(.+)$", body)
     if m:
-        body = m.group(1).strip()
-    # Strip trailing source metadata added by `_format_target_bullet`.
+        body = m.group(2).strip()
+    # Strip trailing source metadata added by `_format_target_bullet` (handles `)` inside evidence).
     body = re.sub(
-        r"\s+\((?:evidence:\s*.*?;\s*)?`wf_\d{8}_\d{6}_[0-9a-f]{6}`(?:,\s*\d{4}-\d{2}-\d{2})?\)\s*$",
+        r"\s+\((?:evidence:\s+.*;\s*)?`wf_\d{8}_\d{6}_[0-9a-f]{6}`(?:,\s*\d{4}-\d{2}-\d{2})?\)\s*$",
         "",
         body,
     )
-    body = re.sub(r"\s+\(evidence:\s*[^)]*\)\s*$", "", body)
+    body = re.sub(r"\s+\(evidence:\s+.*\)\s*$", "", body)
     norm = normalize_note_text(body)
     return norm or None
 
@@ -169,37 +220,41 @@ def sanitize_suggestions(raw: Any) -> list[dict[str, str]]:
     return out
 
 
-def _read_text_retry(path: Path, *, strict: bool = False) -> Optional[str]:
-    """Read UTF-8 text (tolerating BOM), retrying transient Windows sharing violations.
-
-    Returns `None` only when `path` does not exist (or, when `strict=False`, on read errors).
-    When `strict=True` (used before mutating existing files), re-raises I/O or decode errors so a
-    locked or corrupt file is never silently overwritten.
-    """
+def _read_text_with_bom_retry(path: Path, *, strict: bool = False) -> tuple[Optional[str], bool]:
+    """Read UTF-8 text returning `(text_or_none, had_utf8_bom)`, preserving raw line endings (`newline=''`)."""
     last_exc: Optional[BaseException] = None
     for _ in range(20):
         try:
-            with open(path, encoding="utf-8-sig", newline="") as fh:
-                return fh.read()
+            raw = path.read_bytes()
+            had_bom = raw.startswith(b"\xef\xbb\xbf")
+            if had_bom:
+                raw = raw[3:]
+            return raw.decode("utf-8"), had_bom
         except FileNotFoundError:
-            return None
+            return None, False
         except PermissionError as exc:
             last_exc = exc
             time.sleep(0.05)
         except (OSError, UnicodeDecodeError) as exc:
             if strict:
                 raise
-            return None
+            return None, False
     if strict and last_exc is not None:
         raise last_exc
-    return None
+    return None, False
+
+
+def _read_text_retry(path: Path, *, strict: bool = False) -> Optional[str]:
+    """Read UTF-8 text (tolerating BOM), retrying transient Windows sharing violations."""
+    text, _ = _read_text_with_bom_retry(path, strict=strict)
+    return text
 
 
 def parse_inbox_markdown(content: str) -> list[dict[str, str]]:
     """Parse managed (and fallback plain bullet) entries from `notes_inbox.md`."""
     entries: list[dict[str, str]] = []
     used_ids: set[str] = set()
-    lines = content.splitlines()
+    lines = _split_lf(content.replace("\r\n", "\n"))
     i = 0
     while i < len(lines):
         stripped = lines[i].strip()
@@ -298,6 +353,65 @@ def count_inbox_notes(workspace_dirs: Iterable[Path]) -> int:
     return total
 
 
+def _find_learned_facts_section(lines: list[str]) -> tuple[Optional[int], int]:
+    """Locate `(heading_idx, section_end)` for `## Learned facts`, skipping fences and HTML comments."""
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    in_html_comment = False
+    heading_idx: Optional[int] = None
+    section_end = len(lines)
+
+    for idx, ln in enumerate(lines):
+        if in_html_comment:
+            if "-->" in ln:
+                in_html_comment = False
+            continue
+        fm = _FENCE_RE.match(ln)
+        if fm:
+            marker = fm.group(1)
+            if not in_fence:
+                in_fence = True
+                fence_char = marker[0]
+                fence_len = len(marker)
+            elif marker[0] == fence_char and len(marker) >= fence_len and ln.strip() == marker:
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+            continue
+        if in_fence:
+            continue
+        stripped = ln.lstrip()
+        if stripped.startswith("<!--"):
+            if "-->" not in stripped[4:]:
+                in_html_comment = True
+            continue
+        if heading_idx is None:
+            if _LEARNED_HEADING_RE.match(ln):
+                heading_idx = idx
+        elif _HEADING_L12_RE.match(ln):
+            section_end = idx
+            break
+    return heading_idx, section_end
+
+
+def _learned_facts_norms_in_file(path: Path) -> set[str]:
+    """Return normalized bullet texts currently under `## Learned facts` in `path` (empty if absent/unreadable)."""
+    txt = _read_text_retry(path, strict=False)
+    if not txt:
+        return set()
+    lines = _split_lf(txt.replace("\r\n", "\n"))
+    h_idx, s_end = _find_learned_facts_section(lines)
+    if h_idx is None:
+        return set()
+    norms: set[str] = set()
+    for ln in lines[h_idx + 1: s_end]:
+        bn = _extract_bullet_norm_text(ln)
+        if bn:
+            norms.add(bn)
+    return norms
+
+
 def append_notes_suggestions(
     workspace_dir: Path,
     suggestions: Any,
@@ -308,6 +422,8 @@ def append_notes_suggestions(
 ) -> list[dict[str, str]]:
     """Atomically append deduplicated `notes_suggestions` to `<workspace>/.workfusion/notes_inbox.md`.
 
+    Skips suggestions already in the inbox, previously accepted/rejected (recorded in
+    `notes_inbox_seen.json`), or already present under `## Learned facts` in `<workspace>/GEMINI.md`.
     Returns the list of newly added entries (empty if none or all duplicates).
     """
     cleaned = sanitize_suggestions(suggestions)
@@ -315,19 +431,23 @@ def append_notes_suggestions(
         return []
     date_str = (date_utc or time.strftime("%Y-%m-%d", time.gmtime())).strip()
     jid_str = _clean_line(job_id, 64)
-    path = inbox_path(workspace_dir)
-    lock = FileLock(inbox_lock_path(workspace_dir))
+    ws = Path(workspace_dir)
+    path = inbox_path(ws)
+    lock = FileLock(inbox_lock_path(ws))
     if not lock.acquire(timeout=lock_timeout):
         raise TimeoutError(f"Could not acquire notes inbox lock {lock.path}")
     try:
         existing_content = _read_text_retry(path, strict=True) or ""
         entries = parse_inbox_markdown(existing_content) if existing_content else []
         existing_norms = {normalize_note_text(e["text"]) for e in entries}
+        existing_norms |= _learned_facts_norms_in_file(ws / "GEMINI.md")
+        acc_h, rej_h = _read_seen_hashes(ws)
+        seen_hashes = set(acc_h) | set(rej_h)
         used_ids = {e["id"] for e in entries}
         added: list[dict[str, str]] = []
         for item in cleaned:
             norm = normalize_note_text(item["text"])
-            if norm in existing_norms:
+            if norm in existing_norms or _note_hash(norm) in seen_hashes:
                 continue
             existing_norms.add(norm)
             nid = _make_note_id(norm, used_ids)
@@ -372,34 +492,8 @@ def insert_bullets_under_learned_facts(
             added += 1
         return "\n".join(lines) + "\n", added
 
-    lines = existing_text.splitlines()
-    in_fence = False
-    fence_char = ""
-    fence_len = 0
-    heading_idx: Optional[int] = None
-    section_end = len(lines)
-
-    for idx, ln in enumerate(lines):
-        fm = _FENCE_RE.match(ln)
-        if fm:
-            marker = fm.group(1)
-            if not in_fence:
-                in_fence = True
-                fence_char = marker[0]
-                fence_len = len(marker)
-            elif marker[0] == fence_char and len(marker) >= fence_len and ln.strip() == marker:
-                in_fence = False
-                fence_char = ""
-                fence_len = 0
-            continue
-        if in_fence:
-            continue
-        if heading_idx is None:
-            if _LEARNED_HEADING_RE.match(ln):
-                heading_idx = idx
-        elif _HEADING_L12_RE.match(ln):
-            section_end = idx
-            break
+    lines = _split_lf(existing_text)
+    heading_idx, section_end = _find_learned_facts_section(lines)
 
     if heading_idx is None:
         # Append a new section at EOF with clean blank-line separation.
@@ -485,7 +579,7 @@ def accept_inbox_notes(
         raise ValueError("At least one note id is required for accept.")
     ws = Path(workspace_dir).resolve()
     if target_file is None:
-        target = ws / "GEMINI.md"
+        target = (ws / "GEMINI.md").resolve()
     else:
         tf = Path(target_file).expanduser()
         target = (ws / tf).resolve() if not tf.is_absolute() else tf.resolve()
@@ -517,14 +611,18 @@ def accept_inbox_notes(
         written_count = 0
         if accepted:
             try:
-                existing_target = _read_text_retry(target, strict=True)
+                existing_target, had_bom = _read_text_with_bom_retry(target, strict=True)
             except UnicodeDecodeError as exc:
                 raise ValueError(f"Target file '{target}' is not valid UTF-8: {exc}") from exc
             newline = "\r\n" if (existing_target is not None and "\r\n" in existing_target) else "\n"
             normalized_existing = existing_target.replace("\r\n", "\n") if existing_target is not None else None
             updated_md, written_count = insert_bullets_under_learned_facts(normalized_existing, accepted)
             if existing_target is None or written_count > 0:
-                atomic_write_text(target, updated_md, newline=newline)
+                atomic_write_text(
+                    target, updated_md, newline=newline,
+                    encoding="utf-8-sig" if had_bom else "utf-8",
+                )
+            _record_seen_hashes(ws, "accepted", (normalize_note_text(e["text"]) for e in accepted))
             acc_set = {e["id"].lower() for e in accepted}
             remaining = [e for e in entries if e["id"].lower() not in acc_set]
             atomic_write_text(path, render_inbox_markdown(remaining))
@@ -576,6 +674,7 @@ def reject_inbox_notes(
             else:
                 not_found.append(rid)
         if rejected:
+            _record_seen_hashes(ws, "rejected", (normalize_note_text(e["text"]) for e in rejected))
             rej_set = {e["id"].lower() for e in rejected}
             remaining = [e for e in entries if e["id"].lower() not in rej_set]
             atomic_write_text(path, render_inbox_markdown(remaining))

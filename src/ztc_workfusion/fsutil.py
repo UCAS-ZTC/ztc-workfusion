@@ -19,12 +19,19 @@ else:  # pragma: no cover - exercised only on POSIX
     import fcntl
 
 
-def atomic_write_text(path: Path, text: str, *, newline: str = "\n") -> None:
+def atomic_write_text(path: Path, text: str, *, newline: str = "\n", encoding: str = "utf-8") -> None:
     """Write UTF-8 text to a temp file and os.replace it in (retrying Windows sharing violations)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    with open(tmp, "w", encoding="utf-8", newline=newline) as fh:
-        fh.write(text)
+    try:
+        with open(tmp, "w", encoding=encoding, newline=newline) as fh:
+            fh.write(text)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
     last_exc: Optional[BaseException] = None
     for _ in range(60):
         try:

@@ -196,15 +196,21 @@ def test_notes_accept_reject_into_temp_gemini_md_and_fences(tmp_path: Path) -> N
     assert fence_end < bullet_pos < next_pos
     assert "Keep me intact." in txt
 
-    # Re-appending same note and accepting again deduplicates in target without writing duplicate line.
+    # Re-appending an already-accepted note is blocked by notes_inbox_seen.json tombstones.
     re_added = append_notes_suggestions(
         ws, [{"topic": "paths", "text": "Dataset cache lives at /data/cache_v2", "evidence": "train.py:12"}],
         job_id="wf_20261206_101500_def456", date_utc="2026-12-06",
     )
-    res_dup = accept_inbox_notes(ws, [re_added[0]["id"]], target_file=target)
-    assert res_dup["written_to_target"] == 0
-    assert res_dup["skipped_duplicates_in_target"] == 1
-    assert target.read_text(encoding="utf-8").count("Dataset cache lives at /data/cache_v2") == 1
+    assert re_added == []
+
+    # Simulate crash between writing target and removing from inbox: direct re-insert deduplicates cleanly.
+    dup_md, dup_n = insert_bullets_under_learned_facts(
+        target.read_text(encoding="utf-8").replace("\r\n", "\n"),
+        [{"topic": "paths", "text": "Dataset cache lives at /data/cache_v2", "evidence": "train.py:12",
+          "job_id": "wf_20261206_101500_def456", "date": "2026-12-06"}],
+    )
+    assert dup_n == 0
+    assert dup_md.count("Dataset cache lives at /data/cache_v2") == 1
 
     # Target without ## Learned facts heading creates one at EOF.
     fresh = tmp_path / "FRESH_GEMINI.md"
@@ -214,10 +220,43 @@ def test_notes_accept_reject_into_temp_gemini_md_and_fences(tmp_path: Path) -> N
     ftxt = fresh.read_text(encoding="utf-8")
     assert "## Learned facts\n\n- **gq**: Set NCCL_P2P_DISABLE=1" in ftxt
 
-    # Reject removes remaining item.
+    # Reject removes remaining item AND tombstones it so later turns do not resurrect it.
     rej = reject_inbox_notes(ws, [id_junk])
     assert rej["rejected_ids"] == [id_junk] and rej["remaining"] == 0
     assert list_inbox_notes(ws) == []
+    assert append_notes_suggestions(
+        ws, [{"topic": "junk", "text": "Ephemeral observation to reject", "evidence": "repeat"}],
+        job_id="wf_20261206_102000_fedcba", date_utc="2026-12-06",
+    ) == []
+
+    # Suggestions already present under ## Learned facts in <ws>/GEMINI.md are also skipped.
+    (ws / "GEMINI.md").write_text("# Rules\n\n## Learned Facts ##\n\n- **env**: Pre-existing workspace fact\n", encoding="utf-8")
+    assert append_notes_suggestions(
+        ws, [{"topic": "env", "text": "Pre-existing workspace fact.", "evidence": "ev"}],
+        job_id="wf_20261206_102100_111222", date_utc="2026-12-06",
+    ) == []
+
+    # Preserve UTF-8 BOM, Unicode line separators (\u2028) / form feed (\x0c), and ignore HTML comments + indented code.
+    bom_target = tmp_path / "BOM_GEMINI.md"
+    bom_body = (
+        "# Rules\n"
+        "keep\u2028same\x0cline\n"
+        "<!--\n## Learned facts\n-->\n"
+        "    ## Learned facts\n\n"
+        "## Learned Facts ##\n\n"
+        "- **a*b**: Old note (evidence: fn(x))\n"
+    )
+    bom_target.write_bytes(b"\xef\xbb\xbf" + bom_body.encode("utf-8"))
+    new_b = append_notes_suggestions(
+        ws, [{"topic": "t", "text": "BOM-safe note", "evidence": "fn(y)"}],
+        job_id="wf_20261206_102200_333444", date_utc="2026-12-06",
+    )
+    accept_inbox_notes(ws, [new_b[0]["id"]], target_file=bom_target)
+    bom_raw = bom_target.read_bytes()
+    assert bom_raw.startswith(b"\xef\xbb\xbf")
+    bom_out = bom_raw[3:].decode("utf-8")
+    assert "keep\u2028same\x0cline\n" in bom_out
+    assert bom_out.index("## Learned Facts ##") < bom_out.index("BOM-safe note")
 
     # Brand new nonexistent target file also works via insert_bullets_under_learned_facts.
     created, n = insert_bullets_under_learned_facts(None, [{"topic": "t", "text": "New fact", "evidence": "e", "job_id": "wf_x", "date": "2026-12-06"}])
@@ -372,6 +411,7 @@ async def test_submit_records_brief_template_in_spec_status_list(
     assert sub["brief_template"] == "readout"
     prompt = (Path(sub["job_dir"]) / "prompt.md").read_text(encoding="utf-8")
     assert "- Brief template: `readout`" in prompt
+    assert "Hard rules above override any conflicting guidance in this brief template" in prompt
     assert t_spec in prompt
     spec = json.loads((Path(sub["job_dir"]) / "spec.json").read_text(encoding="utf-8"))
     assert spec["brief_template"] == "readout"
@@ -400,11 +440,13 @@ async def test_workstream_files_lifecycle_success_failure_keyless_and_rebuild(
     ws = Path(cfg.default_workspace)  # type: ignore[arg-type]
     mgr = JobManager(cfg)
 
-    # Keyless job is skipped (no workstream file written).
+    # Keyless job is skipped (no workstream file written) and explicitly writes session_key=None in index.
     monkeypatch.setenv("FAKE_AGY_MODE", "clean_success")
     kless = await mgr.submit_task("Keyless", "No session", fuse_review="off")
     await _wait(mgr, kless["job_id"])
     assert not cfg.workstreams_dir.exists() or not list(cfg.workstreams_dir.glob("*"))
+    kless_idx = mgr.store.read_entry(kless["job_id"])
+    assert kless_idx is not None and "session_key" in kless_idx and kless_idx["session_key"] is None
 
     # Turn 1: report_failed on session 'ws-alpha'.
     monkeypatch.setenv("FAKE_AGY_MODE", "report_failed")
@@ -867,8 +909,11 @@ async def test_park_resume_model_validation_and_switch(
             "park_count": 1,
             "requested_model": "gemini-4-neon-high",
             "actual_model": "gemini-4-neon-high",
+            "verified": True,
             "switched": True,
         }]
+        st_final = read_status(JobFiles(Path(sub["job_dir"])))
+        assert st_final.get("current_model") is None
         calls = [json.loads(ln) for ln in call_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
         assert len(calls) == 2
         assert calls[0]["model"] == "gemini-4-neon-xhigh"
@@ -1007,6 +1052,7 @@ async def test_notes_parked_turn_appended_and_deduped_and_default_resume_model_r
             "park_count": 1,
             "requested_model": "gemini-4-neon-high",
             "actual_model": "gemini-4-neon-high",
+            "verified": True,
             "switched": False,
         }]
     finally:
@@ -1070,4 +1116,47 @@ def test_workstreams_since_days_filter_and_multiprocess_update(tmp_path: Path) -
     md_p, json_p = workstream_files(cfg.state_dir, "ws-new")
     assert json.loads(json_p.read_text(encoding="utf-8"))["turn_count"] == 1
     assert "# Workstream: ws-new" in md_p.read_text(encoding="utf-8")
+
+    # Corrupt index entry with non-string job_dir must not abort rebuild_all_workstreams.
+    atomic_write_json(cfg.jobs_index_dir / "wf_20261206_000001_bad999.json", {"job_id": "wf_20261206_000001_bad999", "job_dir": 12345})
+    rb = rebuild_all_workstreams(state_dir=cfg.state_dir, locks_dir=cfg.locks_dir, jobs_index_dir=cfg.jobs_index_dir)
+    assert sorted(rb["keys"]) == ["ws-new", "ws-old"]
+    assert rb["skipped_keys"] == []
+
+
+@pytest.mark.asyncio
+async def test_park_resume_model_fallback_on_non_regex_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Any non-auth/non-quota zero-tool failure on a switched resume model falls back once to original model."""
+    probe_f = tmp_path / "probe.json"
+    _write_probe(probe_f, {"gq": {"job_1": {"state": "done", "done": True, "exit_code": 0}}})
+    spawned: list[subprocess.Popen[Any]] = []
+    _patch_spawn_with_fake_probe(monkeypatch, tmp_path, probe_f, spawned=spawned)
+    cfg = _park_config(tmp_path, max_concurrent_jobs=2, stall_seconds=30.0, unattended_seconds=0)
+    mgr = JobManager(cfg)
+    try:
+        monkeypatch.setenv("FAKE_AGY_MODE", "park_sequence")
+        monkeypatch.setenv("FAKE_AGY_PARK_TIMES", "1")
+        monkeypatch.setenv("FAKE_AGY_REJECT_MODEL_SWITCH", "1")
+        monkeypatch.setenv("FAKE_AGY_ORIG_MODEL", "gemini-4-neon-xhigh")
+        monkeypatch.setenv("FAKE_AGY_REJECT_MODEL_MSG", "ERR_4091: localized refusal without standard phrase")
+        sub = await mgr.submit_task(
+            "Generic refusal fallback", "Wait then readout",
+            model="gemini-4-neon-xhigh", park_resume_model="gemini-4-neon-high",
+        )
+        res = await mgr.poll_task(sub["job_id"], wait_seconds=15)
+        assert res["status"] == "SUCCESS"
+        prm = res["park_resume_models"][0]
+        assert prm["actual_model"] == "gemini-4-neon-xhigh"
+        assert prm["verified"] is True and prm["switched"] is False and prm["fallback"] is True
+        assert "ERR_4091" in prm["fallback_reason"]
+    finally:
+        monkeypatch.delenv("FAKE_AGY_REJECT_MODEL_SWITCH", raising=False)
+        monkeypatch.delenv("FAKE_AGY_ORIG_MODEL", raising=False)
+        monkeypatch.delenv("FAKE_AGY_REJECT_MODEL_MSG", raising=False)
+        for p in spawned:
+            if p.poll() is None:
+                p.kill()
+
 
