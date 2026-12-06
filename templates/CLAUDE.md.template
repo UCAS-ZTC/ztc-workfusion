@@ -58,7 +58,7 @@
 - **模型选择**：
   - `gemini-4-neon-xhigh`：**所有非琐碎工程任务**（不设墙钟超时，可运行数小时；默认连续 **30 分钟**无进展时发停滞告警不自动强杀，可按任务传 `stall_minutes`（3–720 分钟）或运行中用 `set_stall` 调整，由协调人决定 `wait` / `set_stall` / `nudge` / `cancel`；无人值守兜底默认 120 分钟且按任务取 `max(ZTC_WF_UNATTENDED_MIN, 2 × stall_minutes)`，`0` 关闭，且仅在非 `agy` 进程近 30 分钟 CPU < 1 秒时才行动）。
   - `gemini-4-neon-high`：仅用于小型机械修改。
-- **并发上限（≤ 4）与高优预留槽**：同时最多运行 **4 个** Gemini 任务（硬上限 4），`ZTC_WF_RESERVED_SLOTS`（默认 **1**，`0` 关闭，自动截断至 `< 上限`）预留给 `priority="high"` 任务（`normal` 仅用 `0..cap-reserved-1`，`high` 可用任意槽且优先占用预留槽；`PARKED` 唤醒重新抢槽沿用原优先级）。需要更多并行工作时，协调人改用自己的子代理，不要继续往 Gemini 队列里堆任务。
+- **并发上限（≤ 4）与高优预留槽**：同时最多运行 **4 个** Gemini 任务（硬上限 4），`ZTC_WF_RESERVED_SLOTS`（默认 **0** 关闭，设为 1 开启，自动截断至 `< 上限`）预留给 `priority="high"` 任务（`normal` 仅用 `0..cap-reserved-1`，`high` 可用任意槽且优先占用预留槽；`PARKED` 唤醒重新抢槽沿用原优先级）。需要更多并行工作时，协调人改用自己的子代理，不要继续往 Gemini 队列里堆任务。
 - **任务书模板（`brief_template`）**：可选 `experiment`（先冒烟、`gq` 提交、长等可驻留）、`readout`（只读已有产出、按预注册判据核对、每数带 `source_file`+定位器）、`code_change`（先测、最小 diff、上 GPU 前送审）、`survey`（只读盘点、全路径、鼓励填 `notes_suggestions`）；工作区 `<workspace>/.workfusion/briefs/<name>.md` 同名覆盖。
 - **项目笔记收件箱（`wf_notes` / `ztc-wf notes`）**：Gemini 发现可复用持久事实（路径、脚本用途、环境/工具坑）时写入可选 `notes_suggestions`，runner 自动去重追加到 `<workspace>/.workfusion/notes_inbox.md`（绝不自动改 `GEMINI.md`）。`wf_digest` 出现 `N new notes in inbox` 时，用 `wf_notes(action="list")` 审核，经 `accept` 写入 `GEMINI.md` 的 `## Learned facts` 或 `reject` 清理。
 - **零 token 工作流摘要（`wf_workstreams` / `ztc-wf workstreams`）**：带 `session_key` 的工作流自动维护 `<state_dir>/workstreams/<slug>.md` 与 `.json`（交接新对话时直接读，不花 token）；历史记录可用 `ztc-wf workstreams --rebuild` 重建。

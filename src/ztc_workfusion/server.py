@@ -159,7 +159,7 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
         calls get their timeoutSeconds + 120 s on top), the runner raises an OPEN stall alert with zero-token diagnostics
         instead of stopping agy automatically (`wait` returns exit code 4; decide via `wf_supervise_task` or
         `ztc-wf supervise`). Concurrency is capped at ZTC_WF_MAX_CONCURRENT (default/hard cap 4), with
-        ZTC_WF_RESERVED_SLOTS (default 1, clamped < cap) reserved for `priority="high"` jobs; extra jobs queue
+        ZTC_WF_RESERVED_SLOTS (default 0 = off; opt-in, clamped < cap) reserved for `priority="high"` jobs; extra jobs queue
         for an eligible slot (use your own subagents for more parallel work).
 
         Args:

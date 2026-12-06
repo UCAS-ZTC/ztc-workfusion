@@ -658,7 +658,7 @@ def test_priority_config_and_slot_index_matrix(tmp_path: Path, monkeypatch: pyte
     monkeypatch.delenv("ZTC_WF_RESERVED_SLOTS", raising=False)
     cfg = WorkfusionConfig.from_env()
     assert cfg.max_concurrent_jobs == 4
-    assert cfg.reserved_slots == DEFAULT_RESERVED_SLOTS == 1
+    assert cfg.reserved_slots == DEFAULT_RESERVED_SLOTS == 0
 
     # Default: cap=4, reserved=1 -> normal=[0,1,2], high=[3,0,1,2] (reserved probed first)
     assert allowed_slot_indices(4, 1, "normal") == [0, 1, 2]
