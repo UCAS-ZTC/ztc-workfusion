@@ -27,6 +27,7 @@
 2. 立刻用 Bash `run_in_background=true` 运行返回的 `wait_command`，然后去做别的事或结束本轮。
    不要循环调用 `wf_poll_task`，也不要用 sleep 盯着。
    - 退出码 `0`：任务已结束，按第 3 步验收。
+   - 驻留状态 `PARKED`：若代理启动了 > ~15 分钟的远程作业，可在 `park_policy="auto"`（默认）下以 `outcome="parked"` 结束本轮、释放并发槽（保留会话锁与 `write_scope`），由 runner 只读轮询远程 `gq_ids` / `path_exists` 并在完成后自动续接同一对话（不发停滞告警）。默认 `wait_command` 会继续等待并自动延长超时；传入 `--return-on-park` 时以**退出码 `5`** 返回紧凑驻留摘要。可用 `wf_supervise_task(action="unpark")` 立即提前唤醒、`wf_cancel_task` 取消、提交同 `session_key` 新轮次时传 `replace_parked=True` 先取消再替换；若 runner 意外退出或机器重启（面板因心跳过期会标为"可能中断"），新 MCP 启动或运行 `ztc-wf recover` 会自动恢复轮询且不重跑已完成轮次。
    - **退出码 `4`（`event: "stall_alert"`，停滞告警）**：**`agy` 没有被自动停止**。按下面顺序处理：
      1. 读输出的 `alert.diagnostics`（当前活动工具、完整命令行与已持续秒数；本地 Job 对象内各进程的 CPU / I/O 增量与 `non_agy_cpu_30m`；`agy_cli.log` 最后 5 行是否有 429/503 重试；`remote` 中的远程主机与命令）。
      2. **如果活动命令跑在远程服务器上**，协调人自己连上去看一眼（检查对应远程进程、日志、GPU 占用或 `gq` 队列作业状态），不要凭空猜测是否卡死。
@@ -62,7 +63,8 @@
 - 一次查看本对话所有未读完结任务与当前运行中任务：调用 `wf_digest`（或 `ztc-wf digest [--all] [--no-mark]`），默认按 `max_bytes=4000` 公平截断并仅把已展示的终态任务记为已读。
 - 查看默认服务器 GPU 与 `gq` 队列（零 token）：读 `wf_health_check` 里的 `gpu_status` 摘要，或运行 `ztc-wf gpu` 立即刷新。
 - `read_only=True`：只看不改（盘点、诊断、巡检；`write_scope` 固定为 `[]`）。这条只写在任务书里，没有沙箱强制；越权会出现在 `verification.flags` 里。
-- `write_scope` / `allow_scope_overlap`：写范围租约列表与重叠覆盖开关；未传 `write_scope` 的写任务会返回一条 `warnings` 提示。
+- `write_scope` / `allow_scope_overlap`：写范围租约列表与重叠覆盖开关（`PARKED` 任务仍持有租约）；未传 `write_scope` 的写任务会返回一条 `warnings` 提示。
+- `park_policy` / `replace_parked`：`park_policy="auto"`（默认）允许长时远程等待时驻留并释放并发槽（最多 10 次/任务，`max_hours` 0.25–168 默认 48，`poll_seconds` 60–1800 默认 120）；设为 `"off"` 禁止驻留。同一 `session_key` 存在 `PARKED` 任务时默认拒绝新提交，传 `replace_parked=True` 先取消驻留再启动新轮次。
 - `fuse_review`：
   - `"auto"`：默认，由 Gemini 自己判断要不要审；
   - `"required"`：启动任何作业前至少审一次；
