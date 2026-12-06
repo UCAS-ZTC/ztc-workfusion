@@ -20,6 +20,7 @@ from .agy_runner import build_prompt_document, normalize_fuse_mode, probe_agy_ve
 from .config import FUSE_MIN_TIMEOUT_S, LOCAL_ENV_STATE, PACKAGE_ROOT, WorkfusionConfig, read_mcp_timeout
 from .diagnostics import DEFAULT_DIAG_MAX_BYTES, bound_diagnostics
 from .fsutil import FileLock, atomic_write_json, read_json
+from .gpu_status import gpu_status_summary, poll_once_if_stale
 from .guardrails import load_rules
 from .scope import find_scope_overlaps, normalize_write_scope, parse_scope_entry
 from .jobstore import (RUNNER_START_GRACE_S, SUPERVISOR_ACTIONS, JobFiles, JobStore,
@@ -973,6 +974,33 @@ class JobManager:
                     "removed": self.sessions.reset(session_key.strip())}
         return {"error": f"Unsupported action '{action}'. Use 'list' or 'reset'."}
 
+    def probe_gpu_now(self, host: Optional[str] = None, timeout: float = 15.0) -> tuple[bool, dict[str, Any]]:
+        """Probe remote GPU/gq status immediately and atomically update `<state_dir>/gpu_status.json`."""
+        chosen = (host or "").strip()
+        if chosen:
+            match = next((h for h in self.config.allowed_ssh_hosts if h.lower() == chosen.lower()), None)
+            if match is None:
+                allowed = ", ".join(self.config.allowed_ssh_hosts) or "(none configured; set ZTC_WF_ALLOWED_SSH_HOSTS)"
+                return False, {"error": f"SSH host '{chosen}' is not allowed. Allowed: {allowed}."}
+            chosen = match
+        elif self.config.default_ssh_hosts:
+            chosen = self.config.default_ssh_hosts[0]
+        else:
+            return False, {
+                "error": "No default SSH host configured. Set ZTC_WF_ALLOWED_SSH_HOSTS / ZTC_WF_DEFAULT_SSH_HOSTS.",
+            }
+        _, record = poll_once_if_stale(
+            status_file=self.config.gpu_status_file,
+            lock_file=self.config.gpu_poll_lock,
+            host=chosen,
+            gq_root=self.config.gq_root,
+            interval_seconds=max(1.0, float(self.config.gpu_poll_seconds or 60)),
+            force=True,
+            timeout=timeout,
+        )
+        assert record is not None
+        return bool(record.get("ok")), record
+
     # ------------------------------------------------------------------ health
     async def _run(self, cmd: list[str], timeout: float) -> tuple[Optional[int], str, str]:
         try:
@@ -1059,6 +1087,8 @@ class JobManager:
             res["workspace_has_GEMINI_md"] = (Path(ws) / "GEMINI.md").is_file()
         res["active_jobs"] = self.list_jobs(limit=20, active_only=True)["jobs"]
         res["saved_sessions"] = len(self.sessions.list_all())
+        res["gpu_poll_seconds"] = self.config.gpu_poll_seconds
+        res["gpu_status"] = gpu_status_summary(self.config.gpu_status_file)
         res["claude_session"] = await asyncio.to_thread(_probe_claude_session_health)
         if deep and agy_ok:
             rc, out, err = await self._run(argv + ["models"], 90)

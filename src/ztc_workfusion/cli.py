@@ -9,6 +9,7 @@
   python -m ztc_workfusion.cli audit     <job_id> [--reverify] [--max-bytes 16000]  # supervisor's evidence view
   python -m ztc_workfusion.cli flag-fp   <job_id> <code> [--note TEXT]  # mark a verification flag false positive
   python -m ztc_workfusion.cli flag-stats [--json]                      # per-code flag counts and FP rates
+  python -m ztc_workfusion.cli gpu       [--host HOST] [--json]         # probe default SSH host GPU & gq status now
   python -m ztc_workfusion.cli origins   [--backfill] [--state-dir DIR]  # list/backfill submitting Claude session
 
 `wait` is meant to run as a background Bash task: Claude Code re-invokes the coordinator when it
@@ -29,6 +30,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .config import WorkfusionConfig
+from .gpu_status import format_gpu_table
 from .job_manager import JobManager
 from .process_utils import truncate_json_payload
 from .verify import format_audit
@@ -83,9 +85,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_flag_fp.add_argument("--note", default="")
     p_flag_stats = sub.add_parser("flag-stats")
     p_flag_stats.add_argument("--json", dest="as_json", action="store_true")
+    p_gpu = sub.add_parser("gpu")
+    p_gpu.add_argument("--host", default=None, help="override default SSH host (must be in allowed hosts)")
+    p_gpu.add_argument("--timeout", type=float, default=15.0)
+    p_gpu.add_argument("--json", dest="as_json", action="store_true")
     # also accept --state-dir after the subcommand
     for p in (p_wait, p_supervise, p_status, p_list, p_cancel, p_resolve, p_audit, p_origins,
-              p_flag_fp, p_flag_stats):
+              p_flag_fp, p_flag_stats, p_gpu):
         p.add_argument("--state-dir", dest="state_dir_sub", default=None)
     args = parser.parse_args(argv)
 
@@ -191,6 +197,19 @@ def main(argv: Optional[list[str]] = None) -> int:
             )
         sys.stdout.flush()
         return 0
+    if args.cmd == "gpu":
+        ok, payload = mgr.probe_gpu_now(host=args.host, timeout=max(2.0, float(args.timeout)))
+        if "probed_at" not in payload:
+            sys.stderr.write(str(payload.get("error") or "Cannot probe GPU status.") + "\n")
+            if args.as_json:
+                _print(payload)
+            return 2
+        if args.as_json:
+            _print(payload)
+        else:
+            sys.stdout.write(format_gpu_table(payload))
+            sys.stdout.flush()
+        return 0 if ok else 1
     return 1
 
 

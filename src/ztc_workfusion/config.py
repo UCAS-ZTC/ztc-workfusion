@@ -81,6 +81,8 @@ DEFAULT_UNATTENDED_SECONDS: int = DEFAULT_UNATTENDED_MINUTES * 60
 BACKSTOP_MAX_NUDGES: int = 2
 BACKSTOP_CPU_WINDOW_S: float = 1800.0
 BACKSTOP_CPU_THRESHOLD_S: float = 1.0
+DEFAULT_GPU_POLL_SEC: int = 60
+MAX_GPU_POLL_SEC: int = 86400
 
 
 def read_mcp_servers(mcp_config: Path) -> Optional[dict[str, dict[str, object]]]:
@@ -217,6 +219,8 @@ class WorkfusionConfig:
     verify_remote: bool = True
     # Optional research guardrails JSON file (ZTC_WF_RULES_FILE; else <workspace>/.workfusion/rules.json if present).
     rules_file: Optional[Path] = None
+    # Background GPU/queue status poller interval in seconds (0 disables; also off when no default ssh host).
+    gpu_poll_seconds: int = DEFAULT_GPU_POLL_SEC
 
     def __post_init__(self) -> None:
         clamped = max(1, min(int(self.max_concurrent_jobs), MAX_CONCURRENT_CAP))
@@ -231,6 +235,10 @@ class WorkfusionConfig:
                 f"unattended_seconds must be a finite non-negative number (0 = off), got {self.unattended_seconds!r}."
             )
         object.__setattr__(self, "unattended_seconds", unatt)
+        gp = int(self.gpu_poll_seconds)
+        if gp < 0:
+            raise ValueError(f"gpu_poll_seconds must be a non-negative integer (0 = off), got {self.gpu_poll_seconds!r}.")
+        object.__setattr__(self, "gpu_poll_seconds", min(gp, MAX_GPU_POLL_SEC))
 
     # ---- derived paths -------------------------------------------------
     @property
@@ -248,6 +256,14 @@ class WorkfusionConfig:
     @property
     def known_good_file(self) -> Path:
         return self.state_dir / "agy_known_good.json"
+
+    @property
+    def gpu_status_file(self) -> Path:
+        return self.state_dir / "gpu_status.json"
+
+    @property
+    def gpu_poll_lock(self) -> Path:
+        return self.locks_dir / "gpu_status.lock"
 
     def agy_argv(self) -> list[str]:
         return list(self.agy_command_prefix) if self.agy_command_prefix else [self.agy_bin]
@@ -327,4 +343,5 @@ class WorkfusionConfig:
             gq_root=_gq_root_from_env(),
             verify_remote=_env_bool("ZTC_WF_VERIFY_REMOTE", True),
             rules_file=_optional_path_from_env("ZTC_WF_RULES_FILE"),
+            gpu_poll_seconds=_env_int("ZTC_WF_GPU_POLL_SEC", DEFAULT_GPU_POLL_SEC, 0, MAX_GPU_POLL_SEC),
         )

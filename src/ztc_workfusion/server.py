@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import sys
+from collections.abc import AsyncIterator
 from typing import Literal, Optional
 
 from mcp.server.mcpserver import MCPServer
 
 from .config import MAX_CONCURRENT_CAP, WorkfusionConfig
+from .gpu_status import gpu_poll_loop
 from .job_manager import JobManager
 from .verify import format_audit
 
@@ -63,7 +66,31 @@ def build_instructions(cfg: WorkfusionConfig) -> str:
 def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer, JobManager]:
     cfg = config or WorkfusionConfig.from_env()
     manager = JobManager(cfg)
-    mcp = MCPServer(name="ztc-workfusion", instructions=build_instructions(cfg))
+
+    @contextlib.asynccontextmanager
+    async def _lifespan(_server: MCPServer) -> AsyncIterator[None]:
+        stop_event = asyncio.Event()
+        poll_task: Optional[asyncio.Task[None]] = None
+        if cfg.gpu_poll_seconds > 0 and cfg.default_ssh_hosts:
+            poll_task = asyncio.create_task(
+                gpu_poll_loop(
+                    status_file=cfg.gpu_status_file,
+                    lock_file=cfg.gpu_poll_lock,
+                    host=cfg.default_ssh_hosts[0],
+                    gq_root=cfg.gq_root,
+                    interval_seconds=float(cfg.gpu_poll_seconds),
+                    stop_event=stop_event,
+                )
+            )
+        try:
+            yield
+        finally:
+            stop_event.set()
+            if poll_task is not None:
+                poll_task.cancel()
+                await asyncio.gather(poll_task, return_exceptions=True)
+
+    mcp = MCPServer(name="ztc-workfusion", instructions=build_instructions(cfg), lifespan=_lifespan)
 
     def _dump(obj: object) -> str:
         return json.dumps(obj, ensure_ascii=False)
