@@ -103,8 +103,14 @@ def main() -> int:
         return 1
 
     perm = "request-review" if mode == "no_permission" else "always-proceed"
+    if conv_in and os.environ.get("FAKE_AGY_REJECT_MODEL_SWITCH") == "1":
+        orig_m = os.environ.get("FAKE_AGY_ORIG_MODEL", "gemini-4-neon-xhigh")
+        if model != orig_m:
+            sys.stderr.write(f"Error: cannot switch model from {orig_m} to {model} when resuming conversation.\n")
+            return 1
+    init_model = os.environ.get("FAKE_AGY_FORCE_INIT_MODEL") if conv_in else None
     _emit({"event": "init", "conversation_id": conv,
-           "init": {"model": model, "cwd": os.getcwd(), "tools": ["run_command"], "permission_mode": perm}})
+           "init": {"model": init_model or model, "cwd": os.getcwd(), "tools": ["run_command"], "permission_mode": perm}})
     _step(conv, 0, "DONE", "user_input")
     _step(conv, 1, "DONE", "agent_response", usage={"input_tokens": 1000, "output_tokens": 50})
 
@@ -198,6 +204,7 @@ def main() -> int:
             with open(log_path, "a", encoding="utf-8") as cfh:
                 cfh.write(json.dumps({
                     "pid": os.getpid(),
+                    "model": model,
                     "conv_in": conv_in,
                     "conv": conv,
                     "prompt": _arg("-p", ""),
@@ -259,6 +266,9 @@ def main() -> int:
                 ],
                 "fuse_review": {"used": False, "calls": 0},
             }
+        raw_notes = os.environ.get("FAKE_AGY_NOTES_JSON", "")
+        if raw_notes:
+            report["notes_suggestions"] = json.loads(raw_notes)
         text = json.dumps(report, ensure_ascii=False)
         _step(conv, 3, "DONE", "agent_response", text_delta=text + "\n")
         _step(conv, 4, "DONE", "finish")
@@ -299,6 +309,9 @@ def main() -> int:
         "fuse_review": {"used": fuse_used, "calls": 1 if fuse_used else 0,
                         "findings": ["Missing .detach() on target branch"] if fuse_used else []},
     }
+    raw_notes = os.environ.get("FAKE_AGY_NOTES_JSON", "")
+    if raw_notes:
+        report["notes_suggestions"] = json.loads(raw_notes)
     text = json.dumps(report, ensure_ascii=False)
     _step(conv, 3, "DONE", "agent_response", text_delta=text + "\n")
     _step(conv, 4, "DONE", "finish")
