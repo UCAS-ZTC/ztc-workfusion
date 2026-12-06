@@ -3227,6 +3227,8 @@ def _verify(spec: dict[str, Any], rt: dict[str, Any], files: JobFiles, tracker: 
             if item not in tracker.launches:
                 tracker.launches.append(item)
         brief_text = files.prompt.read_text(encoding="utf-8", errors="replace") if files.prompt.exists() else ""
+        # Leave job_end_epoch=None for live end-of-job checks so remote mtime compares directly against
+        # remote NOW on the same clock without RTT skew; audit(reverify=True) passes saved finished_at.
         return verify_report(
             report=report, ev=ev, job_id=spec["job_id"], read_only=bool(spec.get("read_only")),
             fuse_mode=str(spec.get("fuse_review") or ("required" if spec.get("require_fuse_review") else "off")),

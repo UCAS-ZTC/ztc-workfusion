@@ -219,20 +219,21 @@ def _number_statuses(
             e_idx = entry.get("index")
             if isinstance(e_idx, int) and not isinstance(e_idx, bool):
                 nos_by_idx[e_idx] = entry
-            e_name = str(entry.get("name") or "")[:40]
+            e_name = " ".join(str(entry.get("name") or "").split())[:40]
             if e_name:
                 nos_by_name.setdefault(e_name, []).append(entry)
 
     rows: list[tuple[int, str, str, str]] = []
     for idx, n in enumerate(numbers):
         raw_name = str(n.get("name") or "?")[:40]
+        norm_name = " ".join(str(n.get("name") or "?").split())[:40]
         disp_name = raw_name[:30]
         raw_val = str(n.get("value") if n.get("value") is not None else "").strip()
         disp_val = _one_line(raw_val, 24)
         if has_nos:
             nos = nos_by_idx.get(idx)
-            if nos is None and nos_by_name.get(raw_name):
-                nos = nos_by_name[raw_name].pop(0)
+            if nos is None and nos_by_name.get(norm_name):
+                nos = nos_by_name[norm_name].pop(0)
             st = str(nos.get("status") or "not_checked") if isinstance(nos, dict) else "not_checked"
             if st == "mismatch":
                 prio, label = 0, "✗"

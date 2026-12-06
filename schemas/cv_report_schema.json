@@ -136,11 +136,11 @@
           },
           "json_key": {
             "type": "string",
-            "description": "Dot/bracket path in .json (e.g. 'metrics.ap50', 'rows[3].val'), or in .jsonl with leading '[N]' (0-based record index) or 'last' (e.g. 'last.loss')."
+            "description": "Dot/bracket path in .json (e.g. 'metrics.ap50', 'rows[3].val'), or in .jsonl with leading '[N]' (0-based record index; prefer fixed '[N]' over 'last' for still-growing logs) or 'last' (e.g. 'last.loss')."
           },
           "pattern": {
             "type": "string",
-            "description": "Regex with exactly one capture group (first match wins, <=300 chars, no nested quantifiers). Optionally pair with `line`."
+            "description": "Single-line regex with exactly one capture group (matched line-by-line split on LF, first match wins, <=300 chars, no nested quantifiers/multiline flags). Optionally pair with `line`."
           },
           "line": {
             "type": "integer",

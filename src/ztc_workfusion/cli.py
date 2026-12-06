@@ -49,7 +49,7 @@ def _print(obj: Any) -> None:
 
 def main(argv: Optional[list[str]] = None) -> int:
     try:
-        sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[attr-defined]
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
     except (AttributeError, OSError):
         pass
     parser = argparse.ArgumentParser(prog="ztc-wf")

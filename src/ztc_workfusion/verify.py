@@ -119,7 +119,7 @@ _LEGACY_FLAG_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"^\d+ number\(s\) not found verbatim"), "number_not_found"),
     (re.compile(r"^\d+ number source\(s\) never touched"), "number_source_untouched"),
     (re.compile(r"^number source mismatch "), "number_source_mismatch"),
-    (re.compile(r"^number source unreadable "), "number_source_unreadable"),
+    (re.compile(r"^number source unreadable[: (]"), "number_source_unreadable"),
     (re.compile(r"^number scale mismatch "), "number_scale_mismatch"),
     (re.compile(r"^server check on .+ failed:"), "server_check_failed"),
     (re.compile(r"^reported change never touched"), "change_untouched"),
@@ -929,8 +929,25 @@ def _computed_ok(computed_by: Any, ev: Evidence) -> bool:
 # ------------------------------------------------------------------------------------------- servers
 
 _MD5_HEX_RE = re.compile(r"^[0-9a-f]{32}$")
-_EPOCH_RE = re.compile(r"^\d+(?:\.\d+)?$")
+_MD5SUM_LINE_RE = re.compile(r"^([0-9a-fA-F]{32})\s+\S")
+_BSD_MD5_RE = re.compile(r"^MD5\s*\([^)]*\)\s*=\s*([0-9a-fA-F]{32})$", re.IGNORECASE)
+_EPOCH_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?$")
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _MD5_TRANSCRIPTION_MAX_DIFF = 3
+
+
+def _normalize_claimed_md5(raw: Any) -> str:
+    """Normalize an agent-supplied md5 (supports uppercase, `md5sum`, and BSD `MD5 (...) =` pastes)."""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    m = _MD5SUM_LINE_RE.match(s)
+    if m:
+        return m.group(1).lower()
+    m2 = _BSD_MD5_RE.match(s)
+    if m2:
+        return m2.group(1).lower()
+    return s.lower()
 
 
 def _parse_epoch(raw: Any) -> Optional[float]:
@@ -970,7 +987,8 @@ def _transcription_diff(
     """Return Hamming hex diff (`1..3`) when a mismatch qualifies as an info `md5_transcription`.
 
     Fails closed (returns None -> blocking `change_md5_mismatch`) if either digest is not 32 hex
-    chars, diff > 3, `mtime` is unknown, or `mtime > effective_job_end`.
+    chars, diff > 3, `mtime` is unknown, `effective_job_end` is None, or `mtime > effective_job_end`.
+    Note: `verify_report` defaults `job_end_epoch` to live call time for end-of-job checks when omitted.
     """
     diff = _md5_hex_diff_count(claimed, actual)
     if diff is None or diff < 1 or diff > _MD5_TRANSCRIPTION_MAX_DIFF:
@@ -2494,12 +2512,40 @@ def verify_report(*, report: dict[str, Any], ev: Evidence, job_id: str, read_onl
 
     source_records: list[dict[str, Any]] = []
     if numbers:
-        source_records, source_summary, source_flags = recheck_numbers_on_source(
-            numbers, ssh_hosts=hosts, remote=remote,
-        )
-        checked["numbers_on_source"] = source_summary
-        for scode, stext in source_flags:
-            add_flag(scode, stext)
+        local_roots: list[str] = []
+        if workspace_dir:
+            local_roots.append(str(workspace_dir))
+        if artifacts_dir:
+            local_roots.append(str(artifacts_dir))
+        for raw_sc in (write_scope or ()):
+            try:
+                se = parse_scope_entry(
+                    str(raw_sc), workspace_dir=workspace_dir, allowed_hosts=hosts, validate_host=False,
+                )
+            except ValueError:
+                continue
+            if se.host == "local" and not se.is_glob and se.segments and not se.root.startswith("//"):
+                if se.root == "~":
+                    local_roots.append(os.path.join(os.path.expanduser("~"), *se.segments))
+                elif se.root:
+                    local_roots.append(se.root + "/" + "/".join(se.segments))
+                else:
+                    local_roots.append("/" + "/".join(se.segments))
+        try:
+            source_records, source_summary, source_flags = recheck_numbers_on_source(
+                numbers,
+                ssh_hosts=hosts,
+                remote=remote,
+                local_allowed_roots=local_roots or None,
+            )
+            checked["numbers_on_source"] = source_summary
+            for scode, stext in source_flags:
+                add_flag(scode, stext)
+        except Exception as exc:  # noqa: BLE001 - source re-check must never abort verification
+            add_flag(
+                "number_source_unreadable",
+                f"number source unreadable: source check error: {type(exc).__name__}: {str(exc)[:100]}",
+            )
 
     # files and jobs on disk / servers
     declared_scope, allowed_scope = (
@@ -2522,7 +2568,7 @@ def verify_report(*, report: dict[str, Any], ev: Evidence, job_id: str, read_onl
         if where is None:
             unchecked += 1
             continue
-        changes.append((where, path, str(c.get("md5") or "").strip().lower(), str(c.get("what") or "")))
+        changes.append((where, path, _normalize_claimed_md5(c.get("md5")), str(c.get("what") or "")))
     jobs = []
     for j in (report.get("server_jobs") or []):
         if not isinstance(j, dict):
@@ -2548,8 +2594,10 @@ def verify_report(*, report: dict[str, Any], ev: Evidence, job_id: str, read_onl
     if remote:
         for host, want in per_host.items():
             try:
+                res_map = remote_probe(host, want["md5"], want["log"], want["gq"], gq_root or "")
+                # Sample AFTER return so SSH connect latency tightens rather than widens allowed mtime.
                 probe_now_local[host] = time.time()
-                for k, v in remote_probe(host, want["md5"], want["log"], want["gq"], gq_root or "").items():
+                for k, v in res_map.items():
                     probe[(host,) + k] = v
             except Exception as exc:  # noqa: BLE001 - verification must never break the job
                 add_flag("server_check_failed", f"server check on {host} failed: {type(exc).__name__}: {str(exc)[:120]}")
@@ -2580,25 +2628,27 @@ def verify_report(*, report: dict[str, Any], ev: Evidence, job_id: str, read_onl
         moved_from: Optional[str] = None,
     ) -> None:
         nonlocal md5_ok, md5_transcriptions
-        rec: dict[str, Any] = {"host": target_host, "path": target_path, "actual_md5": actual_md5}
+        claimed_norm = claimed_md5.strip().lower()
+        actual_norm = actual_md5.strip().lower() if actual_md5 != "DIR" else "DIR"
+        rec: dict[str, Any] = {"host": target_host, "path": target_path, "actual_md5": actual_norm}
         if moved_from is not None:
             rec["original_path"] = moved_from
-        if claimed_md5:
-            rec["reported_md5"] = claimed_md5
+        if claimed_norm:
+            rec["reported_md5"] = claimed_norm
         moved_tag = " (moved)" if moved_from is not None else ""
-        if actual_md5 == "DIR":
-            if claimed_md5:
+        if actual_norm == "DIR":
+            if claimed_norm:
                 rec["status"] = "mismatch"
                 add_flag(
                     "change_md5_mismatch",
                     f"md5 mismatch {disp_path[:95 if moved_from else 110]}{moved_tag}: "
-                    f"reported {claimed_md5[:12]}…, actual directory",
+                    f"reported {claimed_norm[:12]}…, actual directory",
                 )
             else:
                 rec["status"] = "dir"
                 md5_ok += 1
-        elif claimed_md5 and claimed_md5 != actual_md5:
-            diff = _transcription_diff(claimed_md5, actual_md5, mtime, eff_end)
+        elif claimed_norm and claimed_norm != actual_norm:
+            diff = _transcription_diff(claimed_norm, actual_norm, mtime, eff_end)
             if diff is not None:
                 rec["status"] = "transcription"
                 rec["diff_chars"] = diff
@@ -2608,17 +2658,17 @@ def verify_report(*, report: dict[str, Any], ev: Evidence, job_id: str, read_onl
                 add_flag(
                     "md5_transcription",
                     f"reported md5 differs from the actual one in {diff} {noun}; "
-                    f"likely a copying error; actual = {actual_md5} ({short_p}{moved_tag})",
+                    f"likely a copying error; actual = {actual_norm} ({short_p}{moved_tag})",
                 )
             else:
                 rec["status"] = "mismatch"
                 add_flag(
                     "change_md5_mismatch",
                     f"md5 mismatch {disp_path[:95 if moved_from else 110]}{moved_tag}: "
-                    f"reported {claimed_md5[:12]}…, actual {actual_md5[:12]}…",
+                    f"reported {claimed_norm[:12]}…, actual {actual_norm[:12]}…",
                 )
         else:
-            rec["status"] = "match" if claimed_md5 else "recorded"
+            rec["status"] = "match" if claimed_norm else "recorded"
             md5_ok += 1
         changes_md5.append(rec)
 
@@ -2682,8 +2732,9 @@ def verify_report(*, report: dict[str, Any], ev: Evidence, job_id: str, read_onl
         move_now_local: dict[str, float] = {}
         for host, md5_list in followup_remote.items():
             try:
+                m_map = remote_probe(host, md5_list, [], [], gq_root or "")
                 move_now_local[host] = time.time()
-                for k, v in remote_probe(host, md5_list, [], [], gq_root or "").items():
+                for k, v in m_map.items():
                     move_probe[(host,) + k] = v
             except Exception as exc:  # noqa: BLE001
                 add_flag("server_check_failed", f"server check on {host} failed: {type(exc).__name__}: {str(exc)[:120]}")
@@ -2887,11 +2938,12 @@ def format_audit(a: dict[str, Any], max_bytes: int = 12000) -> str:
                        + (f" | computed_by {one(n['computed_by'], 120)}" if n.get("computed_by") else ""))
     if isinstance(ver.get("changes_md5"), list) and ver["changes_md5"]:
         out.append(f"changes md5 ({len(ver['changes_md5'])}):")
+        clean_term = lambda s, n: one(_CTRL.sub(" ", _ANSI_RE.sub(" ", str(s or ""))), n)  # noqa: E731
         for cm in ver["changes_md5"][:40]:
             if isinstance(cm, dict):
                 out.append(
-                    f"  - {cm.get('host')}:{one(cm.get('path') or '', 140)} "
-                    f"[{cm.get('status')}] actual={cm.get('actual_md5')}"
+                    f"  - {clean_term(cm.get('host'), 40)}:{clean_term(cm.get('path'), 140)} "
+                    f"[{clean_term(cm.get('status'), 24)}] actual={clean_term(cm.get('actual_md5'), 40)}"
                 )
     if a.get("files_written"):
         out.append(f"files written ({len(a['files_written'])}):")

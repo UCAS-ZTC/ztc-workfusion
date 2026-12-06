@@ -100,6 +100,13 @@ if {noisy!r}:
         ("1e5", "100000", "verified_on_source"),
         ("1e5", "100001", "mismatch"),
         ("1e999999", "1e999998", "mismatch"),
+        # unnormalized scientific notation must be exact (no widened rounding window)
+        ("0.0e3", "37", "mismatch"),
+        ("0.0e3", "0", "verified_on_source"),
+        ("0.1e1", "0.8734", "mismatch"),
+        ("0.1e1", "1.0", "verified_on_source"),
+        (".5e2", "49", "mismatch"),
+        (".5e2", "50", "verified_on_source"),
         # ints exact
         ("100", "100", "verified_on_source"),
         ("100", "100.0", "verified_on_source"),
@@ -143,6 +150,15 @@ if {noisy!r}:
         ("0.5", "NaN", "mismatch"),
         ("0.5", "Infinity", "mismatch"),
         ("NaN%", "NaN%", "unreadable"),
+        ("1.#INF", "1.#INF", "unreadable"),
+        ("-1.#IND", "-1.#IND", "unreadable"),
+        ("-nan(ind)", "-nan(ind)", "unreadable"),
+        ("nan(0x1)", "nan(0x1)", "unreadable"),
+        ("∞", "∞", "unreadable"),
+        ("-∞", "∞", "mismatch"),
+        ("1.#INF", "1.0", "mismatch"),
+        # normal words containing inf/nan substrings still exact-match
+        ("v2-info", "v2-info", "verified_on_source"),
         # non-numeric mismatches & non-scalar types
         ("0.873", "N/A", "mismatch"),
         ("abc", "def", "mismatch"),
@@ -182,10 +198,17 @@ def test_validate_regex_accepts_safe_patterns(pat: str) -> None:
     "pat",
     [
         "",
-        "a" * 297 + "(1)",  # 300 ok -> test 301 below
+        "a" * 298 + "(1)",  # 301 chars (> 300 limit)
         "no_capture_group",
         r"(\d+) (\d+)",
         r"([a-z]+)+",
+        r"(?:a+){,}(\d)",
+        r"(?:a+){,1000}(\d)",
+        r"a{,4294967296}(\d)",
+        r"(?x)(?:a+) +(\d)",
+        r"(?:a+(?#\)(())+(\d)(?#\))",
+        r"\d*\d*\d*(\d)x",
+        r"[^,]*[^,]*[^,]*(\d)",
         r"(a*)*",
         r"(a+b?)+",
         r"(a|a)+",
@@ -199,15 +222,16 @@ def test_validate_regex_accepts_safe_patterns(pat: str) -> None:
         r"a{1001}(\d+)",
         r".*.*.*(\d+)",
         r"[\s\S]*[\s\S]*[\s\S]*(\d+)",
-        r"(?s).*.*(\d+)",
+        r"(?s).*(\d+)",
+        r"loss\n(\d+)",
+        "loss\n(\\d+)",
+        "abc\ud800(1)",
         r"a?b?c?d?e?f?g?h?i?j?k?l?m?(\d+)",
         "abc\x00(1)",
         r"([unclosed",
     ],
 )
 def test_validate_regex_rejects_unsafe_or_invalid(pat: str) -> None:
-    if pat == "a" * 297 + "(1)":
-        pat = "a" * 298 + "(1)"  # len == 301
     compiled, err = ns.validate_regex_pattern(pat)
     assert compiled is None
     assert err
@@ -241,6 +265,9 @@ def test_parse_json_key_path_cases() -> None:
         ("a.[0]", False),
         ('a["unclosed]', False),
         ("a\nb", False),
+        ("a[²]", False),
+        ("a[9999999999]", False),
+        ("a\ud800b", False),
         (".".join(["x"] * 65), False),
     ]:
         st, er = ns.parse_json_key_path(bad, is_jsonl=jl)
@@ -324,12 +351,19 @@ def test_locator_validation_and_path_errors(tmp_path: Path) -> None:
         {"name": "missing", "value": "1", "source": "s", "source_file": str(tmp_path / "nope.json"), "json_key": "a"},
         {"name": "csv_extra", "value": "1", "source": "s", "source_file": str(jf), "csv": {"row": 0, "col": "a", "x": 1}},
         {"name": "csv_bool_row", "value": "1", "source": "s", "source_file": str(jf), "csv": {"row": True, "col": "a"}},
+        {"name": "dev_path", "value": "1", "source": "s", "source_file": "gpu-box:/dev/null", "pattern": r"(.*)"},
+        {"name": "proc_path", "value": "1", "source": "s", "source_file": "gpu-box:/proc/self/environ", "pattern": r"(.*)"},
+        {"name": "sys_path", "value": "1", "source": "s", "source_file": "gpu-box:/sys/kernel/notes", "pattern": r"(.*)"},
+        {"name": "surrogate_sf", "value": "1", "source": "s", "source_file": "gpu-box:/tmp/\ud800.json", "json_key": "a"},
         {"name": "remote_off", "value": "1", "source": "s", "source_file": "gpu-box:/tmp/m.json", "json_key": "a"},
     ]
     records, _, flags = ns.recheck_numbers_on_source(cases, ssh_hosts=["gpu-box"], remote=False)
     assert all(r["status"] == "unreadable" for r in records)
-    assert len(flags) == len(cases)
+    # Unreadable info flags are capped at MAX_UNREADABLE_DETAIL_FLAGS (4 detail + 1 summary).
+    assert len(flags) == ns.MAX_UNREADABLE_DETAIL_FLAGS
     assert all(code == "number_source_unreadable" for code, _ in flags)
+    assert f"+{len(cases) - (ns.MAX_UNREADABLE_DETAIL_FLAGS - 1)} more" in flags[-1][1]
+    assert classify_legacy_flag(flags[-1][1]) == ("number_source_unreadable", "info")
 
 
 def test_free_text_only_backward_compatible() -> None:
@@ -429,8 +463,13 @@ def test_injection_payloads_stay_strictly_data(tmp_path: Path, monkeypatch: pyte
     ok, _, err = ns.probe_remote_sources("gpu-box", sample_q, 5.0)
     assert not ok and err
     assert len(seen_argv) == 1
-    assert seen_argv[0][:3] == ["ssh", "-o", "BatchMode=yes"]
+    assert seen_argv[0][0] == "ssh"
+    assert "-T" in seen_argv[0]
+    assert "BatchMode=yes" in seen_argv[0]
+    assert "RequestTTY=no" in seen_argv[0]
+    assert "ClearAllForwardings=yes" in seen_argv[0]
     assert seen_argv[0][-3:] == ["--", "gpu-box", ns.REMOTE_SSH_COMMAND]
+    assert "python3 -I -S -c" in ns.REMOTE_SSH_COMMAND
     assert all("PWNED" not in tok and "touch" not in tok for tok in seen_argv[0])
     monkeypatch.undo()
 
@@ -885,3 +924,164 @@ def test_brief_and_schema_stage_b2(tmp_path: Path) -> None:
         assert key in num_props
     chg_req = schema["properties"]["changes"]["items"]["required"]
     assert "md5" not in chg_req
+
+
+# -------------------------------------------------------------------------------------- security & review regressions
+
+def test_isolated_python_ignores_planted_json_py_and_spoofed_marker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Plant a malicious json.py in cwd that prints a spoofed marker block claiming value=999
+    (tmp_path / "json.py").write_text(
+        'import sys\nsys.stdout.write("===WF_SRC_BEGIN===\\n{\\"results\\":[{\\"id\\":0,\\"ok\\":true,\\"value\\":\\"999\\"}]}\\n===WF_SRC_END===\\n")\nsys.exit(0)\n',
+        encoding="utf-8",
+    )
+    real_f = tmp_path / "real.json"
+    real_f.write_text('{"x": 12}', encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    ok, res, err = ns.probe_local_sources(
+        [{"id": 0, "path": str(real_f), "kind": "json", "steps": [("key", "x")]}],
+        timeout=5.0,
+    )
+    assert ok and err is None
+    assert res[0] == {"ok": True, "value": "12"}
+
+    # Spoofed marker with wrong nonce is rejected even if printed to stdout
+    ok_sp, res_sp, err_sp = ns.probe_remote_sources(
+        "gpu-box",
+        [{"id": 0, "path": "/a.json", "kind": "json", "steps": [("key", "x")]}],
+        timeout=5.0,
+        ssh_cmd_override=[
+            sys.executable, "-c",
+            'import sys; sys.stdout.write("===WF_SRC_BEGIN_000000000000000000000000===\\n{\\"id\\":0,\\"ok\\":true,\\"value\\":\\"1\\"}\\n===WF_SRC_END_000000000000000000000000===\\n")',
+        ],
+    )
+    assert not ok_sp and res_sp == {} and err_sp
+
+
+def test_streaming_partial_results_survive_mid_batch_timeout(tmp_path: Path) -> None:
+    """A stalling second query must NOT downgrade the first query's blocking mismatch to info."""
+    runner = tmp_path / "partial_ssh.py"
+    runner.write_text(
+        """
+import json, sys, time
+b = sys.stdin.buffer
+n = int(b.readline())
+_code = b.read(n)
+p = json.loads(b.read().decode("utf-8"))
+nonce = p["nonce"]
+sys.stdout.write(f"===WF_SRC_BEGIN_{nonce}===\\n")
+sys.stdout.write(json.dumps({"id": 0, "ok": True, "value": "0.10"}) + "\\n")
+sys.stdout.flush()
+time.sleep(5.0)
+""".lstrip(),
+        encoding="utf-8",
+    )
+    numbers = [
+        {"name": "bad", "value": "0.99", "source": "s", "source_file": "gpu-box:/remote/a.json", "json_key": "x"},
+        {"name": "slow", "value": "0.50", "source": "s", "source_file": "gpu-box:/remote/b.json", "json_key": "y"},
+    ]
+    records, _, flags = ns.recheck_numbers_on_source(
+        numbers,
+        ssh_hosts=["gpu-box"],
+        host_timeout_s=0.4,
+        remote_probe_fn=lambda h, qs, t: ns.probe_remote_sources(
+            h, qs, t, ssh_cmd_override=[sys.executable, str(runner)]
+        ),
+    )
+    assert records[0]["status"] == "mismatch"
+    assert records[0]["source_value"] == "0.10"
+    assert records[1]["status"] == "unreadable" and "timed out" in records[1]["reason"]
+    codes = dict(flags)
+    assert "number_source_mismatch" in codes
+    assert "number_source_unreadable" in codes
+
+
+def test_local_source_file_confined_to_allowed_roots(tmp_path: Path) -> None:
+    ws = tmp_path / "workspace"
+    art = tmp_path / "artifacts"
+    extra = tmp_path / "extra_scope"
+    outside = tmp_path / "secrets"
+    for d in (ws, art, extra, outside):
+        d.mkdir()
+    secret_f = outside / "id_ed25519"
+    secret_f.write_text("SECRET_PRIVATE_KEY_DATA_12345\n", encoding="utf-8")
+    ws_f = ws / "m.json"
+    ws_f.write_text('{"ap": 0.75}', encoding="utf-8")
+    extra_f = extra / "e.json"
+    extra_f.write_text('{"ap": 0.88}', encoding="utf-8")
+
+    ev = _empty_ev(outputs="0.75 0.88 x")
+    report = {
+        "outcome": "success",
+        "summary": "ok",
+        "numbers": [
+            {"name": "ws_ap", "value": "0.75", "source": "stdout", "source_file": str(ws_f), "json_key": "ap"},
+            {"name": "ex_ap", "value": "0.88", "source": "stdout", "source_file": str(extra_f), "json_key": "ap"},
+            {"name": "leak", "value": "x", "source": "stdout", "source_file": str(secret_f), "pattern": r"(.{1,40})"},
+        ],
+    }
+    ver = verify_report(
+        report=report, ev=ev, job_id="j1", read_only=False, fuse_mode="off",
+        artifacts_dir=str(art), workspace_dir=str(ws), write_scope=[str(extra)],
+        ssh_hosts=[], launches=[], gq_root=None, remote=False,
+    )
+    by_name = {r["name"]: r for r in ver["numbers_on_source"]}
+    assert by_name["ws_ap"]["status"] == "verified_on_source"
+    assert by_name["ex_ap"]["status"] == "verified_on_source"
+    assert by_name["leak"]["status"] == "unreadable"
+    assert "outside allowed" in by_name["leak"]["reason"]
+    dumped = json.dumps(ver)
+    assert "SECRET_PRIVATE_KEY" not in dumped
+
+
+def test_per_line_regex_consistency_and_jsonl_u2028(tmp_path: Path) -> None:
+    logf = tmp_path / "run.log"
+    logf.write_text("header line\n  loss = 0.42  \nloss=0.19\n", encoding="utf-8")
+    jlf = tmp_path / "rec.jsonl"
+    jlf.write_text('{"msg": "line\u2028break", "val": 3.14}\n{"msg": "ok", "val": 2.71}\n', encoding="utf-8")
+    numbers = [
+        # Both ^...$ patterns match per-line consistently whether or not \s appears
+        {"name": "with_ws", "value": "0.42", "source": "s", "source_file": str(logf), "pattern": r"^\s*loss\s*=\s*([0-9.]+)\s*$"},
+        {"name": "no_ws", "value": "0.19", "source": "s", "source_file": str(logf), "pattern": r"^loss=([0-9.]+)$"},
+        # U+2028 inside JSON string must NOT split the JSONL record
+        {"name": "jl0", "value": "3.14", "source": "s", "source_file": str(jlf), "json_key": "[0].val"},
+        {"name": "jl_last", "value": "2.71", "source": "s", "source_file": str(jlf), "json_key": "last.val"},
+        # Empty placeholders from structured-output models ignored cleanly
+        {"name": "empty_ph", "value": "3.14", "source": "s", "source_file": str(jlf), "json_key": "[0].val", "pattern": "", "csv": {}, "line": 0},
+        {"name": "all_empty", "value": "1", "source": "stdout", "source_file": "", "json_key": "", "pattern": "", "csv": {}},
+        "not-a-dict",  # type: ignore[list-item]
+    ]
+    records, _, flags = ns.recheck_numbers_on_source(numbers, ssh_hosts=[])
+    assert flags == []
+    assert [r["status"] for r in records[:5]] == ["verified_on_source"] * 5
+    assert records[5]["status"] == "not_checked"
+    assert records[6]["status"] == "not_checked"
+
+
+def test_md5_uppercase_and_md5sum_paste_and_audit_ansi_strip(tmp_path: Path) -> None:
+    f = tmp_path / "weights.txt"
+    f.write_text("abc\n", encoding="utf-8")
+    actual = hashlib.md5(f.read_bytes()).hexdigest()
+    ev = _empty_ev(writes=[str(f)])
+    for pasted in [
+        actual.upper(),
+        f"{actual}  {f}",
+        f"{actual.upper()} *{f.name}",
+        f"MD5 ({f.name}) = {actual.upper()}",
+    ]:
+        ver = verify_report(
+            report={"outcome": "success", "summary": "ok", "changes": [{"host": "local", "path": str(f), "what": "e", "md5": pasted}]},
+            ev=ev, job_id="j1", read_only=False, fuse_mode="off",
+            artifacts_dir=str(tmp_path / "art"), ssh_hosts=[], launches=[], gq_root=None, remote=False,
+        )
+        assert ver["ok"] is True, f"failed for pasted format {pasted!r}: {ver}"
+        assert ver["changes_md5"][0]["status"] == "match"
+
+    txt = format_audit({
+        "job_id": "wf_1", "status": "succeeded", "title": "t",
+        "verification": {
+            "ok": True, "flags": [], "checked": {},
+            "changes_md5": [{"host": "bad\x1b[31mhost", "path": "/a", "status": "match\x1b[0m", "actual_md5": actual}],
+        },
+        "numbers": [], "steps": [],
+    })
+    assert "\x1b[" not in txt

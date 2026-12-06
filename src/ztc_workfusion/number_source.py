@@ -6,31 +6,39 @@ path) together with **exactly one** locator:
 
 * ``json_key``: dot/bracket path for ``.json`` (e.g. ``metrics.ap50``, ``rows[3].val``,
   ``metrics["val/ap50"]``) and for ``.jsonl``/``.ndjson`` with a leading ``[N]`` (0-based non-empty
-  record index) or ``last``.
-* ``pattern``: regex with **exactly one** capturing group (first match wins, optional 1-based
-  ``line`` restriction), bounded by length and static ReDoS checks plus POSIX timer guard.
+  record index, split strictly on ``\\n``) or ``last``.
+* ``pattern``: single-line regex with **exactly one** capturing group (searched line-by-line split
+  strictly on ``\\n``, first match wins; optional 1-based ``line`` restriction), validated via
+  CPython's own regex parser AST plus hard subprocess timeout.
 * ``csv``: ``{"row": <0-based data row int | {"col": "<name>", "equals": "<value>"}>, "col": "<name>"}``
   (uses ``\\t`` for ``.tsv`` files, ``,`` otherwise).
 
 Security invariants:
-* Strictly read-only: files are opened read-only only after verifying they are regular files
-  (``S_ISREG``) and within ``MAX_SOURCE_FILE_BYTES`` (20 MiB).
-* Remote reads execute **one** ``ssh -o BatchMode=yes`` call per allowlisted host using a fixed
-  read-only ``python3`` script passed via a temporary file on stdin (avoiding Windows anonymous-pipe
-  deadlocks past 4 KiB). Agent-supplied paths, keys, patterns, and CSV selectors travel strictly as
-  JSON data parsed by ``json.loads`` — never interpolated into shell arguments or Python source code.
+* Strictly read-only: POSIX paths under ``/dev``, ``/proc``, and ``/sys`` (including via symlink) are
+  denied; ``os.stat`` verifies ``S_ISREG`` and size BEFORE ``os.open`` (with ``O_NONBLOCK|O_NOCTTY``),
+  followed by ``os.fstat`` against TOCTOU races and a bounded ``read(max_bytes + 1)``.
+* Local ``source_file`` reads are confined to ``local_allowed_roots`` (workspace, artifacts, local
+  ``write_scope``) when supplied by ``verify_report``, so untrusted agents cannot echo unrelated local
+  files into verification records or flags.
+* Both local and remote extractions execute the SAME pure-ASCII stdlib script in an isolated Python
+  subprocess (``python3 -I -S``, ignoring cwd/``$HOME``, ``PYTHON*``, user site-packages, and
+  ``usercustomize``) inside a Windows ``KillOnCloseJob`` with bounded stdout/stderr reader threads and
+  a per-call random nonce framing streaming JSONL results (so one slow query cannot suppress earlier
+  completed mismatches).
+* Agent-supplied paths, keys, patterns, and CSV selectors travel strictly as ASCII-escaped JSON data
+  parsed by ``json.loads`` — never interpolated into shell arguments or Python source code.
+* Residual remote trust: a compromised remote account controlling ``.bashrc`` or ``PATH`` wrappers
+  around ``python3`` (same trust model as remote ``md5sum``) can still alter command output.
 """
 
 from __future__ import annotations
 
-import csv as _csv
-import io
 import json
 import os
 import re
-import signal
-import stat
+import secrets
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -40,9 +48,15 @@ from typing import Any, Callable, Iterable, Optional
 
 from .process_utils import KillOnCloseJob, kill_process_tree
 
+try:
+    from re import _parser as _re_parser  # type: ignore[attr-defined]
+except ImportError:  # pragma: no cover - Python < 3.11 fallback
+    import sre_parse as _re_parser  # type: ignore[no-redef]
+
 MAX_SOURCE_NUMBERS = 40
 MAX_SOURCE_FILE_BYTES = 20 * 1024 * 1024  # 20 MiB
 REMOTE_SOURCE_TIMEOUT_S = 30.0
+LOCAL_SOURCE_TIMEOUT_S = 15.0
 REMOTE_CONNECT_TIMEOUT_S = 10
 MAX_PATTERN_LEN = 300
 REGEX_TIMEOUT_S = 2.0
@@ -56,44 +70,59 @@ MAX_DISPLAY_LEN = 120
 MAX_REASON_LEN = 180
 MAX_QUANTIFIER_BOUND = 1000
 MAX_OPTIONAL_QUANTIFIERS = 12
-MAX_DOT_WILDCARDS = 2
+MAX_BROAD_WILDCARDS = 2
+MAX_OVERLAP_UNBOUNDED_RUN = 2  # reject >= 3 consecutive overlapping unbounded repeats
+MAX_UNREADABLE_DETAIL_FLAGS = 5
 MAX_REMOTE_STDOUT_BYTES = 1 * 1024 * 1024  # 1 MiB
 MAX_REMOTE_STDERR_BYTES = 16 * 1024  # 16 KiB
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[/\\]")
 _REMOTE_PATH_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*):(/.*|~/.*)$")
 _WIN_RESERVED_NAMES = frozenset(
-    {"con", "prn", "aux", "nul"}
+    {"con", "prn", "aux", "nul", "conin$", "conout$"}
     | {f"com{i}" for i in range(1, 10)}
     | {f"lpt{i}" for i in range(1, 10)}
 )
 _LOCAL_HOST_ALIASES = frozenset({"local", "localhost"})
+_DENIED_POSIX_PREFIXES = ("/dev", "/proc", "/sys")
 
-_NON_FINITE_RE = re.compile(r"^[+-]?(?:[sq]?nan|inf|infinity)%?$", re.IGNORECASE)
-_THOUSANDS_RE = re.compile(r"^[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?$")
-_PLAIN_NUM_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE]([+-]?\d+))?$")
+_NON_FINITE_RE = re.compile(
+    r"^[+-]?(?:"
+    r"(?:[sq]?nan(?:\([0-9a-z_]+\))?)"
+    r"|(?:inf(?:inity)?)"
+    r"|(?:1\.#(?:inf|ind|[sq]?nan))"
+    r"|∞"
+    r")%?$",
+    re.IGNORECASE,
+)
+_THOUSANDS_RE = re.compile(r"^[+-]?[0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]+)?$")
+_PLAIN_NUM_RE = re.compile(r"^[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE]([+-]?[0-9]+))?$")
 _MAX_DECIMAL_EXP = 1000
+_ASCII_ALL = (1 << 128) - 1
 
-_BEGIN_MARKER = "===WF_SRC_BEGIN==="
-_END_MARKER = "===WF_SRC_END==="
-
-# Pure-ASCII bootstrap: reads byte length line `n`, compiles `n` bytes of fixed code, then passes the
-# remaining stdin bytes strictly through `json.loads` as `PAYLOAD`. No single quotes inside so POSIX
-# `ssh host "python3 -c '...'"` works identically across sh/bash/zsh/dash.
+# Pure-ASCII isolated bootstrap: reads byte length line `n`, compiles `n` bytes of fixed code, then
+# passes the remaining stdin bytes strictly through `json.loads` as `PAYLOAD`. No single quotes inside
+# so POSIX `ssh ... "python3 -I -S -c '...'"` works identically across sh/bash/zsh/dash.
 REMOTE_BOOTSTRAP_PY = (
     'import json,sys;b=sys.stdin.buffer;n=int(b.readline());'
     'c=b.read(n);exec(compile(c,"<wf_src>","exec"),'
     '{"PAYLOAD":json.loads(b.read().decode("utf-8"))})'
 )
-REMOTE_SSH_COMMAND = f"python3 -c '{REMOTE_BOOTSTRAP_PY}'"
+REMOTE_SSH_COMMAND = f"python3 -I -S -c '{REMOTE_BOOTSTRAP_PY}'"
 
 RemoteProbeFn = Callable[[str, list[dict[str, Any]], float], tuple[bool, dict[int, dict[str, Any]], Optional[str]]]
 
 
+def _has_surrogate(s: str) -> bool:
+    return bool(_SURROGATE_RE.search(s))
+
+
 def _sanitize_text(raw: Any, limit: int = MAX_REASON_LEN) -> str:
     s = str(raw or "")
+    s = _SURROGATE_RE.sub("?", s)
     s = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", " ", s)
     s = _CTRL_RE.sub(" ", s)
     s = " ".join(s.split())
@@ -102,30 +131,228 @@ def _sanitize_text(raw: Any, limit: int = MAX_REASON_LEN) -> str:
     return s
 
 
-# -------------------------------------------------------------------------------------- regex validation
+# -------------------------------------------------------------------------------------- AST regex validation
 
-class _RegexTimeoutError(Exception):
-    pass
+_REPEAT_OPS = frozenset(
+    op for name in ("MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT")
+    if (op := getattr(_re_parser, name, None)) is not None
+)
+_MAXREPEAT = getattr(_re_parser, "MAXREPEAT", (1 << 32) - 1)
 
 
-def _parse_brace_quantifier(pattern: str, pos: int) -> Optional[tuple[int, int, Optional[int]]]:
-    """Parse `{m}`, `{m,}`, or `{m,n}` starting at `pos`. Returns `(end_pos, min_r, max_r)` or None."""
-    m = re.match(r"\{(\d+)(?:,(\d*))?\}", pattern[pos:])
-    if not m:
-        return None
-    min_r = int(m.group(1))
-    g2 = m.group(2)
-    if g2 is None:
-        max_r: Optional[int] = min_r
-    elif g2 == "":
-        max_r = None
-    else:
-        max_r = int(g2)
-    return pos + m.end(), min_r, max_r
+def _cat_mask(cat: Any) -> int:
+    name = str(cat)
+    m = 0
+    if name == "CATEGORY_DIGIT":
+        for c in range(ord("0"), ord("9") + 1):
+            m |= 1 << c
+        return m
+    if name == "CATEGORY_NOT_DIGIT":
+        return _ASCII_ALL ^ _cat_mask("CATEGORY_DIGIT")
+    if name == "CATEGORY_SPACE":
+        for c in (9, 10, 11, 12, 13, 32):
+            m |= 1 << c
+        return m
+    if name == "CATEGORY_NOT_SPACE":
+        return _ASCII_ALL ^ _cat_mask("CATEGORY_SPACE")
+    if name == "CATEGORY_WORD":
+        for c in range(128):
+            ch = chr(c)
+            if ch.isalnum() or ch == "_":
+                m |= 1 << c
+        return m
+    if name == "CATEGORY_NOT_WORD":
+        return _ASCII_ALL ^ _cat_mask("CATEGORY_WORD")
+    return _ASCII_ALL
+
+
+def _in_mask_and_broad(items: Any) -> tuple[int, bool]:
+    neg = False
+    m = 0
+    cats: set[str] = set()
+    for op, av in items:
+        on = str(op)
+        if on == "NEGATE":
+            neg = True
+        elif on == "LITERAL":
+            if 0 <= av < 128:
+                m |= 1 << av
+            else:
+                m |= _ASCII_ALL
+        elif on == "RANGE":
+            lo, hi = av
+            if hi < 128:
+                for c in range(max(0, lo), hi + 1):
+                    m |= 1 << c
+            else:
+                m = _ASCII_ALL
+        elif on == "CATEGORY":
+            cats.add(str(av))
+            m |= _cat_mask(av)
+        else:
+            m = _ASCII_ALL
+    if neg:
+        m = _ASCII_ALL ^ m
+    has_comp = (
+        ("CATEGORY_SPACE" in cats and "CATEGORY_NOT_SPACE" in cats)
+        or ("CATEGORY_DIGIT" in cats and "CATEGORY_NOT_DIGIT" in cats)
+        or ("CATEGORY_WORD" in cats and "CATEGORY_NOT_WORD" in cats)
+    )
+    return (m or _ASCII_ALL), (neg or has_comp)
+
+
+def _sub_ascii_mask(sub: Any) -> tuple[int, bool]:
+    items = list(sub)
+    if len(items) != 1:
+        return _ASCII_ALL, False
+    op, av = items[0]
+    on = str(op)
+    if on == "ANY":
+        return _ASCII_ALL, True
+    if on == "LITERAL":
+        return ((1 << av) if 0 <= av < 128 else _ASCII_ALL), False
+    if on == "NOT_LITERAL":
+        return ((_ASCII_ALL ^ (1 << av)) if 0 <= av < 128 else _ASCII_ALL), True
+    if on == "IN":
+        return _in_mask_and_broad(av)
+    if on == "SUBPATTERN":
+        return _sub_ascii_mask(av[3])
+    return _ASCII_ALL, False
+
+
+def _inspect_ast(nodes: Any, *, depth: int, state: dict[str, int]) -> tuple[bool, bool, bool, Optional[str]]:
+    """Walk `re._parser` AST.
+
+    Returns ``(has_var_repeat, has_branch, has_group_multi, error_or_none)``.
+    """
+    if depth > 32:
+        return False, False, False, "pattern nesting too deep"
+    has_var = False
+    has_branch = False
+    has_group_multi = False
+    prev_unb_mask = 0
+    overlap_run = 0
+
+    for op, av in nodes:
+        on = str(op)
+        if on in ("GROUPREF", "GROUPREF_EXISTS", "GROUPREF_IGNORE"):
+            return False, False, False, "pattern disallows backreferences and conditionals"
+        if on == "LITERAL" and av in (10, 13):
+            return False, False, False, "pattern matches single lines; \\n/\\r not supported"
+        if op in _REPEAT_OPS:
+            min_r, max_r, sub = av
+            unbounded = max_r == _MAXREPEAT
+            if min_r > MAX_QUANTIFIER_BOUND or (not unbounded and max_r > MAX_QUANTIFIER_BOUND):
+                return False, False, False, f"pattern quantifier bound exceeds {MAX_QUANTIFIER_BOUND}"
+            iv, ib, ig, err = _inspect_ast(sub, depth=depth + 1, state=state)
+            if err is not None:
+                return False, False, False, err
+            is_variable = unbounded or max_r != min_r
+            is_multi = unbounded or max_r > 1
+            if min_r == 0 and max_r == 1:
+                state["opt"] += 1
+                if state["opt"] > MAX_OPTIONAL_QUANTIFIERS:
+                    return False, False, False, "pattern has too many optional quantifiers (ReDoS guard)"
+            sub_items = list(sub)
+            is_group_like = len(sub_items) != 1 or str(sub_items[0][0]) in (
+                "SUBPATTERN", "BRANCH", "ASSERT", "ASSERT_NOT", "ATOMIC_GROUP",
+            ) or sub_items[0][0] in _REPEAT_OPS
+            direct_nested_repeat = len(sub_items) == 1 and sub_items[0][0] in _REPEAT_OPS
+            if is_multi and (iv or ib or ig or direct_nested_repeat):
+                return False, False, False, "pattern rejected: nested quantifier or repeated alternation (ReDoS guard)"
+            if is_multi and any(
+                it[0] in _REPEAT_OPS and (it[1][1] == _MAXREPEAT or it[1][1] > 16)
+                for it in sub_items
+            ):
+                return False, False, False, "pattern rejected: large nested repetition (ReDoS guard)"
+            if unbounded:
+                mask, is_broad = _sub_ascii_mask(sub)
+                if is_broad:
+                    state["broad"] += 1
+                    if state["broad"] > MAX_BROAD_WILDCARDS:
+                        return False, False, False, "pattern has too many unbounded broad wildcards (ReDoS guard)"
+                if prev_unb_mask and (prev_unb_mask & mask):
+                    overlap_run += 1
+                    if overlap_run > MAX_OVERLAP_UNBOUNDED_RUN:
+                        return False, False, False, "pattern has stacked overlapping unbounded quantifiers (ReDoS guard)"
+                    prev_unb_mask = prev_unb_mask | mask
+                else:
+                    overlap_run = 1
+                    prev_unb_mask = mask
+            else:
+                prev_unb_mask = 0
+                overlap_run = 0
+            if is_variable or iv:
+                has_var = True
+            if ib:
+                has_branch = True
+            if (is_multi and is_group_like) or ig:
+                has_group_multi = True
+        elif on == "SUBPATTERN":
+            sub_nodes = av[3]
+            add_flags = av[1]
+            if add_flags & re.VERBOSE:
+                return False, False, False, "pattern disallows verbose flag (?x)"
+            if add_flags & re.LOCALE:
+                return False, False, False, "pattern disallows locale flag (?L)"
+            if add_flags & re.DOTALL:
+                return False, False, False, "pattern matches single lines; (?s) not supported"
+            iv, ib, ig, err = _inspect_ast(sub_nodes, depth=depth + 1, state=state)
+            if err is not None:
+                return False, False, False, err
+            has_var = has_var or iv
+            has_branch = has_branch or ib
+            has_group_multi = has_group_multi or ig
+            sub_list = list(sub_nodes)
+            if len(sub_list) == 1 and sub_list[0][0] in _REPEAT_OPS and sub_list[0][1][1] == _MAXREPEAT:
+                mask, _ = _sub_ascii_mask(sub_list[0][1][2])
+                if prev_unb_mask and (prev_unb_mask & mask):
+                    overlap_run += 1
+                    if overlap_run > MAX_OVERLAP_UNBOUNDED_RUN:
+                        return False, False, False, "pattern has stacked overlapping unbounded quantifiers (ReDoS guard)"
+                    prev_unb_mask = prev_unb_mask | mask
+                else:
+                    overlap_run = 1
+                    prev_unb_mask = mask
+            else:
+                prev_unb_mask = 0
+                overlap_run = 0
+        elif on == "BRANCH":
+            has_branch = True
+            prev_unb_mask = 0
+            overlap_run = 0
+            for br in av[1]:
+                iv, _, ig, err = _inspect_ast(br, depth=depth + 1, state=state)
+                if err is not None:
+                    return False, False, False, err
+                has_var = has_var or iv
+                has_group_multi = has_group_multi or ig
+        elif on in ("ASSERT", "ASSERT_NOT"):
+            prev_unb_mask = 0
+            overlap_run = 0
+            iv, ib, ig, err = _inspect_ast(av[1], depth=depth + 1, state=state)
+            if err is not None:
+                return False, False, False, err
+            has_var = has_var or iv
+            has_branch = has_branch or ib
+            has_group_multi = has_group_multi or ig
+        elif on == "ATOMIC_GROUP":
+            prev_unb_mask = 0
+            overlap_run = 0
+            iv, ib, ig, err = _inspect_ast(av, depth=depth + 1, state=state)
+            if err is not None:
+                return False, False, False, err
+            has_var = has_var or iv
+            has_branch = has_branch or ib
+            has_group_multi = has_group_multi or ig
+        else:
+            prev_unb_mask = 0
+            overlap_run = 0
+    return has_var, has_branch, has_group_multi, None
 
 
 def validate_regex_pattern(pattern: Any) -> tuple[Optional[re.Pattern[str]], Optional[str]]:
-    """Validate an agent-supplied regex pattern for safety (ReDoS guard) and capture-group count.
+    """Validate an agent-supplied regex pattern using CPython's own regex parser AST.
 
     Returns ``(compiled, None)`` when valid, or ``(None, reason)`` when rejected.
     """
@@ -133,282 +360,39 @@ def validate_regex_pattern(pattern: Any) -> tuple[Optional[re.Pattern[str]], Opt
         return None, "pattern must be a non-empty string"
     if len(pattern) > MAX_PATTERN_LEN:
         return None, f"pattern exceeds max length ({len(pattern)} > {MAX_PATTERN_LEN})"
-    if "\x00" in pattern:
-        return None, "pattern contains NUL byte"
+    if _has_surrogate(pattern):
+        return None, "pattern contains invalid Unicode surrogate"
+    if _CTRL_RE.search(pattern):
+        return None, "pattern must not contain control characters or raw newlines"
+    if "(?#" in pattern:
+        return None, "pattern disallows inline (?#...) comments"
 
-    # Frame tracks state for each open `(` group (plus frame 0 for top-level):
-    # [has_var_quant, has_alt, has_multi_repeat, is_lookaround]
-    frames: list[list[bool]] = [[False, False, False, False]]
-    last_atom: str = "none"  # "none" | "simple" | "dot" | "group"
-    last_group_flags: tuple[bool, bool, bool] = (False, False, False)
-    optional_count = 0
-    dot_wildcards = 0
-    has_dotall = False
+    try:
+        parsed = _re_parser.parse(pattern)
+    except (re.error, OverflowError, ValueError, RecursionError) as exc:
+        return None, f"invalid regex: {_sanitize_text(exc, 120)}"
 
-    i = 0
-    n = len(pattern)
-    in_class = False
-    class_start = -1
+    flags = parsed.state.flags
+    if flags & re.VERBOSE:
+        return None, "pattern disallows verbose flag (?x)"
+    if flags & re.LOCALE:
+        return None, "pattern disallows locale flag (?L)"
+    if flags & re.DOTALL:
+        return None, "pattern matches single lines; (?s) not supported"
 
-    while i < n:
-        ch = pattern[i]
-        if in_class:
-            if ch == "\\":
-                i += 2
-                continue
-            if ch == "]" and i > class_start:
-                cls_body = pattern[class_start:i]
-                is_broad = (
-                    ("\\s" in cls_body and "\\S" in cls_body)
-                    or ("\\d" in cls_body and "\\D" in cls_body)
-                    or ("\\w" in cls_body and "\\W" in cls_body)
-                )
-                in_class = False
-                last_atom = "dot" if is_broad else "simple"
-            i += 1
-            continue
-
-        if ch == "\\":
-            if i + 1 >= n:
-                return None, "invalid regex: trailing backslash"
-            nxt = pattern[i + 1]
-            if nxt.isdigit() and nxt != "0":
-                return None, "pattern disallows backreferences"
-            if nxt in ("x", "u", "U", "N"):
-                # Advance past standard escape prefix; re.compile validates exact syntax.
-                step = {"x": 4, "u": 6, "U": 10}.get(nxt, 2)
-                if nxt == "N" and i + 2 < n and pattern[i + 2] == "{":
-                    end_brace = pattern.find("}", i + 3)
-                    step = (end_brace - i + 1) if end_brace > 0 else 2
-                i += step
-            else:
-                i += 2
-            last_atom = "simple"
-            continue
-
-        if ch == "[":
-            in_class = True
-            class_start = i + 1
-            if class_start < n and pattern[class_start] == "^":
-                class_start += 1
-            i += 1
-            continue
-
-        if ch == "(":
-            is_lookaround = False
-            if i + 1 < n and pattern[i + 1] == "?":
-                if i + 2 >= n:
-                    return None, "invalid regex: incomplete group"
-                c2 = pattern[i + 2]
-                if c2 == "#":
-                    end_c = pattern.find(")", i + 3)
-                    if end_c < 0:
-                        return None, "invalid regex: unclosed comment group"
-                    i = end_c + 1
-                    continue
-                if c2 == "(":
-                    return None, "pattern disallows conditional groups"
-                if c2 == "P":
-                    if i + 3 < n and pattern[i + 3] == "=":
-                        return None, "pattern disallows backreferences"
-                    if i + 3 < n and pattern[i + 3] == "<":
-                        end_nm = pattern.find(">", i + 4)
-                        if end_nm < 0:
-                            return None, "invalid regex: unclosed named group"
-                        i = end_nm + 1
-                    else:
-                        return None, "invalid regex: malformed (?P...) group"
-                elif c2 == ":":
-                    i += 3
-                elif c2 in ("=", "!"):
-                    is_lookaround = True
-                    i += 3
-                elif c2 == "<" and i + 3 < n and pattern[i + 3] in ("=", "!"):
-                    is_lookaround = True
-                    i += 4
-                elif c2 in ("a", "i", "L", "m", "s", "u", "x", "-"):
-                    m_fl = re.match(r"\(\?([aiLmsux]*(?:-[imsx]+)?)([:)])", pattern[i:])
-                    if not m_fl:
-                        return None, "invalid regex: unsupported inline flags"
-                    fl = m_fl.group(1)
-                    if "L" in fl:
-                        return None, "pattern disallows locale flag (?L)"
-                    plus_fl = fl.split("-", 1)[0]
-                    if "s" in plus_fl:
-                        has_dotall = True
-                    if m_fl.group(2) == ")":
-                        i += m_fl.end()
-                        continue
-                    i += m_fl.end()
-                else:
-                    return None, "invalid regex: unsupported group extension"
-            else:
-                i += 1
-            if len(frames) > 32:
-                return None, "pattern nesting too deep"
-            frames.append([False, False, False, is_lookaround])
-            last_atom = "none"
-            continue
-
-        if ch == ")":
-            if len(frames) <= 1:
-                return None, "invalid regex: unmatched ')'"
-            g_var, g_alt, g_multi, _ = frames.pop()
-            # Propagate inner properties upward to enclosing group so `((a|aa))+` is caught.
-            parent = frames[-1]
-            parent[0] = parent[0] or g_var
-            parent[1] = parent[1] or g_alt
-            parent[2] = parent[2] or g_multi
-            last_group_flags = (g_var, g_alt, g_multi)
-            last_atom = "group"
-            i += 1
-            continue
-
-        if ch == "|":
-            frames[-1][1] = True
-            last_atom = "none"
-            i += 1
-            continue
-
-        if ch in ("*", "+", "?") or (ch == "{" and _parse_brace_quantifier(pattern, i) is not None):
-            if ch == "*":
-                min_r, max_r, end_q = 0, None, i + 1
-            elif ch == "+":
-                min_r, max_r, end_q = 1, None, i + 1
-            elif ch == "?":
-                min_r, max_r, end_q = 0, 1, i + 1
-            else:
-                parsed = _parse_brace_quantifier(pattern, i)
-                assert parsed is not None
-                end_q, min_r, max_r = parsed
-                if min_r > MAX_QUANTIFIER_BOUND or (max_r is not None and max_r > MAX_QUANTIFIER_BOUND):
-                    return None, f"pattern quantifier bound exceeds {MAX_QUANTIFIER_BOUND}"
-                if max_r is not None and max_r < min_r:
-                    return None, "invalid regex: min repeat greater than max repeat"
-
-            # Consume optional lazy `?` or possessive `+` modifier (Python 3.11+ supports possessive).
-            if end_q < n and pattern[end_q] in ("?", "+"):
-                end_q += 1
-
-            is_variable = max_r is None or max_r != min_r
-            is_multi = max_r is None or max_r > 1
-            if is_variable and max_r == 1 and min_r == 0:
-                optional_count += 1
-                if optional_count > MAX_OPTIONAL_QUANTIFIERS:
-                    return None, "pattern has too many optional quantifiers (ReDoS guard)"
-
-            if last_atom == "dot" and max_r is None:
-                dot_wildcards += 1
-                if dot_wildcards > MAX_DOT_WILDCARDS or (has_dotall and dot_wildcards > 1):
-                    return None, "pattern has too many unbounded dot wildcards (ReDoS guard)"
-
-            if last_atom == "group" and is_multi:
-                g_var, g_alt, g_multi = last_group_flags
-                if g_var or g_alt or g_multi:
-                    return None, "pattern rejected: nested quantifier or repeated alternation (ReDoS guard)"
-
-            if is_variable:
-                frames[-1][0] = True
-            if is_multi and last_atom == "group":
-                frames[-1][2] = True
-            last_atom = "none"
-            i = end_q
-            continue
-
-        if ch == ".":
-            last_atom = "dot"
-        elif ch in ("^", "$"):
-            last_atom = "none"
-        else:
-            last_atom = "simple"
-        i += 1
-
-    if in_class:
-        return None, "invalid regex: unclosed character class"
-    if len(frames) != 1:
-        return None, "invalid regex: unclosed group"
+    state = {"opt": 0, "broad": 0}
+    _, _, _, err = _inspect_ast(parsed, depth=0, state=state)
+    if err is not None:
+        return None, err
 
     try:
         compiled = re.compile(pattern)
-    except re.error as exc:
+    except (re.error, OverflowError, ValueError, RecursionError) as exc:
         return None, f"invalid regex: {_sanitize_text(exc, 120)}"
 
     if compiled.groups != 1:
         return None, f"pattern must have exactly 1 capturing group, found {compiled.groups}"
     return compiled, None
-
-
-def _can_scan_line_by_line(pattern: str, flags: int) -> bool:
-    if flags & re.DOTALL:
-        return False
-    for tok in ("\\n", "\\r", "\\s", "\\Z", "\\A", "[^"):
-        if tok in pattern:
-            return False
-    return True
-
-
-def _search_regex_with_timeout(
-    compiled: re.Pattern[str], text: str, *, line_num: Optional[int], timeout_s: float = REGEX_TIMEOUT_S
-) -> tuple[bool, Optional[str], Optional[str]]:
-    """Return `(matched, group1_or_none, error_or_none)`."""
-    if line_num is not None:
-        lines = text.splitlines()
-        if line_num < 1 or line_num > len(lines):
-            return False, None, f"line {line_num} out of range (file has {len(lines)} lines)"
-        target = lines[line_num - 1]
-        scan_lines = False
-    else:
-        target = text
-        scan_lines = _can_scan_line_by_line(compiled.pattern, compiled.flags)
-
-    use_alarm = (
-        hasattr(signal, "SIGALRM")
-        and hasattr(signal, "setitimer")
-        and threading.current_thread() is threading.main_thread()
-        and timeout_s > 0
-    )
-    prev_handler = None
-    prev_timer = (0.0, 0.0)
-
-    def _on_alarm(_signum: int, _frame: Any) -> None:
-        raise _RegexTimeoutError()
-
-    try:
-        if use_alarm:
-            prev_handler = signal.signal(signal.SIGALRM, _on_alarm)
-            prev_timer = signal.setitimer(signal.ITIMER_REAL, float(timeout_s))
-        if scan_lines:
-            deadline = time.monotonic() + float(timeout_s)
-            for idx, ln in enumerate(target.splitlines()):
-                if (idx & 1023) == 1023 and time.monotonic() > deadline:
-                    return False, None, f"regex search timed out after {timeout_s:.1f}s"
-                m = compiled.search(ln)
-                if m is not None:
-                    val = m.group(1)
-                    if val is None:
-                        return False, None, "regex capture group did not participate in match"
-                    if len(val) > MAX_EXTRACTED_VALUE_LEN:
-                        return False, None, f"matched value too long (>{MAX_EXTRACTED_VALUE_LEN} chars)"
-                    return True, val, None
-            return False, None, "pattern did not match"
-        m = compiled.search(target)
-        if m is None:
-            return False, None, "pattern did not match"
-        val = m.group(1)
-        if val is None:
-            return False, None, "regex capture group did not participate in match"
-        if len(val) > MAX_EXTRACTED_VALUE_LEN:
-            return False, None, f"matched value too long (>{MAX_EXTRACTED_VALUE_LEN} chars)"
-        return True, val, None
-    except _RegexTimeoutError:
-        return False, None, f"regex search timed out after {timeout_s:.1f}s"
-    finally:
-        if use_alarm:
-            signal.setitimer(signal.ITIMER_REAL, 0.0)
-            if prev_handler is not None:
-                signal.signal(signal.SIGALRM, prev_handler)
-            if prev_timer[0] > 0.0 or prev_timer[1] > 0.0:
-                signal.setitimer(signal.ITIMER_REAL, prev_timer[0], prev_timer[1])
 
 
 # -------------------------------------------------------------------------------------- json_key parser
@@ -428,6 +412,8 @@ def parse_json_key_path(key: Any, *, is_jsonl: bool = False) -> tuple[Optional[l
     """
     if not isinstance(key, str):
         return None, "json_key must be a string"
+    if _has_surrogate(key):
+        return None, "json_key contains invalid Unicode surrogate"
     s = key.strip()
     if not s:
         return None, "json_key must be non-empty"
@@ -487,10 +473,12 @@ def parse_json_key_path(key: Any, *, is_jsonl: bool = False) -> tuple[Optional[l
                 raw_idx = s[i:end].strip()
                 if not raw_idx:
                     return None, "json_key has empty '[]'"
-                if raw_idx.startswith("-") and raw_idx[1:].isdigit():
+                if raw_idx.startswith("-") and raw_idx[1:].isascii() and raw_idx[1:].isdecimal():
                     return None, "negative array index not supported in json_key (use 'last' for jsonl)"
-                if not raw_idx.isdigit():
+                if not (raw_idx.isascii() and raw_idx.isdecimal()):
                     return None, f"invalid bracket index {raw_idx!r} in json_key"
+                if len(raw_idx) > 9:
+                    return None, "bracket index too large in json_key"
                 steps.append(("idx", int(raw_idx)))
                 i = end + 1
             expect_segment = False
@@ -502,8 +490,7 @@ def parse_json_key_path(key: Any, *, is_jsonl: bool = False) -> tuple[Optional[l
                 i += 1
             if i == start:
                 return None, f"invalid json_key character near position {i}"
-            seg = s[start:i]
-            steps.append(("key", seg))
+            steps.append(("key", s[start:i]))
             expect_segment = False
 
         if len(steps) > MAX_JSON_KEY_STEPS:
@@ -523,35 +510,6 @@ def parse_json_key_path(key: Any, *, is_jsonl: bool = False) -> tuple[Optional[l
     return steps, None
 
 
-def _walk_json_steps(obj: Any, steps: list[JsonStep]) -> tuple[bool, Optional[str], Optional[str]]:
-    cur = obj
-    for kind, arg in steps:
-        if kind == "key":
-            if not isinstance(cur, dict):
-                return False, None, f"expected JSON object before key {arg!r}"
-            if arg not in cur:
-                return False, None, f"missing JSON key {arg!r}"
-            cur = cur[arg]
-        elif kind == "idx":
-            if not isinstance(cur, list):
-                return False, None, f"expected JSON array before [{arg}]"
-            if arg < 0 or arg >= len(cur):
-                return False, None, f"JSON index [{arg}] out of range (len={len(cur)})"
-            cur = cur[arg]
-        else:
-            return False, None, f"invalid JSON step {kind!r}"
-    if cur is None:
-        return False, None, "JSON value is null"
-    if isinstance(cur, bool):
-        return False, None, "JSON value is boolean (not a number)"
-    if isinstance(cur, (dict, list)):
-        return False, None, f"JSON path resolved to {type(cur).__name__}, not a scalar"
-    s = str(cur)
-    if len(s) > MAX_EXTRACTED_VALUE_LEN:
-        return False, None, f"JSON scalar too long (>{MAX_EXTRACTED_VALUE_LEN} chars)"
-    return True, s, None
-
-
 # -------------------------------------------------------------------------------------- numeric comparison
 
 @dataclass(frozen=True)
@@ -559,19 +517,17 @@ class _ParsedNum:
     value: Decimal
     is_int: bool
     quant_exp: int
-    has_percent: bool
 
 
 def _parse_numeric(raw: str) -> Optional[_ParsedNum]:
     s = raw.strip()
-    if not s or len(s) > 120 or "_" in s:
+    if not s or len(s) > 120 or "_" in s or not s.isascii():
         return None
-    has_percent = False
     if s.endswith("%"):
-        has_percent = True
         s = s[:-1].strip()
         if not s or s.endswith("%"):
             return None
+    has_exp = False
     if "," in s:
         if not _THOUSANDS_RE.match(s):
             return None
@@ -584,6 +540,7 @@ def _parse_numeric(raw: str) -> Optional[_ParsedNum]:
             return None
         clean = s
         if m.group(1) is not None:
+            has_exp = True
             try:
                 sci_exp = int(m.group(1))
             except ValueError:
@@ -602,9 +559,13 @@ def _parse_numeric(raw: str) -> Optional[_ParsedNum]:
     if not val.is_finite():
         return None
 
-    has_dot = "." in mantissa
-    frac_digits = len(mantissa.split(".", 1)[1]) if has_dot else 0
-    if not has_dot and sci_exp >= 0:
+    unsigned_mant = mantissa.lstrip("+-")
+    has_dot = "." in unsigned_mant
+    frac_digits = len(unsigned_mant.split(".", 1)[1]) if has_dot else 0
+    # Unnormalized scientific notation (`0.0e3`, `0.1e1`, `.5e2`) requires exact equality so it
+    # cannot widen the rounding window (e.g. `0.0e3` matching `37` or `0.1e1` matching `0.8734`).
+    unnormalized_sci = has_exp and (val == 0 or not unsigned_mant or unsigned_mant[0] not in "123456789")
+    if unnormalized_sci or (not has_dot and sci_exp >= 0):
         is_int = True
         quant_exp = 0
     else:
@@ -612,7 +573,7 @@ def _parse_numeric(raw: str) -> Optional[_ParsedNum]:
         quant_exp = sci_exp - frac_digits
         if abs(quant_exp) > _MAX_DECIMAL_EXP:
             return None
-    return _ParsedNum(value=val, is_int=is_int, quant_exp=quant_exp, has_percent=has_percent)
+    return _ParsedNum(value=val, is_int=is_int, quant_exp=quant_exp)
 
 
 def _matches_reported_precision(src_val: Decimal, rep: _ParsedNum) -> bool:
@@ -635,10 +596,11 @@ def _matches_reported_precision(src_val: Decimal, rep: _ParsedNum) -> bool:
 
 
 def _non_finite_kind(s: str) -> Optional[str]:
-    low = s.strip().rstrip("%").strip().lower()
-    if not _NON_FINITE_RE.match(s.strip()):
+    st = s.strip()
+    if not _NON_FINITE_RE.match(st):
         return None
-    if "nan" in low:
+    low = st.rstrip("%").strip().lower()
+    if "nan" in low or "#ind" in low:
         return "nan"
     if low.startswith("-"):
         return "-inf"
@@ -658,12 +620,14 @@ def compare_number_values(reported: Any, source_raw: Any) -> tuple[str, str]:
 
     rep_s = str(reported).strip()
     src_s = str(source_raw).strip()
+    if _has_surrogate(rep_s) or _has_surrogate(src_s):
+        return "unreadable", "value contains invalid Unicode surrogate"
     if not rep_s:
         return "unreadable", "empty reported value"
     if not src_s:
         return "unreadable", "empty source value"
 
-    # NaN / Inf are NEVER marked verified_on_source (even on identical spelling).
+    # NaN / Inf (including MSVC 1.#INF, -nan(ind), ∞) are NEVER marked verified_on_source.
     rep_nf = _non_finite_kind(rep_s)
     src_nf = _non_finite_kind(src_s)
     if rep_nf is not None or src_nf is not None:
@@ -701,8 +665,12 @@ def _has_dotdot(path: str) -> bool:
     return any(seg == ".." for seg in re.split(r"[/\\]", path))
 
 
+def _is_denied_posix_path(path: str) -> bool:
+    norm = path.rstrip("/") or "/"
+    return any(norm == p or norm.startswith(p + "/") for p in _DENIED_POSIX_PREFIXES)
+
+
 def _is_unsafe_win_path(path: str) -> bool:
-    # Reject ADS streams after drive prefix (`C:\foo:bar`) and reserved DOS device names.
     rest = path[2:]
     if ":" in rest:
         return True
@@ -715,12 +683,31 @@ def _is_unsafe_win_path(path: str) -> bool:
     return False
 
 
+def _under_local_roots(path: str, allowed_roots: list[str]) -> bool:
+    try:
+        real_target = os.path.normcase(os.path.realpath(path))
+    except (OSError, ValueError):
+        return False
+    for root in allowed_roots:
+        if not root:
+            continue
+        try:
+            real_root = os.path.normcase(os.path.realpath(root))
+        except (OSError, ValueError):
+            continue
+        if real_target == real_root or real_target.startswith(real_root.rstrip("\\/") + os.sep):
+            return True
+    return False
+
+
 def _parse_source_file(
     raw: Any, ssh_hosts: list[str]
 ) -> tuple[Optional[str], Optional[str], Optional[str]]:
     """Parse ``source_file`` into ``(where, path, error)`` where ``where`` is ``'local'`` or a canonical host."""
     if not isinstance(raw, str):
         return None, None, "source_file must be a string"
+    if _has_surrogate(raw):
+        return None, None, "source_file contains invalid Unicode surrogate"
     s = raw.strip()
     if not s:
         return None, None, "source_file is empty"
@@ -731,7 +718,6 @@ def _parse_source_file(
     if s.startswith(("\\\\", "//")):
         return None, None, "UNC and double-slash paths are not allowed"
 
-    # Windows absolute drive path (`C:/...` or `C:\...`)
     if _WIN_DRIVE_RE.match(s):
         if _has_dotdot(s):
             return None, None, "source_file must not contain '..' segments"
@@ -739,14 +725,12 @@ def _parse_source_file(
             return None, None, "source_file targets a disallowed Windows device or stream"
         return "local", s, None
 
-    # Optional `local:<win-drive>` prefix
     if s.lower().startswith("local:") and _WIN_DRIVE_RE.match(s[6:]):
         sub = s[6:]
         if _has_dotdot(sub) or _is_unsafe_win_path(sub):
             return None, None, "unsafe local Windows source_file"
         return "local", sub, None
 
-    # `<host>:/abs/path` or `<host>:~/path`
     m = _REMOTE_PATH_RE.match(s)
     if m:
         host_raw, rpath = m.group(1), m.group(2)
@@ -754,6 +738,8 @@ def _parse_source_file(
             return None, None, "double-slash remote path is not allowed"
         if _has_dotdot(rpath):
             return None, None, "source_file must not contain '..' segments"
+        if _is_denied_posix_path(rpath):
+            return None, None, "disallowed virtual/device path"
         if host_raw.lower() in _LOCAL_HOST_ALIASES:
             if os.name != "nt" and rpath.startswith("/"):
                 return "local", rpath, None
@@ -766,10 +752,11 @@ def _parse_source_file(
             return None, None, f"host '{host_raw}' is not in job ssh_hosts"
         return canon, rpath, None
 
-    # Bare POSIX absolute path
     if s.startswith("/"):
         if _has_dotdot(s):
             return None, None, "source_file must not contain '..' segments"
+        if _is_denied_posix_path(s):
+            return None, None, "disallowed virtual/device path"
         if os.name != "nt":
             return "local", s, None
         return None, None, "remote paths must include '<host>:/abs/path' (or use a local absolute path)"
@@ -786,7 +773,13 @@ def _validate_csv_spec(spec: Any) -> tuple[Optional[dict[str, Any]], Optional[st
     if "row" not in spec or "col" not in spec:
         return None, "csv locator requires both 'row' and 'col'", "csv"
     col = spec["col"]
-    if not isinstance(col, str) or not col or len(col) > MAX_CSV_COL_LEN or _CTRL_RE.search(col):
+    if (
+        not isinstance(col, str)
+        or not col
+        or len(col) > MAX_CSV_COL_LEN
+        or _CTRL_RE.search(col)
+        or _has_surrogate(col)
+    ):
         return None, "csv.col must be a non-empty string without control characters", "csv"
     row = spec["row"]
     if isinstance(row, int) and not isinstance(row, bool):
@@ -799,216 +792,29 @@ def _validate_csv_spec(spec: Any) -> tuple[Optional[dict[str, Any]], Optional[st
             return None, "csv.row object must have exact keys 'col' and 'equals'", "csv"
         mcol = row["col"]
         meq = row["equals"]
-        if not isinstance(mcol, str) or not mcol or len(mcol) > MAX_CSV_COL_LEN or _CTRL_RE.search(mcol):
+        if (
+            not isinstance(mcol, str)
+            or not mcol
+            or len(mcol) > MAX_CSV_COL_LEN
+            or _CTRL_RE.search(mcol)
+            or _has_surrogate(mcol)
+        ):
             return None, "csv.row.col must be a non-empty string without control characters", "csv"
         if meq is None or isinstance(meq, (bool, dict, list)):
             return None, "csv.row.equals must be a string or number", "csv"
         meq_s = str(meq)
-        if len(meq_s) > MAX_CSV_COL_LEN or "\x00" in meq_s:
+        if len(meq_s) > MAX_CSV_COL_LEN or "\x00" in meq_s or _has_surrogate(meq_s):
             return None, "csv.row.equals is invalid or too long", "csv"
         norm = {"row": {"col": mcol, "equals": meq_s}, "col": col}
         return norm, None, f"csv:{mcol}={meq_s[:30]},col={col}"
     return None, "csv.row must be a 0-based integer or {'col': ..., 'equals': ...}", "csv"
 
 
-# -------------------------------------------------------------------------------------- local extraction
+# -------------------------------------------------------------------------------------- unified extractor script
 
-def _read_regular_file_bounded(path: str, max_bytes: int = MAX_SOURCE_FILE_BYTES) -> tuple[Optional[bytes], Optional[str]]:
-    """Open a regular file read-only and read at most ``max_bytes`` bytes without hanging on FIFOs."""
-    if os.name != "nt":
-        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
-        try:
-            fd = os.open(path, flags)
-        except FileNotFoundError:
-            return None, "file not found"
-        except PermissionError:
-            return None, "permission denied"
-        except OSError as exc:
-            return None, f"open failed: {_sanitize_text(exc, 100)}"
-        try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                return None, "not a regular file"
-            if st.st_size > max_bytes:
-                return None, f"file exceeds {max_bytes // (1024 * 1024)} MB limit ({st.st_size} bytes)"
-            with os.fdopen(fd, "rb") as fh:
-                fd = -1
-                data = fh.read(max_bytes + 1)
-        except OSError as exc:
-            return None, f"read failed: {_sanitize_text(exc, 100)}"
-        finally:
-            if fd >= 0:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-    else:
-        try:
-            st = os.stat(path)
-        except FileNotFoundError:
-            return None, "file not found"
-        except PermissionError:
-            return None, "permission denied"
-        except OSError as exc:
-            return None, f"stat failed: {_sanitize_text(exc, 100)}"
-        if not stat.S_ISREG(st.st_mode):
-            return None, "not a regular file"
-        if st.st_size > max_bytes:
-            return None, f"file exceeds {max_bytes // (1024 * 1024)} MB limit ({st.st_size} bytes)"
-        try:
-            with open(path, "rb") as fh:
-                data = fh.read(max_bytes + 1)
-        except OSError as exc:
-            return None, f"read failed: {_sanitize_text(exc, 100)}"
-
-    if len(data) > max_bytes:
-        return None, f"file exceeds {max_bytes // (1024 * 1024)} MB limit"
-    return data, None
-
-
-def _extract_csv_value(text: str, delimiter: str, spec: dict[str, Any]) -> tuple[bool, Optional[str], Optional[str]]:
-    reader = _csv.reader(io.StringIO(text, newline=""), delimiter=delimiter)
-    try:
-        header = next(reader)
-    except StopIteration:
-        return False, None, "csv file is empty"
-    except _csv.Error as exc:
-        return False, None, f"csv parse error: {_sanitize_text(exc, 100)}"
-    col = spec["col"]
-    if col not in header:
-        return False, None, f"csv column {col!r} not found"
-    col_idx = header.index(col)
-    row_spec = spec["row"]
-    try:
-        if isinstance(row_spec, int):
-            for idx, r in enumerate(reader):
-                if idx >= MAX_CSV_ROWS:
-                    return False, None, f"csv exceeds max {MAX_CSV_ROWS} rows"
-                if idx == row_spec:
-                    if col_idx >= len(r):
-                        return False, None, f"csv row {row_spec} missing column {col!r}"
-                    val = r[col_idx]
-                    if len(val) > MAX_EXTRACTED_VALUE_LEN:
-                        return False, None, f"csv value too long (>{MAX_EXTRACTED_VALUE_LEN} chars)"
-                    return True, val, None
-            return False, None, f"csv row index {row_spec} out of range"
-        mcol = row_spec["col"]
-        meq = row_spec["equals"]
-        if mcol not in header:
-            return False, None, f"csv match column {mcol!r} not found"
-        m_idx = header.index(mcol)
-        for idx, r in enumerate(reader):
-            if idx >= MAX_CSV_ROWS:
-                return False, None, f"csv exceeds max {MAX_CSV_ROWS} rows"
-            if m_idx < len(r) and r[m_idx] == meq:
-                if col_idx >= len(r):
-                    return False, None, f"matched csv row missing column {col!r}"
-                val = r[col_idx]
-                if len(val) > MAX_EXTRACTED_VALUE_LEN:
-                    return False, None, f"csv value too long (>{MAX_EXTRACTED_VALUE_LEN} chars)"
-                return True, val, None
-        return False, None, f"no csv row matched {mcol!r} == {meq!r}"
-    except _csv.Error as exc:
-        return False, None, f"csv parse error: {_sanitize_text(exc, 100)}"
-
-
-def _execute_local_queries(
-    queries: list[dict[str, Any]], *, max_bytes: int = MAX_SOURCE_FILE_BYTES
-) -> dict[int, dict[str, Any]]:
-    """Read and extract local source files grouped by path (at most one file buffered in RAM)."""
-    grouped: dict[str, list[dict[str, Any]]] = {}
-    for q in queries:
-        grouped.setdefault(q["path"], []).append(q)
-
-    results: dict[int, dict[str, Any]] = {}
-    for path, items in grouped.items():
-        raw, err = _read_regular_file_bounded(path, max_bytes=max_bytes)
-        if err is not None or raw is None:
-            for q in items:
-                results[q["id"]] = {"ok": False, "error": err or "read failed"}
-            continue
-        text_cache: Optional[str] = None
-        text_bom_cache: Optional[str] = None
-        json_loaded = False
-        json_obj: Any = None
-        json_err: Optional[str] = None
-        jsonl_lines: Optional[list[str]] = None
-
-        for q in items:
-            qid = q["id"]
-            kind = q["kind"]
-            if kind == "json":
-                if text_bom_cache is None:
-                    text_bom_cache = raw.decode("utf-8-sig", errors="replace")
-                if not json_loaded:
-                    json_loaded = True
-                    try:
-                        json_obj = json.loads(
-                            text_bom_cache,
-                            parse_float=str,
-                            parse_int=str,
-                            parse_constant=str,
-                        )
-                    except (ValueError, RecursionError) as exc:
-                        json_err = f"invalid JSON: {_sanitize_text(exc, 100)}"
-                if json_err is not None:
-                    results[qid] = {"ok": False, "error": json_err}
-                    continue
-                ok, val, kerr = _walk_json_steps(json_obj, q["steps"])
-                results[qid] = {"ok": True, "value": val} if ok else {"ok": False, "error": kerr}
-            elif kind == "jsonl":
-                if text_bom_cache is None:
-                    text_bom_cache = raw.decode("utf-8-sig", errors="replace")
-                if jsonl_lines is None:
-                    jsonl_lines = [ln for ln in text_bom_cache.splitlines() if ln.strip()]
-                if not jsonl_lines:
-                    results[qid] = {"ok": False, "error": "jsonl file has no records"}
-                    continue
-                first_kind, first_arg = q["steps"][0]
-                if first_kind == "line_last":
-                    line_txt = jsonl_lines[-1]
-                else:
-                    if first_arg < 0 or first_arg >= len(jsonl_lines):
-                        results[qid] = {
-                            "ok": False,
-                            "error": f"jsonl record [{first_arg}] out of range (count={len(jsonl_lines)})",
-                        }
-                        continue
-                    line_txt = jsonl_lines[first_arg]
-                try:
-                    rec = json.loads(
-                        line_txt,
-                        parse_float=str,
-                        parse_int=str,
-                        parse_constant=str,
-                    )
-                except (ValueError, RecursionError) as exc:
-                    results[qid] = {"ok": False, "error": f"invalid JSONL record: {_sanitize_text(exc, 100)}"}
-                    continue
-                ok, val, kerr = _walk_json_steps(rec, q["steps"][1:])
-                results[qid] = {"ok": True, "value": val} if ok else {"ok": False, "error": kerr}
-            elif kind == "pattern":
-                if text_cache is None:
-                    text_cache = raw.decode("utf-8", errors="replace")
-                ok, val, perr = _search_regex_with_timeout(
-                    q["compiled"], text_cache, line_num=q.get("line"), timeout_s=REGEX_TIMEOUT_S
-                )
-                results[qid] = {"ok": True, "value": val} if ok else {"ok": False, "error": perr}
-            elif kind == "csv":
-                if text_bom_cache is None:
-                    text_bom_cache = raw.decode("utf-8-sig", errors="replace")
-                delim = "\t" if path.lower().endswith(".tsv") else ","
-                ok, val, cerr = _extract_csv_value(text_bom_cache, delim, q["csv"])
-                results[qid] = {"ok": True, "value": val} if ok else {"ok": False, "error": cerr}
-            else:
-                results[qid] = {"ok": False, "error": f"unknown locator kind {kind!r}"}
-    return results
-
-
-# -------------------------------------------------------------------------------------- remote execution
-
-# Pure-ASCII, strictly read-only stdlib script sent via stdin to `python3`.
-# Receives `PAYLOAD` exclusively via `json.loads(...)` from REMOTE_BOOTSTRAP_PY — zero interpolation.
+# Pure-ASCII, strictly read-only stdlib script executed BOTH locally (in an isolated child process)
+# and remotely (over one SSH call per host). Receives `PAYLOAD` solely via `json.loads(...)` from
+# REMOTE_BOOTSTRAP_PY — zero string interpolation of agent data.
 _REMOTE_SCRIPT = r'''
 import csv
 import io
@@ -1020,20 +826,33 @@ import stat
 import sys
 import time
 
-BEGIN = "===WF_SRC_BEGIN==="
-END = "===WF_SRC_END==="
 HARD_MAX_BYTES = 20 * 1024 * 1024
 HARD_MAX_QUERIES = 40
 HARD_MAX_PATTERN = 300
 HARD_MAX_VAL = 512
 HARD_MAX_CSV_ROWS = 250000
 CTRL = re.compile(r"[\x00-\x1f\x7f]")
+DENIED_POSIX = ("/dev", "/proc", "/sys")
 
 
 def clean(msg, lim=140):
     s = CTRL.sub(" ", str(msg or ""))
     s = " ".join(s.split())
     return s[:lim]
+
+
+def split_lf(text):
+    if not text:
+        return []
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return [ln[:-1] if ln.endswith("\r") else ln for ln in lines]
+
+
+def is_denied_posix(p):
+    norm = p.rstrip("/") or "/"
+    return any(norm == d or norm.startswith(d + "/") for d in DENIED_POSIX)
 
 
 class RegexTimeout(Exception):
@@ -1043,7 +862,7 @@ class RegexTimeout(Exception):
 def read_regular(path, max_bytes):
     if not isinstance(path, str) or not path or len(path) > 1024 or CTRL.search(path):
         return None, "invalid path"
-    if path.startswith("//"):
+    if path.startswith(("//", "\\\\")):
         return None, "double-slash path not allowed"
     if any(seg == ".." for seg in re.split(r"[/\\]", path)):
         return None, "path must not contain '..'"
@@ -1056,44 +875,59 @@ def read_regular(path, max_bytes):
     else:
         return None, "path must be absolute"
 
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    if os.name != "nt":
+        if is_denied_posix(real_path):
+            return None, "disallowed virtual/device path"
+        try:
+            resolved = os.path.realpath(real_path)
+        except (OSError, UnicodeEncodeError, ValueError) as exc:
+            return None, "path error: " + clean(exc, 90)
+        if is_denied_posix(resolved):
+            return None, "disallowed virtual/device path"
+
+    # Stat BEFORE opening so FIFOs, serial ttys, and watchdogs are never touched.
+    try:
+        st0 = os.stat(real_path)
+    except FileNotFoundError:
+        return None, "file not found"
+    except PermissionError:
+        return None, "permission denied"
+    except (OSError, UnicodeEncodeError, ValueError) as exc:
+        return None, "stat failed: " + clean(exc, 90)
+    if not stat.S_ISREG(st0.st_mode):
+        return None, "not a regular file"
+    if st0.st_size > max_bytes:
+        return None, "file exceeds %d-byte limit (%d bytes)" % (max_bytes, st0.st_size)
+
     if os.name == "nt":
         try:
-            st = os.stat(real_path)
-        except FileNotFoundError:
-            return None, "file not found"
-        except PermissionError:
-            return None, "permission denied"
-        except OSError as exc:
-            return None, "stat failed: " + clean(exc, 90)
-        if not stat.S_ISREG(st.st_mode):
-            return None, "not a regular file"
-        if st.st_size > max_bytes:
-            return None, "file exceeds %d MB limit (%d bytes)" % (max_bytes // (1024 * 1024), st.st_size)
-        try:
             with open(real_path, "rb") as fh:
+                st1 = os.fstat(fh.fileno())
+                if not stat.S_ISREG(st1.st_mode):
+                    return None, "not a regular file"
                 data = fh.read(max_bytes + 1)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             return None, "read failed: " + clean(exc, 90)
     else:
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0)
         try:
             fd = os.open(real_path, flags)
         except FileNotFoundError:
             return None, "file not found"
         except PermissionError:
             return None, "permission denied"
-        except OSError as exc:
+        except (OSError, UnicodeEncodeError, ValueError) as exc:
             return None, "open failed: " + clean(exc, 90)
         try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
+            st1 = os.fstat(fd)
+            if not stat.S_ISREG(st1.st_mode):
                 return None, "not a regular file"
-            if st.st_size > max_bytes:
-                return None, "file exceeds %d MB limit (%d bytes)" % (max_bytes // (1024 * 1024), st.st_size)
+            if st1.st_size > max_bytes:
+                return None, "file exceeds %d-byte limit (%d bytes)" % (max_bytes, st1.st_size)
             with os.fdopen(fd, "rb") as fh:
                 fd = -1
                 data = fh.read(max_bytes + 1)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             return None, "read failed: " + clean(exc, 90)
         finally:
             if fd >= 0:
@@ -1102,7 +936,7 @@ def read_regular(path, max_bytes):
                 except OSError:
                     pass
     if len(data) > max_bytes:
-        return None, "file exceeds %d MB limit" % (max_bytes // (1024 * 1024))
+        return None, "file exceeds %d-byte limit" % max_bytes
     return data, None
 
 
@@ -1136,29 +970,23 @@ def walk_json(obj, steps):
     return True, s, None
 
 
-def run_regex(pat, text, line_num, regex_timeout):
-    if not isinstance(pat, str) or not pat or len(pat) > HARD_MAX_PATTERN or "\x00" in pat:
+def run_regex(pat, lines, line_num, timeout_s):
+    if not isinstance(pat, str) or not pat or len(pat) > HARD_MAX_PATTERN or CTRL.search(pat):
         return False, None, "invalid pattern"
     try:
         comp = re.compile(pat)
-    except re.error as exc:
+    except (re.error, OverflowError, ValueError, RecursionError) as exc:
         return False, None, "invalid regex: " + clean(exc, 90)
     if comp.groups != 1:
         return False, None, "pattern must have exactly 1 capturing group"
     if line_num is not None:
-        lines = text.splitlines()
         if not isinstance(line_num, int) or isinstance(line_num, bool) or line_num < 1 or line_num > len(lines):
             return False, None, "line %s out of range (file has %d lines)" % (line_num, len(lines))
-        target = lines[line_num - 1]
-        scan_lines = False
+        scan = (lines[line_num - 1],)
     else:
-        target = text
-        scan_lines = (
-            not (comp.flags & re.DOTALL)
-            and not any(t in pat for t in ("\\n", "\\r", "\\s", "\\Z", "\\A", "[^"))
-        )
+        scan = lines
 
-    use_alarm = hasattr(signal, "SIGALRM") and hasattr(signal, "setitimer") and regex_timeout > 0
+    use_alarm = hasattr(signal, "SIGALRM") and hasattr(signal, "setitimer") and timeout_s > 0
     prev_h = None
 
     def _alrm(_s, _f):
@@ -1167,37 +995,33 @@ def run_regex(pat, text, line_num, regex_timeout):
     try:
         if use_alarm:
             prev_h = signal.signal(signal.SIGALRM, _alrm)
-            signal.setitimer(signal.ITIMER_REAL, float(regex_timeout))
-        if scan_lines:
-            deadline = time.monotonic() + float(regex_timeout)
-            for idx, ln in enumerate(target.splitlines()):
-                if (idx & 1023) == 1023 and time.monotonic() > deadline:
-                    return False, None, "regex search timed out"
-                m = comp.search(ln)
-                if m is not None:
-                    v = m.group(1)
-                    if v is None:
-                        return False, None, "regex capture group did not participate in match"
-                    if len(v) > HARD_MAX_VAL:
-                        return False, None, "matched value too long (>%d chars)" % HARD_MAX_VAL
-                    return True, v, None
-            return False, None, "pattern did not match"
-        m = comp.search(target)
-        if m is None:
-            return False, None, "pattern did not match"
-        v = m.group(1)
-        if v is None:
-            return False, None, "regex capture group did not participate in match"
-        if len(v) > HARD_MAX_VAL:
-            return False, None, "matched value too long (>%d chars)" % HARD_MAX_VAL
-        return True, v, None
+            signal.setitimer(signal.ITIMER_REAL, float(timeout_s))
+        deadline = time.monotonic() + float(timeout_s)
+        for idx, ln in enumerate(scan):
+            if (idx & 255) == 255 and time.monotonic() > deadline:
+                return False, None, "regex search timed out"
+            m = comp.search(ln)
+            if m is not None:
+                v = m.group(1)
+                if v is None:
+                    return False, None, "regex capture group did not participate in match"
+                if len(v) > HARD_MAX_VAL:
+                    return False, None, "matched value too long (>%d chars)" % HARD_MAX_VAL
+                return True, v, None
+        return False, None, "pattern did not match"
     except RegexTimeout:
         return False, None, "regex search timed out"
     finally:
         if use_alarm:
-            signal.setitimer(signal.ITIMER_REAL, 0.0)
-            if prev_h is not None:
-                signal.signal(signal.SIGALRM, prev_h)
+            while True:
+                try:
+                    signal.signal(signal.SIGALRM, signal.SIG_IGN)
+                    signal.setitimer(signal.ITIMER_REAL, 0.0)
+                    if prev_h is not None:
+                        signal.signal(signal.SIGALRM, prev_h)
+                    break
+                except RegexTimeout:
+                    continue
 
 
 def run_csv(text, delim, spec):
@@ -1248,22 +1072,37 @@ def run_csv(text, delim, spec):
     return False, None, "invalid csv row locator"
 
 
+def emit(row):
+    sys.stdout.write(json.dumps(row, ensure_ascii=True, allow_nan=False) + "\n")
+    sys.stdout.flush()
+
+
 def main():
     payload = PAYLOAD if isinstance(PAYLOAD, dict) else {}
+    nonce = str(payload.get("nonce") or "")
+    if not re.fullmatch(r"[0-9a-f]{16,64}", nonce):
+        nonce = "invalid"
     max_bytes = min(HARD_MAX_BYTES, max(1, int(payload.get("max_bytes") or HARD_MAX_BYTES)))
-    regex_timeout = min(5.0, max(0.1, float(payload.get("regex_timeout") or 2.0)))
+    regex_timeout = min(5.0, max(0.05, float(payload.get("regex_timeout") or 2.0)))
+    total_regex_budget = min(25.0, max(0.1, float(payload.get("total_regex_budget") or 20.0)))
+    regex_used = 0.0
     queries = list(payload.get("queries") or [])[:HARD_MAX_QUERIES]
     grouped = {}
     for q in queries:
         grouped.setdefault(q.get("path", ""), []).append(q)
-    out = []
+
+    sys.stdout.write("\n===WF_SRC_BEGIN_%s===\n" % nonce)
+    sys.stdout.flush()
     for path, items in grouped.items():
-        raw, err = read_regular(path, max_bytes)
+        try:
+            raw, err = read_regular(path, max_bytes)
+        except (Exception, MemoryError) as exc:
+            raw, err = None, "read error: " + clean(exc, 90)
         if err is not None or raw is None:
             for q in items:
-                out.append({"id": q["id"], "ok": False, "error": err or "read failed"})
+                emit({"id": q["id"], "ok": False, "error": clean(err or "read failed")})
             continue
-        txt = None
+        lines_cache = None
         txt_bom = None
         j_loaded = False
         j_obj = None
@@ -1271,64 +1110,71 @@ def main():
         jl_lines = None
         for q in items:
             qid = q["id"]
-            kind = q.get("kind")
-            if kind == "json":
-                if txt_bom is None:
-                    txt_bom = raw.decode("utf-8-sig", errors="replace")
-                if not j_loaded:
-                    j_loaded = True
+            try:
+                kind = q.get("kind")
+                if kind == "json":
+                    if txt_bom is None:
+                        txt_bom = raw.decode("utf-8-sig", errors="replace")
+                    if not j_loaded:
+                        j_loaded = True
+                        try:
+                            j_obj = json.loads(txt_bom, parse_float=str, parse_int=str, parse_constant=str)
+                        except (ValueError, RecursionError) as exc:
+                            j_err = "invalid JSON: " + clean(exc, 90)
+                    if j_err is not None:
+                        emit({"id": qid, "ok": False, "error": j_err})
+                        continue
+                    ok, val, kerr = walk_json(j_obj, q.get("steps") or [])
+                    emit({"id": qid, "ok": True, "value": val} if ok else {"id": qid, "ok": False, "error": clean(kerr)})
+                elif kind == "jsonl":
+                    if txt_bom is None:
+                        txt_bom = raw.decode("utf-8-sig", errors="replace")
+                    if jl_lines is None:
+                        jl_lines = [ln for ln in split_lf(txt_bom) if ln.strip()]
+                    if not jl_lines:
+                        emit({"id": qid, "ok": False, "error": "jsonl file has no records"})
+                        continue
+                    steps = q.get("steps") or []
+                    if not steps:
+                        emit({"id": qid, "ok": False, "error": "empty jsonl steps"})
+                        continue
+                    fk, fa = steps[0][0], steps[0][1]
+                    if fk == "line_last":
+                        ltxt = jl_lines[-1]
+                    elif fk == "line_idx" and isinstance(fa, int) and not isinstance(fa, bool) and 0 <= fa < len(jl_lines):
+                        ltxt = jl_lines[fa]
+                    else:
+                        emit({"id": qid, "ok": False, "error": "jsonl record [%s] out of range (count=%d)" % (fa, len(jl_lines))})
+                        continue
                     try:
-                        j_obj = json.loads(txt_bom, parse_float=str, parse_int=str, parse_constant=str)
+                        rec = json.loads(ltxt, parse_float=str, parse_int=str, parse_constant=str)
                     except (ValueError, RecursionError) as exc:
-                        j_err = "invalid JSON: " + clean(exc, 90)
-                if j_err is not None:
-                    out.append({"id": qid, "ok": False, "error": j_err})
-                    continue
-                ok, val, kerr = walk_json(j_obj, q.get("steps") or [])
-                out.append({"id": qid, "ok": True, "value": val} if ok else {"id": qid, "ok": False, "error": clean(kerr)})
-            elif kind == "jsonl":
-                if txt_bom is None:
-                    txt_bom = raw.decode("utf-8-sig", errors="replace")
-                if jl_lines is None:
-                    jl_lines = [ln for ln in txt_bom.splitlines() if ln.strip()]
-                if not jl_lines:
-                    out.append({"id": qid, "ok": False, "error": "jsonl file has no records"})
-                    continue
-                steps = q.get("steps") or []
-                if not steps:
-                    out.append({"id": qid, "ok": False, "error": "empty jsonl steps"})
-                    continue
-                fk, fa = steps[0][0], steps[0][1]
-                if fk == "line_last":
-                    ltxt = jl_lines[-1]
-                elif fk == "line_idx" and isinstance(fa, int) and not isinstance(fa, bool) and 0 <= fa < len(jl_lines):
-                    ltxt = jl_lines[fa]
+                        emit({"id": qid, "ok": False, "error": "invalid JSONL record: " + clean(exc, 90)})
+                        continue
+                    ok, val, kerr = walk_json(rec, steps[1:])
+                    emit({"id": qid, "ok": True, "value": val} if ok else {"id": qid, "ok": False, "error": clean(kerr)})
+                elif kind == "pattern":
+                    rem = total_regex_budget - regex_used
+                    if rem <= 0.01:
+                        emit({"id": qid, "ok": False, "error": "host regex time budget exhausted"})
+                        continue
+                    if lines_cache is None:
+                        lines_cache = split_lf(raw.decode("utf-8", errors="replace"))
+                    t0 = time.monotonic()
+                    ok, val, perr = run_regex(q.get("pattern"), lines_cache, q.get("line"), min(regex_timeout, rem))
+                    regex_used += max(0.0, time.monotonic() - t0)
+                    emit({"id": qid, "ok": True, "value": val} if ok else {"id": qid, "ok": False, "error": clean(perr)})
+                elif kind == "csv":
+                    if txt_bom is None:
+                        txt_bom = raw.decode("utf-8-sig", errors="replace")
+                    delim = "\t" if str(path).lower().endswith(".tsv") else ","
+                    ok, val, cerr = run_csv(txt_bom, delim, q.get("csv") or {})
+                    emit({"id": qid, "ok": True, "value": val} if ok else {"id": qid, "ok": False, "error": clean(cerr)})
                 else:
-                    out.append({"id": qid, "ok": False, "error": "jsonl record [%s] out of range (count=%d)" % (fa, len(jl_lines))})
-                    continue
-                try:
-                    rec = json.loads(ltxt, parse_float=str, parse_int=str, parse_constant=str)
-                except (ValueError, RecursionError) as exc:
-                    out.append({"id": qid, "ok": False, "error": "invalid JSONL record: " + clean(exc, 90)})
-                    continue
-                ok, val, kerr = walk_json(rec, steps[1:])
-                out.append({"id": qid, "ok": True, "value": val} if ok else {"id": qid, "ok": False, "error": clean(kerr)})
-            elif kind == "pattern":
-                if txt is None:
-                    txt = raw.decode("utf-8", errors="replace")
-                ok, val, perr = run_regex(q.get("pattern"), txt, q.get("line"), regex_timeout)
-                out.append({"id": qid, "ok": True, "value": val} if ok else {"id": qid, "ok": False, "error": clean(perr)})
-            elif kind == "csv":
-                if txt_bom is None:
-                    txt_bom = raw.decode("utf-8-sig", errors="replace")
-                delim = "\t" if str(path).lower().endswith(".tsv") else ","
-                ok, val, cerr = run_csv(txt_bom, delim, q.get("csv") or {})
-                out.append({"id": qid, "ok": True, "value": val} if ok else {"id": qid, "ok": False, "error": clean(cerr)})
-            else:
-                out.append({"id": qid, "ok": False, "error": "unknown locator kind"})
-    sys.stdout.write("\n" + BEGIN + "\n")
-    sys.stdout.write(json.dumps({"results": out}, ensure_ascii=True, allow_nan=False))
-    sys.stdout.write("\n" + END + "\n")
+                    emit({"id": qid, "ok": False, "error": "unknown locator kind"})
+            except (Exception, MemoryError) as exc:
+                emit({"id": qid, "ok": False, "error": "query error: " + clean(exc, 90)})
+    sys.stdout.write("===WF_SRC_END_%s===\n" % nonce)
     sys.stdout.flush()
 
 
@@ -1341,13 +1187,16 @@ assert _REMOTE_SCRIPT.isascii(), "_REMOTE_SCRIPT must remain pure ASCII"
 def build_remote_stdin_bytes(
     queries: list[dict[str, Any]],
     *,
+    nonce: Optional[str] = None,
     max_bytes: int = MAX_SOURCE_FILE_BYTES,
     regex_timeout: float = REGEX_TIMEOUT_S,
+    total_regex_budget: float = 20.0,
 ) -> bytes:
-    """Frame ``_REMOTE_SCRIPT`` and JSON ``queries`` for ``REMOTE_BOOTSTRAP_PY``.
+    """Frame ``_REMOTE_SCRIPT`` and ASCII-escaped JSON ``queries`` for ``REMOTE_BOOTSTRAP_PY``.
 
     Agent-supplied data appears ONLY in the trailing JSON segment parsed by ``json.loads``.
     """
+    tok = nonce or secrets.token_hex(12)
     code_bytes = _REMOTE_SCRIPT.encode("ascii")
     wire_queries: list[dict[str, Any]] = []
     for q in queries:
@@ -1362,10 +1211,16 @@ def build_remote_stdin_bytes(
             item["csv"] = q["csv"]
         wire_queries.append(item)
     data_bytes = json.dumps(
-        {"max_bytes": int(max_bytes), "regex_timeout": float(regex_timeout), "queries": wire_queries},
-        ensure_ascii=False,
+        {
+            "nonce": tok,
+            "max_bytes": int(max_bytes),
+            "regex_timeout": float(regex_timeout),
+            "total_regex_budget": float(total_regex_budget),
+            "queries": wire_queries,
+        },
+        ensure_ascii=True,
         allow_nan=False,
-    ).encode("utf-8")
+    ).encode("ascii")
     return f"{len(code_bytes)}\n".encode("ascii") + code_bytes + data_bytes
 
 
@@ -1393,39 +1248,37 @@ def _read_bounded_stream(stream: Any, max_bytes: int, dest: list[bytes], overflo
             pass
 
 
-def _parse_remote_output(stdout: str, host: str) -> tuple[bool, dict[int, dict[str, Any]], Optional[str]]:
-    in_body = False
-    saw_end = False
-    body_lines: list[str] = []
-    for raw_ln in stdout.splitlines():
-        ln = raw_ln.rstrip("\r")
-        if ln == _BEGIN_MARKER:
-            in_body = True
-            body_lines = []
-            continue
-        if ln == _END_MARKER:
-            if in_body:
-                saw_end = True
-                break
-            continue
-        if in_body:
-            body_lines.append(ln)
-    if not in_body or not saw_end:
+def _parse_remote_output(
+    stdout: str, label: str, nonce: str, expected_ids: set[int]
+) -> tuple[bool, dict[int, dict[str, Any]], Optional[str]]:
+    """Parse the LAST nonce-authenticated block; preserves partial rows if truncated/timed out."""
+    begin_m = f"===WF_SRC_BEGIN_{nonce}==="
+    end_m = f"===WF_SRC_END_{nonce}==="
+    lines = [ln.rstrip("\r") for ln in stdout.split("\n")]
+    begin_idx = -1
+    for i, ln in enumerate(lines):
+        if ln == begin_m:
+            begin_idx = i
+    if begin_idx < 0:
         tail = _sanitize_text(stdout[-300:], 120)
-        return False, {}, f"incomplete source probe output from {host}: {tail or '(empty)'}"
-    try:
-        parsed = json.loads("\n".join(body_lines))
-    except ValueError as exc:
-        return False, {}, f"malformed source probe JSON from {host}: {_sanitize_text(exc, 100)}"
-    rows = parsed.get("results") if isinstance(parsed, dict) else None
-    if not isinstance(rows, list):
-        return False, {}, f"invalid source probe payload from {host}"
+        return False, {}, f"incomplete source probe output from {label}: {tail or '(empty)'}"
+
+    saw_end = False
     out: dict[int, dict[str, Any]] = {}
-    for row in rows:
+    for ln in lines[begin_idx + 1 :]:
+        if ln == end_m:
+            saw_end = True
+            break
+        if not ln.strip():
+            continue
+        try:
+            row = json.loads(ln)
+        except ValueError:
+            continue
         if not isinstance(row, dict):
             continue
         qid = row.get("id")
-        if not isinstance(qid, int) or isinstance(qid, bool):
+        if not isinstance(qid, int) or isinstance(qid, bool) or qid not in expected_ids:
             continue
         if row.get("ok") is True and isinstance(row.get("value"), str):
             val = row["value"]
@@ -1435,40 +1288,33 @@ def _parse_remote_output(stdout: str, host: str) -> tuple[bool, dict[int, dict[s
                 out[qid] = {"ok": True, "value": val}
         else:
             out[qid] = {"ok": False, "error": _sanitize_text(row.get("error") or "unreadable", MAX_REASON_LEN)}
+
+    if not saw_end:
+        return False, out, f"incomplete source probe output from {label}"
     return True, out, None
 
 
-def probe_remote_sources(
-    host: str,
+def _run_probe_subprocess(
+    cmd: list[str],
+    label: str,
     queries: list[dict[str, Any]],
-    timeout: float = REMOTE_SOURCE_TIMEOUT_S,
+    timeout: float,
     *,
     max_bytes: int = MAX_SOURCE_FILE_BYTES,
     regex_timeout: float = REGEX_TIMEOUT_S,
-    connect_timeout: int = REMOTE_CONNECT_TIMEOUT_S,
-    ssh_cmd_override: Optional[list[str]] = None,
 ) -> tuple[bool, dict[int, dict[str, Any]], Optional[str]]:
-    """Execute one read-only SSH call against ``host`` to resolve ``queries``.
-
-    Never raises. Returns ``(ok, results_by_id, error_or_none)``.
-    """
-    if not host or str(host).strip().startswith("-") or str(host).strip().lower() in _LOCAL_HOST_ALIASES:
-        return False, {}, f"invalid ssh host: {host!r}"
     if not queries:
         return True, {}, None
-
-    payload = build_remote_stdin_bytes(queries, max_bytes=max_bytes, regex_timeout=regex_timeout)
-    ct = max(1, int(min(connect_timeout, max(1.0, float(timeout)))))
-    cmd = list(ssh_cmd_override) if ssh_cmd_override is not None else [
-        "ssh",
-        "-o", "BatchMode=yes",
-        "-o", f"ConnectTimeout={ct}",
-        "-o", "ServerAliveInterval=5",
-        "-o", "ServerAliveCountMax=2",
-        "--",
-        host,
-        REMOTE_SSH_COMMAND,
-    ]
+    nonce = secrets.token_hex(12)
+    expected_ids = {int(q["id"]) for q in queries}
+    total_budget = max(0.1, min(20.0, float(timeout) * 0.75))
+    payload = build_remote_stdin_bytes(
+        queries,
+        nonce=nonce,
+        max_bytes=max_bytes,
+        regex_timeout=min(regex_timeout, total_budget),
+        total_regex_budget=total_budget,
+    )
     job = KillOnCloseJob()
     proc: Optional[subprocess.Popen[bytes]] = None
     stdin_fh = None
@@ -1493,7 +1339,7 @@ def probe_remote_sources(
                 creationflags=_NO_WINDOW if os.name == "nt" else 0,
             )
         except OSError as exc:
-            return False, {}, f"ssh launch failed for {host}: {_sanitize_text(exc, 120)}"
+            return False, {}, f"source probe launch failed for {label}: {_sanitize_text(exc, 120)}"
         job.assign(proc.pid)
         assert proc.stdout is not None and proc.stderr is not None
         t_out = threading.Thread(
@@ -1545,23 +1391,77 @@ def probe_remote_sources(
             except OSError:
                 pass
 
-    if timed_out:
-        return False, {}, f"ssh {host} timed out after {timeout:.0f}s"
-    if out_overflow[0]:
-        return False, {}, f"ssh {host} output exceeded {MAX_REMOTE_STDOUT_BYTES // 1024} KiB limit"
-
     stdout_s = (out_holder[0] if out_holder else b"").decode("utf-8", errors="replace")
     stderr_s = (err_holder[0] if err_holder else b"").decode("utf-8", errors="replace")
-    ok, parsed, err = _parse_remote_output(stdout_s, host)
+    ok, parsed, err = _parse_remote_output(stdout_s, label, nonce, expected_ids)
+
+    if timed_out:
+        return False, parsed, f"{label} timed out after {timeout:.0f}s"
+    if out_overflow[0]:
+        return False, parsed, f"{label} output exceeded {MAX_REMOTE_STDOUT_BYTES // 1024} KiB limit"
     if ok:
         return True, parsed, None
     rc = proc.returncode if proc is not None else None
     if rc not in (0, None):
         err_tail = _sanitize_text(stderr_s[-240:], 120)
         if err_tail:
-            return False, {}, f"ssh {host} failed (exit {rc}): {err_tail}"
-        return False, {}, f"ssh {host} failed (exit {rc})"
-    return False, {}, err
+            return False, parsed, f"{label} failed (exit {rc}): {err_tail}"
+        return False, parsed, f"{label} failed (exit {rc})"
+    return False, parsed, err
+
+
+def probe_local_sources(
+    queries: list[dict[str, Any]],
+    timeout: float = LOCAL_SOURCE_TIMEOUT_S,
+    *,
+    max_bytes: int = MAX_SOURCE_FILE_BYTES,
+    regex_timeout: float = REGEX_TIMEOUT_S,
+) -> tuple[bool, dict[int, dict[str, Any]], Optional[str]]:
+    """Run local source queries in an isolated child process with a hard wall-clock timeout."""
+    cmd = [sys.executable, "-I", "-S", "-c", REMOTE_BOOTSTRAP_PY]
+    return _run_probe_subprocess(
+        cmd, "local source probe", queries, timeout,
+        max_bytes=max_bytes, regex_timeout=regex_timeout,
+    )
+
+
+def probe_remote_sources(
+    host: str,
+    queries: list[dict[str, Any]],
+    timeout: float = REMOTE_SOURCE_TIMEOUT_S,
+    *,
+    max_bytes: int = MAX_SOURCE_FILE_BYTES,
+    regex_timeout: float = REGEX_TIMEOUT_S,
+    connect_timeout: int = REMOTE_CONNECT_TIMEOUT_S,
+    ssh_cmd_override: Optional[list[str]] = None,
+) -> tuple[bool, dict[int, dict[str, Any]], Optional[str]]:
+    """Execute one read-only isolated SSH call against ``host`` to resolve ``queries``.
+
+    Never raises. Returns ``(ok, results_by_id, error_or_none)``. Partial completed rows are
+    retained in ``results_by_id`` even when ``ok`` is ``False`` (e.g. mid-batch timeout).
+    """
+    if not host or str(host).strip().startswith("-") or str(host).strip().lower() in _LOCAL_HOST_ALIASES:
+        return False, {}, f"invalid ssh host: {host!r}"
+    if not queries:
+        return True, {}, None
+    ct = max(1, int(min(connect_timeout, max(1.0, float(timeout)))))
+    cmd = list(ssh_cmd_override) if ssh_cmd_override is not None else [
+        "ssh",
+        "-T",
+        "-o", "BatchMode=yes",
+        "-o", "RequestTTY=no",
+        "-o", "ClearAllForwardings=yes",
+        "-o", f"ConnectTimeout={ct}",
+        "-o", "ServerAliveInterval=5",
+        "-o", "ServerAliveCountMax=2",
+        "--",
+        host,
+        REMOTE_SSH_COMMAND,
+    ]
+    return _run_probe_subprocess(
+        cmd, f"ssh {host}", queries, timeout,
+        max_bytes=max_bytes, regex_timeout=regex_timeout,
+    )
 
 
 # -------------------------------------------------------------------------------------- main entry
@@ -1594,40 +1494,46 @@ def _format_summary(records: list[dict[str, Any]]) -> str:
     return ", ".join(parts) if parts else "0 numbers"
 
 
+def _is_nonempty_locator(kind: str, val: Any) -> bool:
+    if val is None:
+        return False
+    if kind in ("json_key", "pattern") and isinstance(val, str) and not val.strip():
+        return False
+    if kind == "csv" and isinstance(val, dict) and not val:
+        return False
+    return True
+
+
 def recheck_numbers_on_source(
-    numbers: list[dict[str, Any]],
+    numbers: list[Any],
     *,
     ssh_hosts: Iterable[str],
     remote: bool = True,
     remote_probe_fn: Optional[RemoteProbeFn] = None,
+    local_allowed_roots: Optional[Iterable[str]] = None,
     max_numbers: int = MAX_SOURCE_NUMBERS,
     max_bytes: int = MAX_SOURCE_FILE_BYTES,
     host_timeout_s: float = REMOTE_SOURCE_TIMEOUT_S,
+    local_timeout_s: float = LOCAL_SOURCE_TIMEOUT_S,
 ) -> tuple[list[dict[str, Any]], str, list[tuple[str, str]]]:
     """Re-read structured ``numbers[]`` entries at their declared source files.
 
-    Returns ``(records, summary_string, flag_tuples)`` where ``flag_tuples`` contains
-    ``(flag_code, flag_text)`` items using:
-    * ``number_source_mismatch`` (blocking)
-    * ``number_source_unreadable`` (info)
-    * ``number_scale_mismatch`` (info)
-    ``not_checked`` emits no flag.
+    Never raises on malformed agent entries. Returns ``(records, summary_string, flag_tuples)``
+    with flag codes ``number_source_mismatch`` (blocking), ``number_source_unreadable`` (info),
+    and ``number_scale_mismatch`` (info). ``not_checked`` emits no flag.
     """
     if not numbers:
         return [], "", []
 
     hosts = [str(h) for h in ssh_hosts if h]
-    if remote_probe_fn is not None:
-        probe_fn = remote_probe_fn
-    elif max_bytes == MAX_SOURCE_FILE_BYTES:
-        probe_fn = lambda h, qs, t: probe_remote_sources(h, qs, t)  # noqa: E731
-    else:
-        probe_fn = lambda h, qs, t: probe_remote_sources(h, qs, t, max_bytes=max_bytes)  # noqa: E731
+    allowed_roots: Optional[list[str]] = (
+        [str(r) for r in local_allowed_roots if r] if local_allowed_roots is not None else None
+    )
 
     records: list[Optional[dict[str, Any]]] = [None] * len(numbers)
     local_queries: list[dict[str, Any]] = []
     remote_queries: dict[str, list[dict[str, Any]]] = {}
-    pending_meta: dict[int, tuple[str, Any, str, str]] = {}  # idx -> (name, raw_val, src_display, locator)
+    pending_meta: dict[int, tuple[str, Any, str, str]] = {}
     structured_count = 0
 
     def _set_unreadable(idx: int, name: str, raw_val: Any, src_disp: str, loc: str, reason: str) -> None:
@@ -1645,132 +1551,161 @@ def recheck_numbers_on_source(
         records[idx] = rec
 
     for idx, n in enumerate(numbers):
+        if not isinstance(n, dict):
+            records[idx] = {"index": idx, "name": "?", "reported": "", "status": "not_checked"}
+            continue
         name = _sanitize_text(n.get("name") or "?", 40)
         raw_val = n.get("value")
         rep_disp = _sanitize_text("" if raw_val is None else raw_val, MAX_DISPLAY_LEN)
+        try:
+            sf_raw = n.get("source_file")
+            has_sf = sf_raw is not None and (not isinstance(sf_raw, str) or bool(sf_raw.strip()))
+            jk_raw = n.get("json_key")
+            pat_raw = n.get("pattern")
+            csv_raw = n.get("csv")
+            line_raw = n.get("line")
 
-        sf_raw = n.get("source_file")
-        has_sf = sf_raw is not None and (not isinstance(sf_raw, str) or bool(sf_raw.strip()))
-        jk_raw = n.get("json_key")
-        pat_raw = n.get("pattern")
-        csv_raw = n.get("csv")
-        line_raw = n.get("line")
-
-        has_any_loc = (jk_raw is not None) or (pat_raw is not None) or (csv_raw is not None) or (line_raw is not None)
-        if not has_sf and not has_any_loc:
-            records[idx] = {
-                "index": idx,
-                "name": name,
-                "reported": rep_disp,
-                "status": "not_checked",
-            }
-            continue
-
-        sf_disp = str(sf_raw).strip() if isinstance(sf_raw, str) else ""
-        structured_count += 1
-        if structured_count > max_numbers:
-            _set_unreadable(
-                idx, name, raw_val, sf_disp, "",
-                f"exceeds max {max_numbers} source-checked numbers per job",
+            # Structured-output models sometimes emit empty placeholders (`""`, `{}`, `line: 0`).
+            nonempty_locs = [
+                lbl for lbl, v in (("json_key", jk_raw), ("pattern", pat_raw), ("csv", csv_raw))
+                if _is_nonempty_locator(lbl, v)
+            ]
+            line_present = line_raw is not None and not (
+                isinstance(line_raw, int) and not isinstance(line_raw, bool) and line_raw == 0 and nonempty_locs != ["pattern"]
             )
-            continue
-
-        if not has_sf:
-            _set_unreadable(idx, name, raw_val, "", "", "locator provided without source_file")
-            continue
-
-        present_locs = [
-            lbl for lbl, v in (("json_key", jk_raw), ("pattern", pat_raw), ("csv", csv_raw)) if v is not None
-        ]
-        if len(present_locs) == 0:
-            _set_unreadable(
-                idx, name, raw_val, sf_disp, "",
-                "source_file requires exactly one locator (json_key, pattern, or csv)",
-            )
-            continue
-        if len(present_locs) > 1:
-            _set_unreadable(
-                idx, name, raw_val, sf_disp, ",".join(present_locs),
-                f"multiple locators provided ({', '.join(present_locs)}); specify exactly one",
-            )
-            continue
-
-        loc_type = present_locs[0]
-        if line_raw is not None and loc_type != "pattern":
-            _set_unreadable(idx, name, raw_val, sf_disp, loc_type, "line is only valid with pattern locator")
-            continue
-
-        where, norm_path, path_err = _parse_source_file(sf_raw, hosts)
-        if path_err is not None or where is None or norm_path is None:
-            _set_unreadable(idx, name, raw_val, sf_disp, loc_type, path_err or "invalid source_file")
-            continue
-
-        canon_disp = norm_path if where == "local" else f"{where}:{norm_path}"
-
-        query: dict[str, Any]
-        loc_disp: str
-        if loc_type == "json_key":
-            jsonl = is_jsonl_path(norm_path)
-            steps, kerr = parse_json_key_path(jk_raw, is_jsonl=jsonl)
-            loc_disp = f"json_key:{_sanitize_text(jk_raw, 100)}"
-            if kerr is not None or steps is None:
-                _set_unreadable(idx, name, raw_val, canon_disp, loc_disp, kerr or "invalid json_key")
+            if not has_sf and not nonempty_locs and not line_present:
+                records[idx] = {
+                    "index": idx,
+                    "name": name,
+                    "reported": rep_disp,
+                    "status": "not_checked",
+                }
                 continue
-            query = {"id": idx, "path": norm_path, "kind": "jsonl" if jsonl else "json", "steps": steps}
-        elif loc_type == "pattern":
-            line_num: Optional[int] = None
-            if line_raw is not None:
-                if isinstance(line_raw, bool) or not isinstance(line_raw, int) or line_raw < 1:
-                    _set_unreadable(
-                        idx, name, raw_val, canon_disp, "pattern",
-                        "line must be a 1-based positive integer",
-                    )
+
+            sf_disp = _sanitize_text(sf_raw.strip(), 200) if isinstance(sf_raw, str) else ""
+            structured_count += 1
+            if structured_count > max_numbers:
+                _set_unreadable(
+                    idx, name, raw_val, sf_disp, "",
+                    f"exceeds max {max_numbers} source-checked numbers per job",
+                )
+                continue
+
+            if not has_sf:
+                _set_unreadable(idx, name, raw_val, "", "", "locator provided without source_file")
+                continue
+
+            if len(nonempty_locs) == 0:
+                _set_unreadable(
+                    idx, name, raw_val, sf_disp, "",
+                    "source_file requires exactly one locator (json_key, pattern, or csv)",
+                )
+                continue
+            if len(nonempty_locs) > 1:
+                _set_unreadable(
+                    idx, name, raw_val, sf_disp, ",".join(nonempty_locs),
+                    f"multiple locators provided ({', '.join(nonempty_locs)}); specify exactly one",
+                )
+                continue
+
+            loc_type = nonempty_locs[0]
+            if line_present and loc_type != "pattern":
+                _set_unreadable(idx, name, raw_val, sf_disp, loc_type, "line is only valid with pattern locator")
+                continue
+
+            where, norm_path, path_err = _parse_source_file(sf_raw, hosts)
+            if path_err is not None or where is None or norm_path is None:
+                _set_unreadable(idx, name, raw_val, sf_disp, loc_type, path_err or "invalid source_file")
+                continue
+
+            canon_disp = norm_path if where == "local" else f"{where}:{norm_path}"
+            if where == "local" and allowed_roots and not _under_local_roots(norm_path, allowed_roots):
+                _set_unreadable(
+                    idx, name, raw_val, canon_disp, loc_type,
+                    "local source_file outside allowed workspace/artifacts scope",
+                )
+                continue
+
+            query: dict[str, Any]
+            loc_disp: str
+            if loc_type == "json_key":
+                jsonl = is_jsonl_path(norm_path)
+                steps, kerr = parse_json_key_path(jk_raw, is_jsonl=jsonl)
+                loc_disp = f"json_key:{_sanitize_text(jk_raw, 100)}"
+                if kerr is not None or steps is None:
+                    _set_unreadable(idx, name, raw_val, canon_disp, loc_disp, kerr or "invalid json_key")
                     continue
-                line_num = line_raw
-            compiled, perr = validate_regex_pattern(pat_raw)
-            loc_disp = f"pattern:line {line_num}" if line_num is not None else "pattern"
-            if perr is not None or compiled is None:
-                _set_unreadable(idx, name, raw_val, canon_disp, loc_disp, perr or "invalid pattern")
-                continue
-            query = {"id": idx, "path": norm_path, "kind": "pattern", "pattern": pat_raw, "compiled": compiled}
-            if line_num is not None:
-                query["line"] = line_num
-        else:
-            csv_norm, cerr, loc_disp = _validate_csv_spec(csv_raw)
-            if cerr is not None or csv_norm is None:
-                _set_unreadable(idx, name, raw_val, canon_disp, loc_disp, cerr or "invalid csv locator")
-                continue
-            query = {"id": idx, "path": norm_path, "kind": "csv", "csv": csv_norm}
+                query = {"id": idx, "path": norm_path, "kind": "jsonl" if jsonl else "json", "steps": steps}
+            elif loc_type == "pattern":
+                line_num: Optional[int] = None
+                if line_raw is not None:
+                    if isinstance(line_raw, bool) or not isinstance(line_raw, int) or line_raw < 1:
+                        _set_unreadable(
+                            idx, name, raw_val, canon_disp, "pattern",
+                            "line must be a 1-based positive integer",
+                        )
+                        continue
+                    line_num = line_raw
+                compiled, perr = validate_regex_pattern(pat_raw)
+                loc_disp = f"pattern:line {line_num}" if line_num is not None else "pattern"
+                if perr is not None or compiled is None:
+                    _set_unreadable(idx, name, raw_val, canon_disp, loc_disp, perr or "invalid pattern")
+                    continue
+                query = {"id": idx, "path": norm_path, "kind": "pattern", "pattern": pat_raw}
+                if line_num is not None:
+                    query["line"] = line_num
+            else:
+                csv_norm, cerr, loc_disp = _validate_csv_spec(csv_raw)
+                if cerr is not None or csv_norm is None:
+                    _set_unreadable(idx, name, raw_val, canon_disp, loc_disp, cerr or "invalid csv locator")
+                    continue
+                query = {"id": idx, "path": norm_path, "kind": "csv", "csv": csv_norm}
 
-        if where != "local" and not remote:
-            _set_unreadable(idx, name, raw_val, canon_disp, loc_disp, "remote verification disabled")
-            continue
+            if where != "local" and not remote:
+                _set_unreadable(idx, name, raw_val, canon_disp, loc_disp, "remote verification disabled")
+                continue
 
-        pending_meta[idx] = (name, raw_val, canon_disp, loc_disp)
-        if where == "local":
-            local_queries.append(query)
-        else:
-            remote_queries.setdefault(where, []).append(query)
+            pending_meta[idx] = (name, raw_val, canon_disp, loc_disp)
+            if where == "local":
+                local_queries.append(query)
+            else:
+                remote_queries.setdefault(where, []).append(query)
+        except Exception as exc:  # noqa: BLE001 - malformed entry must never abort verification
+            _set_unreadable(idx, name, raw_val, "", "", f"validation error: {type(exc).__name__}: {exc}")
 
     fetched: dict[int, dict[str, Any]] = {}
     if local_queries:
-        fetched.update(_execute_local_queries(local_queries, max_bytes=max_bytes))
+        try:
+            l_ok, l_res, l_err = probe_local_sources(local_queries, local_timeout_s, max_bytes=max_bytes)
+        except Exception as exc:  # noqa: BLE001
+            l_ok, l_res, l_err = False, {}, f"local probe failed: {type(exc).__name__}: {_sanitize_text(exc, 100)}"
+        for q in local_queries:
+            qid = q["id"]
+            if qid in l_res:
+                fetched[qid] = l_res[qid]
+            else:
+                fetched[qid] = {"ok": False, "error": l_err or ("missing probe result" if l_ok else "local probe failed")}
 
     for host, qs in remote_queries.items():
         try:
-            ok, h_res, h_err = probe_fn(host, qs, host_timeout_s)
+            if remote_probe_fn is not None:
+                ok, h_res, h_err = remote_probe_fn(host, qs, host_timeout_s)
+            elif max_bytes == MAX_SOURCE_FILE_BYTES:
+                ok, h_res, h_err = probe_remote_sources(host, qs, host_timeout_s)
+            else:
+                ok, h_res, h_err = probe_remote_sources(host, qs, host_timeout_s, max_bytes=max_bytes)
         except Exception as exc:  # noqa: BLE001 - verification must never raise
             ok, h_res, h_err = False, {}, f"remote probe failed on {host}: {type(exc).__name__}: {_sanitize_text(exc, 100)}"
-        if not ok:
-            for q in qs:
-                fetched[q["id"]] = {"ok": False, "error": h_err or f"remote probe failed on {host}"}
-        else:
-            for q in qs:
-                qid = q["id"]
-                if qid in h_res:
-                    fetched[qid] = h_res[qid]
-                else:
-                    fetched[qid] = {"ok": False, "error": f"missing probe result from {host}"}
+        # Retain any completed streaming rows even when `ok` is False (e.g. later query timed out).
+        for q in qs:
+            qid = q["id"]
+            if isinstance(h_res, dict) and qid in h_res:
+                fetched[qid] = h_res[qid]
+            else:
+                fetched[qid] = {
+                    "ok": False,
+                    "error": h_err or (f"missing probe result from {host}" if ok else f"remote probe failed on {host}"),
+                }
 
     for idx, (name, raw_val, canon_disp, loc_disp) in pending_meta.items():
         res = fetched.get(idx) or {"ok": False, "error": "missing probe result"}
@@ -1778,8 +1713,12 @@ def recheck_numbers_on_source(
             _set_unreadable(idx, name, raw_val, canon_disp, loc_disp, str(res.get("error") or "unreadable"))
             continue
         src_val = res.get("value")
-        status, detail = compare_number_values(raw_val, src_val)
-        rec = {
+        try:
+            status, detail = compare_number_values(raw_val, src_val)
+        except Exception as exc:  # noqa: BLE001
+            _set_unreadable(idx, name, raw_val, canon_disp, loc_disp, f"compare error: {type(exc).__name__}")
+            continue
+        rec: dict[str, Any] = {
             "index": idx,
             "name": name,
             "reported": _sanitize_text(raw_val, MAX_DISPLAY_LEN),
@@ -1794,6 +1733,7 @@ def recheck_numbers_on_source(
 
     final_records = [r for r in records if r is not None]
     flags: list[tuple[str, str]] = []
+    unreadable_recs: list[dict[str, Any]] = []
     for rec in final_records:
         st = rec["status"]
         nm = rec["name"]
@@ -1814,11 +1754,34 @@ def recheck_numbers_on_source(
                 f"number scale mismatch {nm}: reported {rep_v}, source {src_v} (x100/100){loc_note}",
             ))
         elif st == "unreadable":
+            unreadable_recs.append(rec)
+
+    if len(unreadable_recs) <= MAX_UNREADABLE_DETAIL_FLAGS:
+        for rec in unreadable_recs:
+            sf = _short_file(rec.get("source_file") or "")
+            loc_note = f" ({sf})" if sf else ""
             reason = _sanitize_text(rec.get("reason") or "unreadable", 90)
             flags.append((
                 "number_source_unreadable",
-                f"number source unreadable {nm}: {reason}{loc_note}",
+                f"number source unreadable {rec['name']}: {reason}{loc_note}",
             ))
+    else:
+        keep_n = MAX_UNREADABLE_DETAIL_FLAGS - 1
+        for rec in unreadable_recs[:keep_n]:
+            sf = _short_file(rec.get("source_file") or "")
+            loc_note = f" ({sf})" if sf else ""
+            reason = _sanitize_text(rec.get("reason") or "unreadable", 90)
+            flags.append((
+                "number_source_unreadable",
+                f"number source unreadable {rec['name']}: {reason}{loc_note}",
+            ))
+        rest = unreadable_recs[keep_n:]
+        sample = ", ".join(r["name"] for r in rest[:5])
+        more = " …" if len(rest) > 5 else ""
+        flags.append((
+            "number_source_unreadable",
+            f"number source unreadable (+{len(rest)} more): {sample}{more}",
+        ))
 
     summary = _format_summary(final_records)
     return final_records, summary, flags
