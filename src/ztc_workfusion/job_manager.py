@@ -19,8 +19,9 @@ from . import claude_origin
 from .agy_runner import build_prompt_document, normalize_fuse_mode, probe_agy_version
 from .config import FUSE_MIN_TIMEOUT_S, LOCAL_ENV_STATE, PACKAGE_ROOT, WorkfusionConfig, read_mcp_timeout
 from .diagnostics import DEFAULT_DIAG_MAX_BYTES, bound_diagnostics
-from .fsutil import atomic_write_json, read_json
+from .fsutil import FileLock, atomic_write_json, read_json
 from .guardrails import load_rules
+from .scope import find_scope_overlaps, normalize_write_scope, parse_scope_entry
 from .jobstore import (RUNNER_START_GRACE_S, SUPERVISOR_ACTIONS, JobFiles, JobStore,
                        agy_version_warning, append_supervisor_decision, is_failed_terminal_job,
                        new_job_id, pending_predecessor, read_flag_verdicts, read_resolution,
@@ -115,6 +116,74 @@ class JobManager:
             return cs
         idx = self.store.read_entry(job_id)
         return _valid_claude_session(idx.get("claude_session")) if idx is not None else None
+
+    def _write_scope_for(self, job_id: str, st: dict[str, Any]) -> Optional[list[str]]:
+        ws_val = st.get("write_scope")
+        if isinstance(ws_val, list):
+            return list(ws_val)
+        idx = self.store.read_entry(job_id)
+        if idx is not None and isinstance(idx.get("write_scope"), list):
+            return list(idx["write_scope"])
+        return None
+
+    def _find_active_scope_conflicts(
+        self, new_scope: list[str], workspace_dir: Path
+    ) -> list[tuple[str, str, str, list[tuple[str, str]]]]:
+        """Scan all indexed jobs (across all workspaces) for active QUEUED/RUNNING scope overlaps."""
+        new_entries = [
+            parse_scope_entry(
+                s,
+                workspace_dir=workspace_dir,
+                allowed_hosts=self.config.allowed_ssh_hosts,
+                validate_host=False,
+            )
+            for s in new_scope
+        ]
+        conflicts: list[tuple[str, str, str, list[tuple[str, str]]]] = []
+        for jid in self.store.all_ids():
+            idx = self.store.read_entry(jid)
+            if idx is None or not idx.get("job_dir"):
+                continue
+            other_raw = idx.get("write_scope")
+            if not isinstance(other_raw, list) or not other_raw:
+                continue
+            other_dir = Path(idx["job_dir"])
+            if not other_dir.is_dir():
+                continue
+            other_files = JobFiles(other_dir)
+            st = read_status(other_files)
+            status_val = st.get("status")
+            if is_terminal_value(status_val):
+                continue
+            if not runner_alive(other_files):
+                self.snapshot(jid)  # convert dead orphan runner to terminal so it never holds a stale lease
+                st = read_status(other_files)
+                status_val = st.get("status")
+                if is_terminal_value(status_val):
+                    continue
+            if status_val not in (JobStatus.QUEUED.value, JobStatus.RUNNING.value):
+                continue
+            other_entries = []
+            for item in other_raw:
+                if not isinstance(item, str) or not item.strip():
+                    continue
+                try:
+                    other_entries.append(
+                        parse_scope_entry(
+                            item,
+                            allowed_hosts=self.config.allowed_ssh_hosts,
+                            validate_host=False,
+                        )
+                    )
+                except ValueError:
+                    continue
+            if not other_entries:
+                continue
+            pairs = find_scope_overlaps(new_entries, other_entries)
+            if pairs:
+                title = str(st.get("title") or idx.get("title") or "")[:80]
+                conflicts.append((jid, str(status_val), title, pairs))
+        return conflicts
 
     def _cli_prefix(self) -> str:
         py = Path(self.config.python_exe).as_posix()
@@ -267,6 +336,8 @@ class JobManager:
         ssh_hosts: Optional[list[str]] = None,
         fuse_review: str = "auto",
         fuse_review_focus: Optional[str] = None,
+        write_scope: Optional[list[str]] = None,
+        allow_scope_overlap: bool = False,
     ) -> dict[str, Any]:
         if not (task_title or "").strip() or not (task_spec or "").strip():
             raise ValueError("task_title and task_spec must be non-empty.")
@@ -275,6 +346,13 @@ class JobManager:
         hosts = self.config.validate_ssh_hosts(ssh_hosts)
         ws = self._resolve_workspace(workspace_dir)
         key = session_key.strip() if session_key and session_key.strip() else None
+        norm_scope = normalize_write_scope(
+            write_scope,
+            read_only=bool(read_only),
+            workspace_dir=ws,
+            allowed_hosts=self.config.allowed_ssh_hosts,
+            job_hosts=hosts,
+        )
         for label, path in (("report schema", self.config.schema_path), ("agy settings", self.config.agy_settings_path)):
             if not path.is_file():
                 raise ValueError(f"{label} file missing: {path}")
@@ -283,43 +361,77 @@ class JobManager:
             raise ValueError(f"agy settings file {self.config.agy_settings_path}: {problem}")
 
         rules_res = load_rules(self.config.rules_file, ws)
-        job_id = new_job_id()
-        files = JobFiles(ws / ".workfusion" / "jobs" / job_id)
-        files.dir.mkdir(parents=True, exist_ok=False)
-        (files.dir / "artifacts").mkdir()
-        files.prompt.write_text(
-            build_prompt_document(
-                job_id=job_id, task_title=task_title, task_spec=task_spec, model=chosen_model,
-                job_dir=files.dir, ssh_hosts=hosts, read_only=read_only,
-                fuse_review=fuse_mode, fuse_review_focus=fuse_review_focus,
-                fuse_mcp_name=self.config.fuse_mcp_name, max_fuse_review_calls=self.config.max_fuse_review_calls,
-                active_guardrails=rules_res.active_names,
-            ),
-            encoding="utf-8", newline="\n",
-        )
         claude_session = await asyncio.to_thread(_detect_claude_session_record)
-        created_ns = time.time_ns()
-        now = round(created_ns / 1e9, 2)
-        spec = {
-            "job_id": job_id, "task_title": task_title.strip(), "model": chosen_model,
-            "workspace_dir": str(ws), "session_key": key, "read_only": bool(read_only),
-            "ssh_hosts": list(hosts), "fuse_review": fuse_mode,
-            "fuse_review_focus": fuse_review_focus, "created_at": now,
-            "created_ns": created_ns, "claude_session": claude_session,
-            "runtime": self._runtime(),
-        }
-        atomic_write_json(files.spec, spec)
-        write_status(files, {"job_id": job_id, "status": JobStatus.QUEUED.value, "title": spec["task_title"],
-                             "model": chosen_model, "session_key": key, "read_only": bool(read_only),
-                             "created_at": now, "resumes": 0, "claude_session": claude_session,
-                             "job_dir": str(files.dir)})
-        self.store.register(job_id, files.dir, spec["task_title"], claude_session=claude_session)
-        entry = session_queue_entry(self.config.locks_dir, key, created_ns, job_id) if key else None
-        if entry is not None:  # FIFO position among this session's turns
-            atomic_write_json(entry, {"job_id": job_id, "job_dir": str(files.dir)})
+
+        def _reserve_and_register() -> tuple[str, JobFiles, dict[str, Any], Optional[Path]]:
+            with FileLock(self.config.locks_dir / "submit_scope.lock"):
+                if norm_scope and not allow_scope_overlap:
+                    conflicts = self._find_active_scope_conflicts(norm_scope, ws)
+                    if conflicts:
+                        parts: list[str] = []
+                        for cjid, cst, ctitle, cpairs in conflicts[:5]:
+                            pstr = ", ".join(f"{a} <-> {b}" for a, b in cpairs[:4])
+                            if len(cpairs) > 4:
+                                pstr += f" (+{len(cpairs) - 4} more)"
+                            parts.append(f'{cjid} ({cst}, "{ctitle}"): [{pstr}]')
+                        extra_c = f" (+{len(conflicts) - 5} more job(s))" if len(conflicts) > 5 else ""
+                        raise ValueError(
+                            f"write_scope overlaps with active job(s): {'; '.join(parts)}{extra_c}. "
+                            "Wait for them to finish, narrow write_scope, or pass allow_scope_overlap=True."
+                        )
+                jid = new_job_id()
+                jfiles = JobFiles(ws / ".workfusion" / "jobs" / jid)
+                jfiles.dir.mkdir(parents=True, exist_ok=False)
+                (jfiles.dir / "artifacts").mkdir()
+                jfiles.prompt.write_text(
+                    build_prompt_document(
+                        job_id=jid, task_title=task_title, task_spec=task_spec, model=chosen_model,
+                        job_dir=jfiles.dir, ssh_hosts=hosts, read_only=read_only,
+                        fuse_review=fuse_mode, fuse_review_focus=fuse_review_focus,
+                        fuse_mcp_name=self.config.fuse_mcp_name, max_fuse_review_calls=self.config.max_fuse_review_calls,
+                        active_guardrails=rules_res.active_names,
+                        write_scope=norm_scope,
+                    ),
+                    encoding="utf-8", newline="\n",
+                )
+                created_ns = time.time_ns()
+                now = round(created_ns / 1e9, 2)
+                jspec: dict[str, Any] = {
+                    "job_id": jid, "task_title": task_title.strip(), "model": chosen_model,
+                    "workspace_dir": str(ws), "session_key": key, "read_only": bool(read_only),
+                    "ssh_hosts": list(hosts), "fuse_review": fuse_mode,
+                    "fuse_review_focus": fuse_review_focus, "created_at": now,
+                    "created_ns": created_ns, "claude_session": claude_session,
+                    "write_scope": norm_scope,
+                    "runtime": self._runtime(),
+                }
+                atomic_write_json(jfiles.spec, jspec)
+                st_init: dict[str, Any] = {
+                    "job_id": jid, "status": JobStatus.QUEUED.value, "title": jspec["task_title"],
+                    "model": chosen_model, "session_key": key, "read_only": bool(read_only),
+                    "created_at": now, "resumes": 0, "claude_session": claude_session,
+                    "job_dir": str(jfiles.dir),
+                }
+                if norm_scope is not None:
+                    st_init["write_scope"] = list(norm_scope)
+                write_status(jfiles, st_init)
+                self.store.register(
+                    jid, jfiles.dir, jspec["task_title"],
+                    claude_session=claude_session, write_scope=norm_scope,
+                )
+                qentry = session_queue_entry(self.config.locks_dir, key, created_ns, jid) if key else None
+                if qentry is not None:  # FIFO position among this session's turns
+                    atomic_write_json(qentry, {"job_id": jid, "job_dir": str(jfiles.dir)})
+                return jid, jfiles, jspec, qentry
+
+        job_id, files, spec, entry = await asyncio.to_thread(_reserve_and_register)
         detached = self._spawn_runner(files.dir)
 
         warnings: list[str] = []
+        if not read_only and norm_scope is None:
+            warnings.append(
+                "No write_scope declared for this write job; concurrent overlap checks and scope verification are skipped."
+            )
         if rules_res.error:
             warnings.append(f"Research guardrails file invalid ({rules_res.path}): {rules_res.error}")
         if not detached:
@@ -357,6 +469,8 @@ class JobManager:
             "next_step": ("Run wait_command with Bash run_in_background=true; you are notified with the "
                           "compact result when the job ends. Do not poll in a loop."),
         }
+        if norm_scope is not None:
+            res["write_scope"] = list(norm_scope)
         if claude_session is not None:
             res["claude_session"] = claude_session
         if warnings:
@@ -391,6 +505,9 @@ class JobManager:
                         "job_dir": str(files.dir)}
             else:
                 full = dict(full)
+            ws_scope = self._write_scope_for(job_id, st)
+            if ws_scope is not None:
+                full["write_scope"] = ws_scope
             cs = self._claude_session_for(job_id, st)
             if cs is not None:
                 full["claude_session"] = cs
@@ -417,6 +534,9 @@ class JobManager:
             "supervisor_log": st.get("supervisor_log") or [],
         }
         compact = {k: v for k, v in progress.items() if v not in (None, [])}
+        ws_scope = self._write_scope_for(job_id, st)
+        if ws_scope is not None:
+            compact["write_scope"] = ws_scope
         alert = st.get("stall_alert")
         if isinstance(alert, dict):
             alert_copy = dict(alert)
@@ -619,11 +739,13 @@ class JobManager:
                 artifacts_dir=str(files.dir / "artifacts"), ssh_hosts=spec.get("ssh_hosts") or [],
                 launches=[x for x in (full.get("launch_commands") or []) if not str(x).startswith("[script ")],
                 gq_root=self.config.gq_root, remote=self.config.verify_remote,
-                workspace_dir=spec.get("workspace_dir"), rules_file=rules_cfg, brief_text=brief_text)
+                workspace_dir=spec.get("workspace_dir"), rules_file=rules_cfg, brief_text=brief_text,
+                write_scope=spec.get("write_scope"))
         gq_root = rt["gq_root"] if "gq_root" in rt else self.config.gq_root
         return {
             "job_id": job_id, "status": st.get("status"), "title": st.get("title"),
             "fuse_review_mode": spec.get("fuse_review"), "read_only": spec.get("read_only"),
+            "write_scope": spec.get("write_scope"),
             "verification": ver, "outcome": report.get("outcome"), "summary": report.get("summary"),
             "numbers": number_evidence(report, ev, ssh_hosts=spec.get("ssh_hosts") or [], gq_root=gq_root),
             "needs_decision": report.get("needs_decision") or [],
@@ -652,6 +774,9 @@ class JobManager:
                 "minutes": round((end - start) / 60, 1) if start else None,
                 "tool_calls": st.get("tool_calls", 0),
             }
+            ws_scope = self._write_scope_for(jid, st)
+            if ws_scope is not None:
+                row["write_scope"] = ws_scope
             cs = self._claude_session_for(jid, st)
             if cs is not None:
                 row["claude_session"] = cs

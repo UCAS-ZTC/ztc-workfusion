@@ -1796,7 +1796,8 @@ def _verify(spec: dict[str, Any], rt: dict[str, Any], files: JobFiles, tracker: 
             remote=bool(rt.get("verify_remote", True)),
             workspace_dir=spec.get("workspace_dir"),
             rules_file=rt.get("rules_file"),
-            brief_text=brief_text)
+            brief_text=brief_text,
+            write_scope=spec.get("write_scope"))
     except Exception as exc:  # noqa: BLE001
         msg = f"verification itself failed: {type(exc).__name__}: {str(exc)[:150]}"
         return {
@@ -1864,6 +1865,8 @@ def write_full_result(files: JobFiles, spec: dict[str, Any], status: dict[str, A
         "session_key": spec.get("session_key"),
         "conversation_id": status.get("conversation_id"),
     }
+    if isinstance(spec.get("write_scope"), list):
+        payload["write_scope"] = list(spec["write_scope"])
     cs = status.get("claude_session")
     if not (isinstance(cs, dict) and cs.get("session_id")):
         cs = spec.get("claude_session")

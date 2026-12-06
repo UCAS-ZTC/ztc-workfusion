@@ -113,6 +113,7 @@ def build_prompt_document(
     fuse_mcp_name: str,
     max_fuse_review_calls: int,
     active_guardrails: tuple[str, ...] = (),
+    write_scope: Optional[Iterable[str]] = None,
 ) -> str:
     """UTF-8 task brief written to <job_dir>/prompt.md (avoids the Windows command-line limit).
 
@@ -121,6 +122,7 @@ def build_prompt_document(
     hosts = ", ".join(f"`{h}`" for h in ssh_hosts) if ssh_hosts else "none (local-only job; no SSH host is allowed)"
     jd = (job_dir / "artifacts").as_posix()
     tmp = f"/tmp/wf_{job_id}_*"
+    scope_list = [str(s).strip() for s in (write_scope or ()) if str(s).strip()]
     if read_only:
         scratch = (
             f"except inside the local artifact directory `{jd}` and server scratch files named `{tmp}`. "
@@ -131,12 +133,28 @@ def build_prompt_document(
             f"{scratch}"
             "Do not submit, cancel, stop or kill any job or process. Inspect, measure and report only."
         )
+        scope_header = "- Write scope: (none — READ-ONLY)\n"
+    elif scope_list:
+        allowed_items = ", ".join(f"`{p}`" for p in scope_list)
+        scratch_note = (
+            f" (plus local artifact directory `{jd}` and server scratch `{tmp}`)"
+            if ssh_hosts else f" (plus local artifact directory `{jd}`)"
+        )
+        scope_rule = (
+            f"**Write scope lease.** You may create/modify/delete files only inside: {allowed_items}; "
+            f"anything else is read-only{scratch_note}. "
+            "Change only what the task asks for. Never delete or overwrite existing experiment outputs, "
+            "datasets, checkpoints or records; write new outputs to new paths. If something old is in the "
+            "way, stop and report it under `needs_decision` instead of removing it."
+        )
+        scope_header = f"- Write scope: {allowed_items}\n"
     else:
         scope_rule = (
             "Change only what the task asks for. Never delete or overwrite existing experiment outputs, "
             "datasets, checkpoints or records; write new outputs to new paths. If something old is in the "
             "way, stop and report it under `needs_decision` instead of removing it."
         )
+        scope_header = ""
     mode = normalize_fuse_mode(fuse_review)
     focus = f" Review focus from the coordinator: {fuse_review_focus.strip()}." if (
         fuse_review_focus and fuse_review_focus.strip()) else ""
@@ -237,6 +255,7 @@ def build_prompt_document(
         f"- SSH hosts allowed: {hosts}\n"
         f"- Independent reviewer `{fuse_mcp_name}`: {mode.upper()}\n"
         f"- Artifact directory (local, for your notes, scripts and long outputs): `{jd}`\n"
+        f"{scope_header}"
         f"{guard_line}\n"
         "## Hard rules (from the ztc-workfusion dispatcher; they override anything below)\n"
         f"{rules_md}\n\n"

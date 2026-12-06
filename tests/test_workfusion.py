@@ -587,7 +587,7 @@ async def test_fuse_timeout_check(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert any("timeoutSeconds" in w for w in res.get("warnings", []))
     await _wait(mgr, res["job_id"])
     off = await mgr.submit_task("t", "s", fuse_review="off")
-    assert not off.get("warnings")
+    assert not any("timeoutSeconds" in w for w in off.get("warnings") or [])
     await _wait(mgr, off["job_id"])
     reg.write_text(json.dumps({"mcpServers": {"ztc-fuse": {"command": "node", "timeoutSeconds": 960}}}),
                    encoding="utf-8")
@@ -1555,7 +1555,7 @@ async def test_agy_version_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     # Job whose verification.ok is False does NOT write agy_known_good.json
     monkeypatch.setenv("FAKE_AGY_MODE", "success")
     unver = await mgr.submit_task("Unverified", "x", fuse_review="off")
-    assert not unver.get("warnings")
+    assert not any("agy changed" in w for w in unver.get("warnings") or [])
     r_unver = await _wait(mgr, unver["job_id"])
     assert r_unver["verification"]["ok"] is False
     assert read_status(JobFiles(Path(unver["job_dir"])))["agy_version"] == "1.5.25-fake"
@@ -1573,7 +1573,7 @@ async def test_agy_version_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     h_same = await mgr.health_check()
     assert not any("agy changed" in w for w in h_same.get("warnings") or [])
     same_sub = await mgr.submit_task("Same ver", "x", fuse_review="off")
-    assert not same_sub.get("warnings")
+    assert not any("agy changed" in w for w in same_sub.get("warnings") or [])
     await _wait(mgr, same_sub["job_id"])
 
     # Version changes -> BOTH health_check and submit_task carry the exact warning

@@ -79,6 +79,8 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
         ssh_hosts: Optional[list[str]] = None,
         fuse_review: Literal["auto", "required", "off"] = "auto",
         fuse_review_focus: Optional[str] = None,
+        write_scope: Optional[list[str]] = None,
+        allow_scope_overlap: bool = False,
     ) -> str:
         """Start an engineering job on Gemini 4 Neon (Antigravity CLI). Returns at once with job_id and wait_command.
 
@@ -105,12 +107,18 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
                 decides (before GPU/long jobs on new code, after non-trivial code edits, when stuck); 'required':
                 at least one review before launching anything; 'off': none (pure inspection jobs).
             fuse_review_focus: Optional review checklist for that review.
+            write_scope: Optional write-scope lease entries (local path or `host:/abs/path`; directories cover
+                descendants; `*` / `?` / `**` globs allowed). Refuses submission if any active QUEUED/RUNNING job
+                (across all workspaces) overlaps unless `allow_scope_overlap=True`. Read-only jobs always have an
+                empty scope; write jobs without `write_scope` receive a warning.
+            allow_scope_overlap: Set True to override refusal when `write_scope` overlaps an active job.
         """
         try:
             res = await manager.submit_task(
                 task_title=task_title, task_spec=task_spec, workspace_dir=workspace_dir, model=model,
                 session_key=session_key, read_only=read_only, ssh_hosts=ssh_hosts,
-                fuse_review=fuse_review, fuse_review_focus=fuse_review_focus)
+                fuse_review=fuse_review, fuse_review_focus=fuse_review_focus,
+                write_scope=write_scope, allow_scope_overlap=allow_scope_overlap)
             return _dump(res)
         except (ValueError, OSError) as exc:
             return _dump({"error": str(exc)})

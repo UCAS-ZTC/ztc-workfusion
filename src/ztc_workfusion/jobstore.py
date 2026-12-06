@@ -80,6 +80,7 @@ class JobStore:
         job_dir: Path,
         title: str,
         claude_session: Optional[dict[str, Any]] = None,
+        write_scope: Optional[list[str]] = None,
     ) -> None:
         entry: dict[str, Any] = {
             "job_id": job_id,
@@ -89,6 +90,8 @@ class JobStore:
         }
         if claude_session is not None:
             entry["claude_session"] = claude_session
+        if write_scope is not None:
+            entry["write_scope"] = list(write_scope)
         atomic_write_json(self.index_dir / f"{job_id}.json", entry)
 
     def read_entry(self, job_id: str) -> Optional[dict[str, Any]]:

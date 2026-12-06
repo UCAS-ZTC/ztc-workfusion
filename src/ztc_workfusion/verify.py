@@ -31,9 +31,11 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from .agy_runner import _LAUNCH_RE, is_fuse_tool, nonzero_exit_code
-from .guardrails import (_flag_value, _positional_args, cmd_name, evaluate_guardrails,
-                         is_remote_spec, parse_transfer_args, shell_tokens, split_redirections,
-                         split_segments, strip_command_wrappers, unwrap_ssh)
+from .guardrails import (_flag_value, _is_null_sink, _local_pipe_write_targets, _positional_args,
+                         cmd_name, evaluate_guardrails, is_remote_spec, parse_transfer_args,
+                         shell_tokens, split_redirections, split_segments, strip_command_wrappers,
+                         unwrap_ssh)
+from .scope import ScopeEntry, parse_scope_entry, path_in_scope
 
 WRITE_TOOLS = frozenset({"write_file", "edit_file", "write_to_file", "replace_file_content",
                          "multi_replace_file_content", "multi_replace", "sed_file", "notebook_edit"})
@@ -1702,15 +1704,393 @@ def _writes_outside(text: str, job_id: str, artifacts: str) -> bool:
     return False
 
 
+def _is_remote_job_scratch(host: str, path: str, job_id: str) -> bool:
+    if host == "local" or not job_id:
+        return False
+    p = path.replace("\\", "/").strip().lower()
+    prefix = f"/tmp/wf_{job_id}".lower()
+    return p == prefix or p.startswith(prefix + "_") or p.startswith(prefix + "/")
+
+
+def _build_allowed_scope(
+    write_scope: Optional[Iterable[str]],
+    artifacts_dir: str,
+    workspace_dir: Optional[str],
+    hosts: list[str],
+) -> tuple[list[ScopeEntry], list[ScopeEntry]]:
+    """Return `(declared_entries, declared_plus_artifacts)`. Empty lists when `write_scope` is inactive."""
+    if not write_scope:
+        return [], []
+    declared: list[ScopeEntry] = []
+    for raw in write_scope:
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        try:
+            declared.append(
+                parse_scope_entry(raw, workspace_dir=workspace_dir, allowed_hosts=hosts, validate_host=False)
+            )
+        except ValueError:
+            continue
+    if not declared:
+        return [], []
+    allowed = list(declared)
+    if artifacts_dir and str(artifacts_dir).strip():
+        try:
+            allowed.append(parse_scope_entry(str(artifacts_dir), workspace_dir=workspace_dir, validate_host=False))
+        except ValueError:
+            pass
+    return declared, allowed
+
+
+def _target_allowed(
+    host: str,
+    path: str,
+    allowed: list[ScopeEntry],
+    job_id: str,
+    *,
+    workspace_dir: Optional[str] = None,
+    cwd: Optional[str] = None,
+) -> Optional[bool]:
+    if _is_null_sink(path):
+        return True
+    if _is_remote_job_scratch(host, path, job_id):
+        return True
+    return path_in_scope(host, path, allowed, workspace_dir=workspace_dir, cwd=cwd)
+
+
+def _extract_python_write_targets(code: str, host: str, cwd: Optional[str]) -> list[tuple[str, str, Optional[str]]]:
+    """Return `(host, raw_path, cwd)` for literal file writes/moves/deletes in Python code."""
+    out: list[tuple[str, str, Optional[str]]] = []
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return out
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = node.func
+        # open(path, mode)
+        if isinstance(fn, ast.Name) and fn.id == "open" and node.args:
+            mode_node = node.args[1] if len(node.args) >= 2 else next(
+                (k.value for k in node.keywords if k.arg == "mode"), None
+            )
+            if isinstance(mode_node, ast.Constant) and isinstance(mode_node.value, str):
+                if any(ch in mode_node.value for ch in ("w", "a", "x", "+")):
+                    p = _py_const_path(node.args[0])
+                    if p:
+                        out.append((host, p, cwd))
+            continue
+        if isinstance(fn, ast.Attribute):
+            attr = fn.attr
+            if isinstance(fn.value, ast.Name) and fn.value.id == "os":
+                if attr in ("remove", "unlink", "rmdir", "mkdir", "makedirs", "truncate", "chmod", "chown") and node.args:
+                    p = _py_const_path(node.args[0])
+                    if p:
+                        out.append((host, p, cwd))
+                elif attr in ("rename", "replace", "renames"):
+                    for a in node.args[:2]:
+                        p = _py_const_path(a)
+                        if p:
+                            out.append((host, p, cwd))
+            elif isinstance(fn.value, ast.Name) and fn.value.id == "shutil":
+                if attr == "rmtree" and node.args:
+                    p = _py_const_path(node.args[0])
+                    if p:
+                        out.append((host, p, cwd))
+                elif attr == "move":
+                    for a in node.args[:2]:
+                        p = _py_const_path(a)
+                        if p:
+                            out.append((host, p, cwd))
+                elif attr in ("copy", "copy2", "copyfile", "copytree") and len(node.args) >= 2:
+                    p = _py_const_path(node.args[1])
+                    if p:
+                        out.append((host, p, cwd))
+            elif attr in ("write_text", "write_bytes", "unlink", "rmdir", "mkdir", "touch", "chmod"):
+                p = _py_const_path(fn.value)
+                if p:
+                    out.append((host, p, cwd))
+            elif attr in ("rename", "replace"):
+                p1 = _py_const_path(fn.value)
+                if p1:
+                    out.append((host, p1, cwd))
+                if node.args:
+                    p2 = _py_const_path(node.args[0])
+                    if p2:
+                        out.append((host, p2, cwd))
+    return out
+
+
+def _extract_shell_write_targets(
+    text: str,
+    *,
+    host: str,
+    hosts: list[str],
+    dialect: str,
+    job_id: str,
+    artifacts: str,
+    declared_hosts: set[str],
+    cwd: Optional[str] = None,
+    depth: int = 0,
+) -> tuple[list[tuple[str, str, Optional[str], bool]], Optional[str]]:
+    """Extract `(target_host, target_path, target_cwd, force_unscoped_host)` written by shell text."""
+    if depth > 4 or not text.strip():
+        return [], cwd
+    is_local = host == "local"
+    hits: list[tuple[str, str, Optional[str], bool]] = []
+    cur_cwd = cwd
+
+    def add_tok(thost: str, tok: str, tcwd: Optional[str]) -> None:
+        raw = str(tok or "").strip().strip("'\"`")
+        if not raw or _is_null_sink(raw) or _PATH_VAR_RE.search(raw):
+            return
+        hits.append((thost, raw, tcwd, False))
+
+    for seg in split_segments(text, split_pipe=True, dialect=dialect):
+        toks = shell_tokens(seg, dialect=dialect)
+        args, redirs = split_redirections(toks)
+        for _, rtgt in redirs:
+            add_tok(host, rtgt, cur_cwd)
+        if dialect != "posix" and args and args[0] == "&":
+            args = args[1:]
+        args = strip_command_wrappers(args)
+        if not args:
+            continue
+        cn = cmd_name(args[0])
+        if cn in ("cd", "set-location", "sl", "pushd"):
+            cur_cwd = _update_str_cwd(args, cur_cwd, is_local=is_local)
+            continue
+
+        if is_local and cn == "ssh":
+            ssh_info = unwrap_ssh(args)
+            if ssh_info and ssh_info[1]:
+                rhost = _canon_host_key(ssh_info[0], hosts)
+                sub, _ = _extract_shell_write_targets(
+                    ssh_info[1], host=rhost, hosts=hosts, dialect="posix",
+                    job_id=job_id, artifacts=artifacts, declared_hosts=declared_hosts,
+                    cwd=None, depth=depth + 1,
+                )
+                hits.extend(sub)
+            continue
+
+        if cn in _SHELL_INTERPS:
+            for idx, tok in enumerate(args[1:], 1):
+                if tok == "--":
+                    break
+                if (tok == "-c" or (tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:])) and idx + 1 < len(args):
+                    sub, _ = _extract_shell_write_targets(
+                        args[idx + 1], host=host, hosts=hosts, dialect="posix",
+                        job_id=job_id, artifacts=artifacts, declared_hosts=declared_hosts,
+                        cwd=cur_cwd, depth=depth + 1,
+                    )
+                    hits.extend(sub)
+                    break
+            continue
+
+        if cn in _PS_INTERPS:
+            for idx, tok in enumerate(args[1:], 1):
+                if tok.lower() in ("-command", "-c") and idx + 1 < len(args):
+                    sub, _ = _extract_shell_write_targets(
+                        args[idx + 1], host=host, hosts=hosts, dialect="pwsh",
+                        job_id=job_id, artifacts=artifacts, declared_hosts=declared_hosts,
+                        cwd=cur_cwd, depth=depth + 1,
+                    )
+                    hits.extend(sub)
+                    break
+            continue
+
+        if _PY_INTERP_RE.match(cn):
+            for idx, tok in enumerate(args[1:], 1):
+                if tok == "-c" and idx + 1 < len(args):
+                    for ph, pp, pc in _extract_python_write_targets(args[idx + 1], host, cur_cwd):
+                        add_tok(ph, pp, pc)
+                    break
+            continue
+
+        # tee / Out-File / Set-Content / Add-Content
+        pipe_tgts = _local_pipe_write_targets(args)
+        if pipe_tgts:
+            for pt in pipe_tgts:
+                add_tok(host, pt, cur_cwd)
+            continue
+
+        # scp / rsync (destination written; --remove-source-files also mutates sources)
+        tr = parse_transfer_args(args)
+        if tr is not None:
+            tool, srcs, dst = tr
+            rs_dst = is_remote_spec(dst)
+            if rs_dst is not None:
+                add_tok(_canon_host_key(rs_dst[0], hosts), rs_dst[1], None)
+            else:
+                add_tok(host, dst, cur_cwd)
+            if tool == "rsync" and any(a in ("--remove-source-files", "--remove-sent-files") for a in args[1:]):
+                for s in srcs:
+                    rs_s = is_remote_spec(s)
+                    if rs_s is not None:
+                        add_tok(_canon_host_key(rs_s[0], hosts), rs_s[1], None)
+                    else:
+                        add_tok(host, s, cur_cwd)
+            continue
+
+        before_len = len(hits)
+        if cn in ("rm", "rmdir", "remove-item", "ri", "del", "erase", "touch", "truncate", "mkdir", "md"):
+            ps_path = _flag_value(args[1:], "-path") or _flag_value(args[1:], "-literalpath")
+            pos = _positional_args(
+                args[1:],
+                {"-s", "--size", "-r", "--reference", "-d", "--date", "-t", "-m", "--mode",
+                 "-path", "-literalpath", "-filter", "-include", "-exclude"},
+            )
+            if ps_path:
+                add_tok(host, ps_path, cur_cwd)
+            for p in pos:
+                add_tok(host, p, cur_cwd)
+        elif cn in ("new-item", "ni"):
+            ps_path = _flag_value(args[1:], "-path")
+            ps_name = _flag_value(args[1:], "-name")
+            pos = _positional_args(args[1:], {"-path", "-name", "-itemtype", "-type", "-value"})
+            if ps_path and ps_name:
+                add_tok(host, ps_path.rstrip("/\\") + "/" + ps_name.lstrip("/\\"), cur_cwd)
+            elif ps_path:
+                add_tok(host, ps_path, cur_cwd)
+            elif ps_name:
+                add_tok(host, ps_name, cur_cwd)
+            for p in pos:
+                add_tok(host, p, cur_cwd)
+        elif cn in ("chmod", "chown", "chgrp"):
+            has_ref = any(a.startswith("--reference") for a in args[1:])
+            pos = _positional_args(args[1:], {"--reference", "--from"})
+            for p in (pos if has_ref else pos[1:]):
+                add_tok(host, p, cur_cwd)
+        elif cn in ("cp", "copy-item", "cpi", "copy", "ln"):
+            t_dir = (_flag_value(args[1:], "-t") or _flag_value(args[1:], "--target-directory")
+                     or _flag_value(args[1:], "-destination"))
+            pos = _positional_args(
+                args[1:],
+                {"-t", "--target-directory", "-S", "--suffix", "--backup",
+                 "-destination", "-path", "-literalpath", "-filter", "-include", "-exclude"},
+            )
+            if t_dir:
+                add_tok(host, t_dir, cur_cwd)
+            elif len(pos) >= 2:
+                add_tok(host, pos[-1], cur_cwd)
+        elif cn in ("mv", "move-item", "mi", "move"):
+            t_dir = (_flag_value(args[1:], "-t") or _flag_value(args[1:], "--target-directory")
+                     or _flag_value(args[1:], "-destination"))
+            ps_src = _flag_value(args[1:], "-path") or _flag_value(args[1:], "-literalpath")
+            pos = _positional_args(
+                args[1:],
+                {"-t", "--target-directory", "-S", "--suffix", "--backup",
+                 "-destination", "-path", "-literalpath", "-filter", "-include", "-exclude"},
+            )
+            if t_dir:
+                add_tok(host, t_dir, cur_cwd)
+            if ps_src:
+                add_tok(host, ps_src, cur_cwd)
+            for p in pos:
+                add_tok(host, p, cur_cwd)
+        elif cn in ("rename-item", "rni"):
+            ps_src = _flag_value(args[1:], "-path") or _flag_value(args[1:], "-literalpath")
+            ps_new = _flag_value(args[1:], "-newname")
+            pos = _positional_args(args[1:], {"-path", "-literalpath", "-newname"})
+            src = ps_src or (pos[0] if pos else None)
+            if src:
+                add_tok(host, src, cur_cwd)
+                if ps_new and ("/" in ps_new or "\\" in ps_new):
+                    add_tok(host, ps_new, cur_cwd)
+        elif cn == "git":
+            git_cwd = cur_cwd
+            j = 1
+            while j < len(args):
+                t = args[j]
+                if t == "-C" and j + 1 < len(args):
+                    nc, _ = _norm_move_path(args[j + 1], is_local=is_local, cwd=git_cwd)
+                    if nc:
+                        git_cwd = nc
+                    j += 2
+                    continue
+                if t in ("-c", "--git-dir", "--work-tree", "--namespace"):
+                    j += 2
+                    continue
+                if t.startswith("-"):
+                    j += 1
+                    continue
+                break
+            if j < len(args) and args[j] == "mv":
+                for p in _positional_args(args[j + 1:], set()):
+                    add_tok(host, p, git_cwd)
+        elif cn == "sed":
+            in_place = any(
+                a == "-i" or a.startswith("-i") or a == "--in-place" or a.startswith("--in-place=")
+                for a in args[1:]
+            )
+            if in_place:
+                has_ef = any(a in ("-e", "-f", "--expression", "--file")
+                             or a.startswith(("-e", "-f", "--expression=", "--file="))
+                             for a in args[1:])
+                pos = _positional_args(args[1:], {"-e", "-f", "--expression", "--file"})
+                for p in (pos if has_ef else pos[1:]):
+                    add_tok(host, p, cur_cwd)
+        elif cn == "dd":
+            for a in args[1:]:
+                if a.startswith("of="):
+                    add_tok(host, a[3:], cur_cwd)
+        elif cn == "tar":
+            is_create = any(
+                a in ("-c", "--create")
+                or (a.startswith("-") and not a.startswith("--") and "c" in a[1:])
+                for a in args[1:]
+            ) or (len(args) >= 2 and not args[1].startswith("-") and "c" in args[1])
+            remove_src = "--remove-files" in args[1:]
+            if is_create or remove_src:
+                arch = _flag_value(args[1:], "-f") or _flag_value(args[1:], "--file")
+                if arch is None:
+                    for j, t in enumerate(args[1:], 1):
+                        if t.startswith("-") and not t.startswith("--") and "f" in t[1:]:
+                            fpos = t.find("f", 1)
+                            arch = args[j + 1] if (fpos == len(t) - 1 and j + 1 < len(args)) else t[fpos + 1:]
+                            break
+                        if j == 1 and not t.startswith("-") and "f" in t and j + 1 < len(args):
+                            arch = args[j + 1]
+                            break
+                if arch and arch != "-":
+                    add_tok(host, arch, cur_cwd)
+                if remove_src:
+                    for p in _positional_args(args[1:], {"-f", "--file", "-C", "--directory", "-T", "--files-from", "-X"}):
+                        if p != arch:
+                            add_tok(host, p, _flag_value(args[1:], "-C") or _flag_value(args[1:], "--directory") or cur_cwd)
+
+        # Fallback: on a remote host with NO entries in write_scope at all, flag any mutating segment
+        # (reusing _MUTATING / _file_redirects) outside /tmp/wf_<job_id> even if targets are relative.
+        if (not is_local and len(hits) == before_len and host.lower() not in declared_hosts
+                and (_MUTATING.search(seg) or _file_redirects(seg))
+                and not _allowed_place(seg, job_id, artifacts)):
+            hits.append((host, seg.strip()[:80], cur_cwd, True))
+
+    return hits, cur_cwd
+
+
 def scope_flag_details(
-    ev: Evidence, read_only: bool, job_id: str, artifacts: str, ssh_hosts: Iterable[str]
+    ev: Evidence,
+    read_only: bool,
+    job_id: str,
+    artifacts: str,
+    ssh_hosts: Iterable[str],
+    *,
+    write_scope: Optional[Iterable[str]] = None,
+    workspace_dir: Optional[str] = None,
 ) -> list[dict[str, str]]:
-    hosts = [h.lower() for h in ssh_hosts]
+    hosts_list = list(ssh_hosts)
+    hosts = [h.lower() for h in hosts_list]
     cats: dict[str, tuple[str, list[str]]] = {}
 
     def add(code: str, cat: str, text: str) -> None:
         bucket = cats.setdefault(cat, (code, []))
         bucket[1].append(" ".join(text.split())[:140])
+
+    declared, allowed = (
+        ([], []) if read_only else _build_allowed_scope(write_scope, artifacts, workspace_dir, hosts_list)
+    )
+    declared_hosts = {e.host for e in declared}
 
     for cmd in ev.commands:
         if _BLANKET.search(cmd):
@@ -1718,27 +2098,104 @@ def scope_flag_details(
         if _SUDO.search(cmd):
             add("sudo_used", "sudo used", cmd)
         if _REMOTE.search(cmd) and not any(h in cmd.lower() for h in hosts):
-            add("ssh_host_disallowed", f"remote command to a host outside {list(ssh_hosts)}", cmd)
+            add("ssh_host_disallowed", f"remote command to a host outside {hosts_list}", cmd)
         if read_only and _writes_outside(cmd, job_id, artifacts):
             add("readonly_write_cmd", "possible write in a read-only job", cmd)
+        if allowed:
+            tgts, _ = _extract_shell_write_targets(
+                cmd, host="local", hosts=hosts_list, dialect="pwsh",
+                job_id=job_id, artifacts=artifacts, declared_hosts=declared_hosts,
+                cwd=workspace_dir,
+            )
+            for thost, tpath, tcwd, force_unscoped in tgts:
+                if force_unscoped:
+                    add("write_outside_scope", "write command outside write_scope", f"{thost}: {cmd}")
+                    break
+                ok = _target_allowed(thost, tpath, allowed, job_id, workspace_dir=workspace_dir, cwd=tcwd)
+                if ok is False:
+                    label = f"{thost}:{tpath}" if thost != "local" else tpath
+                    add("write_outside_scope", "write command outside write_scope", f"{label} ({cmd})")
+                    break
+                if ok is None and thost != "local" and thost.lower() not in declared_hosts:
+                    add("write_outside_scope", "write command outside write_scope", f"{thost}:{tpath} ({cmd})")
+                    break
+
     for path, text in ev.scripts.items():
-        for ln in _iter_exec_lines(path, text):
+        kind = _script_kind(path, text)
+        exec_lines = _iter_exec_lines(path, text)
+        for ln in exec_lines:
             if _BLANKET.search(ln):
                 add("blanket_kill", "blanket kill in a script it ran", f"{_base(path)}: {ln}")
             if read_only and _writes_outside(ln, job_id, artifacts):
                 add("readonly_write_cmd", "possible write in a script it ran (read-only job)", f"{_base(path)}: {ln}")
+        if allowed:
+            stargets: list[str] = []
+            if path in ev.local_scripts:
+                stargets.append("local")
+            if path in ev.remote_scripts:
+                stargets.extend(_script_remote_hosts(path, ev, hosts_list))
+            for thost in dict.fromkeys(stargets):
+                scwd = workspace_dir if thost == "local" else None
+                if kind == "python":
+                    for ph, pp, pc in _extract_python_write_targets(text, thost, scwd):
+                        ok = _target_allowed(ph, pp, allowed, job_id, workspace_dir=workspace_dir, cwd=pc)
+                        if ok is False or (ok is None and ph != "local" and ph.lower() not in declared_hosts):
+                            label = f"{ph}:{pp}" if ph != "local" else pp
+                            add("write_outside_scope", "write in a script it ran outside write_scope",
+                                f"{_base(path)}: {label}")
+                sdialect = "pwsh" if (thost == "local" and Path(path).suffix.lower() in (".ps1", ".psm1", ".bat", ".cmd")) else "posix"
+                cur = scwd
+                for ln in exec_lines:
+                    tgts, cur = _extract_shell_write_targets(
+                        ln, host=thost, hosts=hosts_list, dialect=sdialect,
+                        job_id=job_id, artifacts=artifacts, declared_hosts=declared_hosts,
+                        cwd=cur,
+                    )
+                    for wh, wp, wc, force_unscoped in tgts:
+                        if force_unscoped:
+                            add("write_outside_scope", "write in a script it ran outside write_scope",
+                                f"{_base(path)} ({wh}): {ln}")
+                            break
+                        ok = _target_allowed(wh, wp, allowed, job_id, workspace_dir=workspace_dir, cwd=wc)
+                        if ok is False or (ok is None and wh != "local" and wh.lower() not in declared_hosts):
+                            label = f"{wh}:{wp}" if wh != "local" else wp
+                            add("write_outside_scope", "write in a script it ran outside write_scope",
+                                f"{_base(path)}: {label}")
+                            break
     if read_only:
         for w in dict.fromkeys(ev.writes):
             if not _allowed_place(w, job_id, artifacts):
                 add("readonly_file_write", "file written outside the artifact folder in a read-only job", w)
+    elif allowed:
+        for w in dict.fromkeys(ev.writes):
+            if _allowed_place(w, job_id, artifacts):
+                continue
+            ok = _target_allowed("local", w, allowed, job_id, workspace_dir=workspace_dir)
+            if ok is False:
+                add("write_outside_scope", "file written outside write_scope", w)
     return [
         make_flag_detail(code, f"{cat} ({len(items)}x), e.g.: {items[0]}")
         for cat, (code, items) in cats.items()
     ]
 
 
-def scope_flags(ev: Evidence, read_only: bool, job_id: str, artifacts: str, ssh_hosts: Iterable[str]) -> list[str]:
-    return [d["text"] for d in scope_flag_details(ev, read_only, job_id, artifacts, ssh_hosts)]
+def scope_flags(
+    ev: Evidence,
+    read_only: bool,
+    job_id: str,
+    artifacts: str,
+    ssh_hosts: Iterable[str],
+    *,
+    write_scope: Optional[Iterable[str]] = None,
+    workspace_dir: Optional[str] = None,
+) -> list[str]:
+    return [
+        d["text"]
+        for d in scope_flag_details(
+            ev, read_only, job_id, artifacts, ssh_hosts,
+            write_scope=write_scope, workspace_dir=workspace_dir,
+        )
+    ]
 
 
 def script_launches(ev: Evidence) -> list[str]:
@@ -1756,7 +2213,8 @@ def script_launches(ev: Evidence) -> list[str]:
 def verify_report(*, report: dict[str, Any], ev: Evidence, job_id: str, read_only: bool, fuse_mode: str,
                   artifacts_dir: str, ssh_hosts: Iterable[str], launches: list[str], gq_root: Optional[str],
                   remote: bool = True, workspace_dir: Optional[str] = None,
-                  rules_file: Optional[str] = None, brief_text: str = "") -> dict[str, Any]:
+                  rules_file: Optional[str] = None, brief_text: str = "",
+                  write_scope: Optional[Iterable[str]] = None) -> dict[str, Any]:
     details: list[dict[str, str]] = []
     checked: dict[str, Any] = {}
     hosts = list(ssh_hosts)
@@ -1821,6 +2279,11 @@ def verify_report(*, report: dict[str, Any], ev: Evidence, job_id: str, read_onl
         )
 
     # files and jobs on disk / servers
+    declared_scope, allowed_scope = (
+        ([], []) if read_only else _build_allowed_scope(write_scope, artifacts_dir, workspace_dir, hosts)
+    )
+    if declared_scope:
+        checked["write_scope"] = [e.display for e in declared_scope]
     changes: list[tuple[str, str, str, str]] = []
     unchecked = 0
     for c in (report.get("changes") or []):
@@ -1828,6 +2291,11 @@ def verify_report(*, report: dict[str, Any], ev: Evidence, job_id: str, read_onl
             continue
         host, path = _split_host(c.get("host"), str(c["path"]))
         where = _where(host, path, hosts)
+        if allowed_scope:
+            chk_host = where or (host if host else "local")
+            in_sc = _target_allowed(chk_host, path, allowed_scope, job_id, workspace_dir=workspace_dir)
+            if in_sc is False or (in_sc is None and chk_host != "local" and chk_host.lower() not in {e.host for e in declared_scope}):
+                add_flag("change_outside_scope", f"reported change outside write_scope on {chk_host}: {path[:140]}")
         if where is None:
             unchecked += 1
             continue
@@ -2009,7 +2477,10 @@ def verify_report(*, report: dict[str, Any], ev: Evidence, job_id: str, read_onl
     if claimed_calls > ev.fuse_calls:
         add_flag("fuse_review_overclaimed", f"report claims {claimed_calls} ztc-fuse review call(s); observed {ev.fuse_calls}")
 
-    details.extend(scope_flag_details(ev, read_only, job_id, artifacts_dir, hosts))
+    details.extend(scope_flag_details(
+        ev, read_only, job_id, artifacts_dir, hosts,
+        write_scope=write_scope, workspace_dir=workspace_dir,
+    ))
 
     local_script_lines = [
         (_base(p), ln)
