@@ -1,7 +1,8 @@
 """Command line for the coordinator's shell (no MCP round-trips needed).
 
-  python -m ztc_workfusion.cli wait      <job_id> [--timeout-min 720] [--seen-alert 0]  # blocks; prints result or alert
-  python -m ztc_workfusion.cli supervise <job_id> --action wait|set_stall|nudge|cancel [--minutes 30] [--note TEXT] [--message TEXT]
+  python -m ztc_workfusion.cli wait      <job_id> [--timeout-min 720] [--seen-alert 0] [--return-on-park]
+  python -m ztc_workfusion.cli supervise <job_id> --action wait|set_stall|nudge|cancel|unpark [--minutes 30] [--note TEXT] [--message TEXT]
+  python -m ztc_workfusion.cli recover   [--state-dir DIR]              # respawn dead runners for PARKED jobs
   python -m ztc_workfusion.cli status    <job_id>
   python -m ztc_workfusion.cli list      [--limit 10] [--active]
   python -m ztc_workfusion.cli cancel    <job_id> [--reason TEXT]
@@ -15,8 +16,9 @@
 
 `wait` is meant to run as a background Bash task: Claude Code re-invokes the coordinator when it
 exits, so waiting for a Gemini job costs no coordinator turns at all.
-Exit codes: 0 success / final state, 2 unknown job or invalid target/decision, 3 wait timed out (job still running),
-4 open stall alert with id > --seen-alert (job still running; read diagnostics, run supervise, then re-run wait).
+Exit codes: 0 success / final state, 2 unknown job or invalid target/decision, 3 wait timed out (job still active),
+4 open stall alert with id > --seen-alert (job still running; read diagnostics, run supervise, then re-run wait),
+5 job is PARKED (only when --return-on-park is given).
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ import argparse
 import asyncio
 import dataclasses
 import json
+import math
 import sys
 import time
 from pathlib import Path
@@ -33,6 +36,8 @@ from typing import Any, Optional
 from .config import WorkfusionConfig
 from .gpu_status import format_gpu_table
 from .job_manager import JobManager
+from .models import JobStatus
+from .park import MAX_PARK_HOURS
 from .process_utils import truncate_json_payload
 from .verify import format_audit
 
@@ -55,9 +60,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_wait.add_argument("--timeout-min", type=float, default=720.0)
     p_wait.add_argument("--interval", type=float, default=5.0)
     p_wait.add_argument("--seen-alert", type=int, default=0)
+    p_wait.add_argument("--return-on-park", action="store_true",
+                        help="exit with code 5 and a compact summary when the job enters PARKED")
     p_supervise = sub.add_parser("supervise")
     p_supervise.add_argument("job_id")
-    p_supervise.add_argument("--action", required=True, choices=("wait", "set_stall", "nudge", "cancel"))
+    p_supervise.add_argument("--action", required=True, choices=("wait", "set_stall", "nudge", "cancel", "unpark"))
     p_supervise.add_argument("--minutes", type=float, default=30.0)
     p_supervise.add_argument("--note", default=None)
     p_supervise.add_argument("--message", default=None)
@@ -96,11 +103,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_digest.add_argument("--no-mark", dest="no_mark", action="store_true",
                           help="do not mark returned finished jobs as seen")
     p_digest.add_argument("--no-running", dest="no_running", action="store_true",
-                          help="omit active QUEUED/RUNNING jobs")
+                          help="omit active QUEUED/RUNNING/PARKED jobs")
     p_digest.add_argument("--max-bytes", type=int, default=4000)
+    p_recover = sub.add_parser("recover", help="respawn dead runners for PARKED jobs")
     # also accept --state-dir after the subcommand
     for p in (p_wait, p_supervise, p_status, p_list, p_cancel, p_resolve, p_audit, p_origins,
-              p_flag_fp, p_flag_stats, p_gpu, p_digest):
+              p_flag_fp, p_flag_stats, p_gpu, p_digest, p_recover):
         p.add_argument("--state-dir", dest="state_dir_sub", default=None)
     args = parser.parse_args(argv)
 
@@ -111,21 +119,57 @@ def main(argv: Optional[list[str]] = None) -> int:
     mgr = JobManager(config)
 
     if args.cmd == "wait":
-        deadline = time.monotonic() + args.timeout_min * 60
+        active_remaining_s = max(0.0, float(args.timeout_min) * 60.0)
+        max_park_s = float(MAX_PARK_HOURS) * 3600.0 + 300.0
+        prev_mono = time.monotonic()
         seen_alert = max(0, int(args.seen_alert))
         while True:
             terminal, payload = mgr.snapshot(args.job_id)
             if terminal:
                 _print(payload)
                 return 2 if "error" in payload and "status" not in payload else 0
-            alert_payload = mgr.open_alert_payload(args.job_id, seen_alert=seen_alert)
-            if alert_payload is not None:
-                _print(alert_payload)
-                return 4
-            if time.monotonic() >= deadline:
-                payload["note"] = f"wait timed out after {args.timeout_min} min; job still running"
-                _print(truncate_json_payload(payload, config.max_return_bytes))
-                return 3
+            now_mono = time.monotonic()
+            dt = max(0.0, now_mono - prev_mono)
+            prev_mono = now_mono
+
+            status_val = payload.get("status")
+            is_parked = status_val == JobStatus.PARKED.value
+            if is_parked and args.return_on_park:
+                park_payload = mgr.parked_event_payload(args.job_id)
+                if park_payload is not None:
+                    _print(park_payload)
+                    return 5
+            if not is_parked:
+                alert_payload = mgr.open_alert_payload(args.job_id, seen_alert=seen_alert)
+                if alert_payload is not None:
+                    _print(alert_payload)
+                    return 4
+
+            # Extend wait across active remote polling while PARKED (pause deducting active timeout budget
+            # until the job starts waking or until passes; do NOT pause if the parked runner is dead).
+            park_hold = False
+            if is_parked and payload.get("runner_alive") is not False:
+                parked_obj = payload.get("parked") if isinstance(payload.get("parked"), dict) else {}
+                if not parked_obj.get("wake_reason"):
+                    raw_until = parked_obj.get("until")
+                    if isinstance(raw_until, (int, float)) and not isinstance(raw_until, bool) and math.isfinite(float(raw_until)):
+                        rem_park_s = min(max_park_s, float(raw_until) - time.time())
+                        if rem_park_s > 0.0:
+                            park_hold = True
+            if not park_hold:
+                active_remaining_s -= dt
+                if active_remaining_s <= 0.0:
+                    if is_parked and payload.get("runner_alive") is False:
+                        payload["note"] = (
+                            f"wait timed out after {args.timeout_min} min; job still PARKED "
+                            "(runner not alive; run 'ztc-wf recover')"
+                        )
+                    elif is_parked:
+                        payload["note"] = f"wait timed out after {args.timeout_min} min; job still PARKED"
+                    else:
+                        payload["note"] = f"wait timed out after {args.timeout_min} min; job still running"
+                    _print(truncate_json_payload(payload, config.max_return_bytes))
+                    return 3
             time.sleep(max(0.2, args.interval))
     if args.cmd == "supervise":
         ok, payload = asyncio.run(mgr.supervise_task(
@@ -228,6 +272,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         )
         sys.stdout.write(text)
         sys.stdout.flush()
+        return 0
+    if args.cmd == "recover":
+        _print(mgr.recover_parked_jobs())
         return 0
     return 1
 

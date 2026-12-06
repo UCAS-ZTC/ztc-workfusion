@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .fsutil import FileLock, atomic_write_json, read_json
+from .park import count_park_progress, format_utc_iso, summarize_wait_for
 from .verify import _tokens, extract_flag_details
 
 ALL_SCOPE_KEY = "_all"
@@ -470,6 +471,107 @@ def _pack_finished(items: list[dict[str, Any]], budget: int) -> tuple[list[str],
     return blocks, shown_ids
 
 
+def _fmt_duration_short(seconds: Optional[float]) -> str:
+    if seconds is None or seconds < 0:
+        return "?m"
+    mins = seconds / 60.0
+    if mins < 60.0:
+        return f"{mins:.1f}m"
+    hrs = int(mins // 60)
+    rem_m = int(mins % 60)
+    return f"{hrs}h{rem_m:02d}m"
+
+
+def build_parked_item(
+    job_id: str,
+    st: dict[str, Any],
+    *,
+    now_epoch: Optional[float] = None,
+    runner_is_alive: bool = True,
+) -> dict[str, Any]:
+    now = time.time() if now_epoch is None else float(now_epoch)
+    parked = st.get("parked") if isinstance(st.get("parked"), dict) else {}
+    since = _safe_float(parked.get("since"))
+    until = _safe_float(parked.get("until"))
+    parked_s = max(0.0, now - since) if since is not None else None
+    done, total = count_park_progress(parked)
+    raw_pc = parked.get("park_count") if parked.get("park_count") is not None else st.get("park_count")
+    park_count = int(raw_pc) if isinstance(raw_pc, int) and not isinstance(raw_pc, bool) else 1
+    host_errors = parked.get("host_errors") if isinstance(parked.get("host_errors"), dict) else {}
+    err_since_map = parked.get("host_error_since") if isinstance(parked.get("host_error_since"), dict) else {}
+    oldest_err_s: Optional[float] = None
+    if host_errors and err_since_map:
+        starts = [float(v) for k, v in err_since_map.items() if k in host_errors and _safe_float(v) is not None]
+        if starts:
+            oldest_err_s = max(0.0, now - min(starts))
+    return {
+        "job_id": job_id,
+        "title": st.get("title") or "",
+        "status": "PARKED",
+        "since": since,
+        "until": until,
+        "parked_seconds": parked_s,
+        "park_count": park_count,
+        "done": done,
+        "total": total,
+        "waiting": summarize_wait_for(parked.get("wait_for"), parked.get("states"), max_items=4, max_chars=140),
+        "wake_reason": str(parked["wake_reason"]) if parked.get("wake_reason") else None,
+        "error_hosts": len(host_errors),
+        "error_age_seconds": oldest_err_s,
+        "runner_alive": bool(runner_is_alive),
+    }
+
+
+def format_parked_line(item: dict[str, Any], *, title_cap: int = 36, wait_cap: int = 72) -> str:
+    jid = str(item["job_id"])
+    title = _one_line(item.get("title") or "", title_cap)
+    since_iso = format_utc_iso(item.get("since"))
+    dur_s = _fmt_duration_short(_safe_float(item.get("parked_seconds")))
+    pc = int(item.get("park_count") or 1)
+    done = int(item.get("done") or 0)
+    total = int(item.get("total") or 0)
+    wait_s = _one_line(item.get("waiting") or "(no conditions)", wait_cap)
+    until_iso = format_utc_iso(item.get("until"))
+    line = (
+        f'- {jid} "{title}" | parked since={since_iso} ({dur_s}) '
+        f"| #{pc} {done}/{total} | wait={wait_s} | until={until_iso}"
+    )
+    if item.get("wake_reason"):
+        line += f" | waking={item['wake_reason']}"
+    err_hosts = int(item.get("error_hosts") or 0)
+    if err_hosts > 0:
+        e_age = _safe_float(item.get("error_age_seconds"))
+        age_part = f"({_fmt_duration_short(e_age)})" if e_age is not None else ""
+        line += f" | poll_err={err_hosts}{age_part}"
+    if item.get("runner_alive") is False:
+        line += " | [needs recover]"
+    return line
+
+
+def _pack_parked(items: list[dict[str, Any]], budget: int) -> list[str]:
+    """Pack parked one-line entries into `budget` UTF-8 bytes."""
+    if not items or budget <= 0:
+        return []
+    lines: list[str] = []
+    used = 0
+    for item in items:
+        ln = format_parked_line(item)
+        sep = 1 if lines else 0
+        sz = _utf8_len(ln) + sep
+        if used + sz <= budget:
+            lines.append(ln)
+            used += sz
+            continue
+        if not lines:
+            for tcap, wcap in ((24, 42), (16, 24), (10, 12)):
+                cand = format_parked_line(item, title_cap=tcap, wait_cap=wcap)
+                if _utf8_len(cand) <= budget:
+                    lines.append(cand)
+                    break
+        break
+    return lines
+
+
 def _pack_active(items: list[dict[str, Any]], budget: int) -> list[str]:
     """Pack active one-line entries into `budget` UTF-8 bytes."""
     if not items or budget <= 0:
@@ -503,92 +605,133 @@ def render_digest(
     mark_seen: bool,
     max_bytes: int = DEFAULT_DIGEST_MAX_BYTES,
     note: Optional[str] = None,
+    parked: Optional[list[dict[str, Any]]] = None,
 ) -> tuple[str, list[str]]:
     """Render a compact UTF-8 digest strictly within `max_bytes`.
 
-    Returns `(text, shown_finished_ids)`. Splits budget fairly between finished and active sections
-    when both are present, and appends an explicit cut count when items are omitted.
+    Returns `(text, shown_finished_ids)`. Splits budget fairly between finished, active, and parked
+    sections when present, and appends an explicit cut count when items are omitted.
     """
+    parked_list = list(parked) if (include_running and parked) else []
+    active_list = list(active) if include_running else []
+    total_active = len(active_list) + len(parked_list)
+
     budget = max(MIN_DIGEST_MAX_BYTES, min(int(max_bytes), MAX_DIGEST_MAX_BYTES))
     hdr_parts = [f"DIGEST ({scope_label}) | unseen_finished={len(finished)}"]
     if include_running:
-        hdr_parts.append(f"active={len(active)}")
+        hdr_parts.append(f"active={total_active}")
+        if parked_list:
+            hdr_parts.append(f"parked={len(parked_list)}")
     header = " | ".join(hdr_parts)
     if note:
         header += f" | {note}"
 
-    if not finished and (not include_running or not active):
+    if not finished and (not include_running or (not active_list and not parked_list)):
         msg = header + "\n(no unseen finished jobs" + (" and no active jobs" if include_running else "") + ")\n"
         return _clip_utf8(msg, budget), []
 
     fin_hdr = f"FINISHED ({len(finished)}):\n" if finished else ""
-    act_hdr = f"ACTIVE ({len(active)}):\n" if (include_running and active) else ""
+    act_hdr = f"ACTIVE ({len(active_list)}):\n" if active_list else ""
+    park_hdr = f"PARKED ({len(parked_list)}):\n" if parked_list else ""
 
     # Try full rendering first (no footer reservation needed if everything fits).
     full_fin_blocks = [format_finished_block(it) for it in finished]
-    full_act_lines = [format_active_line(it) for it in active] if include_running else []
+    full_act_lines = [format_active_line(it) for it in active_list]
+    full_park_lines = [format_parked_line(it) for it in parked_list]
     full_parts = [header]
     if full_fin_blocks:
         full_parts.append(fin_hdr + "\n\n".join(full_fin_blocks))
     if full_act_lines:
         full_parts.append(act_hdr + "\n".join(full_act_lines))
+    if full_park_lines:
+        full_parts.append(park_hdr + "\n".join(full_park_lines))
     full_text = "\n\n".join(full_parts) + "\n"
     if _utf8_len(full_text) <= budget:
         return full_text, [it["job_id"] for it in finished]
 
     # Budget is tight: reserve room for header, section headers, separators, and worst-case cut footer.
-    def _cut_footer(cut_f: int, cut_a: int) -> str:
+    def _cut_footer(cut_f: int, cut_a: int, cut_p: int) -> str:
         bits: list[str] = []
         if cut_f > 0:
             extra = " (not marked seen)" if mark_seen else ""
             bits.append(f"{cut_f} finished{extra}")
         if cut_a > 0:
             bits.append(f"{cut_a} active")
+        if cut_p > 0:
+            bits.append(f"{cut_p} parked")
         if not bits:
             return ""
         return f"… cut: {', '.join(bits)} (max_bytes={budget})"
 
-    worst_footer = _cut_footer(len(finished), len(active) if include_running else 0)
+    worst_footer = _cut_footer(len(finished), len(active_list), len(parked_list))
     overhead = _utf8_len(header) + _utf8_len(worst_footer) + 6  # newlines + trailing newline
     if finished:
         overhead += _utf8_len(fin_hdr) + 2
-    if include_running and active:
+    if active_list:
         overhead += _utf8_len(act_hdr) + 2
+    if parked_list:
+        overhead += _utf8_len(park_hdr) + 2
     body_budget = max(0, budget - overhead)
 
     fin_blocks: list[str] = []
     shown_fin_ids: list[str] = []
     act_lines: list[str] = []
+    park_lines: list[str] = []
 
-    if finished and include_running and active:
-        full_act_sz = _utf8_len("\n".join(full_act_lines))
-        # Fair split: reserve up to 35% of body budget for active lines (minimum ~1 line when room exists),
-        # give the rest to finished blocks, then recycle any unused finished bytes back to active.
-        act_share = min(full_act_sz, max(int(body_budget * 0.35), min(110, body_budget // 2)))
-        fin_share = max(0, body_budget - act_share)
+    def _pack_live(live_budget: int) -> tuple[list[str], list[str]]:
+        if active_list and parked_list:
+            full_p_sz = _utf8_len("\n".join(full_park_lines))
+            full_a_sz = _utf8_len("\n".join(full_act_lines))
+            p_share = min(full_p_sz, max(live_budget // 2, live_budget - full_a_sz))
+            a_share = max(0, live_budget - p_share)
+            al = _pack_active(active_list, a_share)
+            a_used = _utf8_len("\n".join(al)) if al else 0
+            pl = _pack_parked(parked_list, max(0, live_budget - a_used))
+            p_used = _utf8_len("\n".join(pl)) if pl else 0
+            if len(al) < len(active_list) and (live_budget - p_used) > a_share:
+                al = _pack_active(active_list, max(0, live_budget - p_used))
+            return al, pl
+        if active_list:
+            return _pack_active(active_list, live_budget), []
+        if parked_list:
+            return [], _pack_parked(parked_list, live_budget)
+        return [], []
+
+    has_live = bool(active_list or parked_list)
+    if finished and has_live:
+        full_live_sz = (
+            (_utf8_len("\n".join(full_act_lines)) if full_act_lines else 0)
+            + (_utf8_len("\n".join(full_park_lines)) if full_park_lines else 0)
+        )
+        live_share = min(full_live_sz, max(int(body_budget * 0.35), min(110, body_budget // 2)))
+        fin_share = max(0, body_budget - live_share)
         fin_blocks, shown_fin_ids = _pack_finished(finished, fin_share)
         fin_used = _utf8_len("\n\n".join(fin_blocks)) if fin_blocks else 0
-        rem_for_act = max(0, body_budget - fin_used)
-        act_lines = _pack_active(active, rem_for_act)
-        # If active still didn't use its share and finished was cut, try fitting extra finished blocks
+        act_lines, park_lines = _pack_live(max(0, body_budget - fin_used))
         if len(shown_fin_ids) < len(finished):
-            act_used = _utf8_len("\n".join(act_lines)) if act_lines else 0
-            extra_fin_budget = max(0, body_budget - act_used)
+            live_used = (
+                (_utf8_len("\n".join(act_lines)) if act_lines else 0)
+                + (_utf8_len("\n".join(park_lines)) if park_lines else 0)
+            )
+            extra_fin_budget = max(0, body_budget - live_used)
             if extra_fin_budget > fin_share:
                 fin_blocks, shown_fin_ids = _pack_finished(finished, extra_fin_budget)
     elif finished:
         fin_blocks, shown_fin_ids = _pack_finished(finished, body_budget)
-    elif include_running and active:
-        act_lines = _pack_active(active, body_budget)
+    elif has_live:
+        act_lines, park_lines = _pack_live(body_budget)
 
     parts = [header]
     if fin_blocks:
         parts.append(fin_hdr + "\n\n".join(fin_blocks))
     if act_lines:
         parts.append(act_hdr + "\n".join(act_lines))
+    if park_lines:
+        parts.append(park_hdr + "\n".join(park_lines))
     cut_f = len(finished) - len(shown_fin_ids)
-    cut_a = (len(active) - len(act_lines)) if include_running else 0
-    footer = _cut_footer(cut_f, cut_a)
+    cut_a = len(active_list) - len(act_lines)
+    cut_p = len(parked_list) - len(park_lines)
+    footer = _cut_footer(cut_f, cut_a, cut_p)
     if footer:
         parts.append(footer)
     text = "\n\n".join(parts) + "\n"

@@ -48,7 +48,15 @@ def build_instructions(cfg: WorkfusionConfig) -> str:
         "to touch) and a session_key per workstream (pass ssh_hosts=[] for a local-only job with no SSH); "
         "(2) run the returned wait_command with Bash "
         "run_in_background=true and continue or end the turn: you are notified with the compact result when the "
-        "job ends (exit 0) or when a stall alert opens (exit 4); never poll in a loop; "
+        "job ends (exit 0) or when a stall alert opens (exit 4); never poll in a loop. "
+        "When a worker launches long remote work (> ~15 min), it may park (`outcome='parked'`, non-terminal "
+        "status `PARKED`, unless `park_policy='off'`): the runner releases the concurrency slot, keeps the "
+        "session lock, polls remote `gq_ids` / `path_exists` read-only over SSH without stall alerts, and "
+        "auto-resumes the same conversation when done (or at `max_hours`). `wait` keeps waiting across parks "
+        "and extends its timeout automatically (pass `--return-on-park` to exit 5 with a parked summary); use "
+        "`wf_supervise_task(action='unpark')` to resume early, `wf_cancel_task` to cancel, `replace_parked=True` "
+        "to cancel-and-replace a parked job on the same `session_key`, or `ztc-wf recover` (also automatic on "
+        "MCP server startup) to respawn a dead parked runner; "
         "(3) on exit code 4 (event='stall_alert'), agy is NOT stopped automatically — read alert.diagnostics "
         "(active tool/command/seconds, local Windows Job processes & CPU/IO deltas, agy_cli.log tail, remote "
         "ssh/scp host and command). If the active command runs on a remote server, inspect that server yourself "
@@ -80,6 +88,15 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
 
     @contextlib.asynccontextmanager
     async def _lifespan(_server: MCPServer) -> AsyncIterator[None]:
+        try:
+            rec = await asyncio.to_thread(manager.recover_parked_jobs)
+            if rec.get("recovered") or rec.get("cancelled") or rec.get("failed"):
+                logger.info(
+                    "Recovered parked jobs on startup: recovered=%s cancelled=%s failed=%s",
+                    rec.get("recovered"), rec.get("cancelled"), rec.get("failed"),
+                )
+        except Exception as exc:  # noqa: BLE001 - recovery must never break server startup
+            logger.warning("Parked job recovery on startup failed: %s", exc)
         stop_event = asyncio.Event()
         abort_event = threading.Event()
         poll_task: Optional[asyncio.Task[None]] = None
@@ -123,6 +140,8 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
         write_scope: Optional[list[str]] = None,
         allow_scope_overlap: bool = False,
         stall_minutes: Optional[float] = None,
+        park_policy: Literal["auto", "off"] = "auto",
+        replace_parked: bool = False,
     ) -> str:
         """Start an engineering job on Gemini 4 Neon (Antigravity CLI). Returns at once with job_id and wait_command.
 
@@ -159,6 +178,11 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
                 (default 30). Clamped to 3-720 (with a warning if clamped); stored in spec/status and shown in
                 poll/list/digest. Active MCP call grace (timeoutSeconds + 120 s) still applies on top, and the
                 unattended backstop uses max(unattended, 2 * stall_minutes) per job (0 = off).
+            park_policy: 'auto' (default) allows the worker to end a turn with outcome='parked' to release
+                its concurrency slot while the runner polls remote gq_ids/path_exists read-only over SSH and
+                auto-resumes the same conversation; 'off' omits parking instructions and rejects parking.
+            replace_parked: When session_key already has a PARKED job, submission is refused unless True,
+                in which case the parked job is cancelled first.
         """
         try:
             res = await manager.submit_task(
@@ -166,7 +190,7 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
                 session_key=session_key, read_only=read_only, ssh_hosts=ssh_hosts,
                 fuse_review=fuse_review, fuse_review_focus=fuse_review_focus,
                 write_scope=write_scope, allow_scope_overlap=allow_scope_overlap,
-                stall_minutes=stall_minutes)
+                stall_minutes=stall_minutes, park_policy=park_policy, replace_parked=replace_parked)
             return _dump(res)
         except (ValueError, OSError) as exc:
             return _dump({"error": str(exc)})
@@ -198,14 +222,14 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
     @mcp.tool()
     async def wf_supervise_task(
         job_id: str,
-        action: Literal["wait", "set_stall", "nudge", "cancel"],
+        action: Literal["wait", "set_stall", "nudge", "cancel", "unpark"],
         minutes: float = 30,
         note: Optional[str] = None,
         message: Optional[str] = None,
         alert_id: Optional[int] = None,
     ) -> str:
-        """Apply a supervisor decision to an active job (after `wait` exits with code 4 on a stall alert, or
-        anytime while queued/running for `set_stall` / `cancel`).
+        """Apply a supervisor decision to an active job (after `wait` exits with code 4 on a stall alert,
+        anytime while queued/running/parked for `set_stall` / `cancel`, or while `PARKED` for `unpark`).
 
         Writes a uniquely numbered decision to `<job_dir>/supervisor.json` (applied once by the runner):
         - `wait`: acknowledge the alert and keep agy running untouched for `minutes` (re-alerts with a new id if
@@ -216,19 +240,21 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
           acknowledges/closes it automatically.
         - `nudge`: stop the agy process tree and resume the same conversation with a continuation prompt quoting
           `message` when provided (counts toward `resumes`).
+        - `unpark`: resume a `PARKED` job now without waiting for remote conditions (conditions are reported as
+          not yet met; quotes `message`/`note` in the continuation brief; respawns a dead parked runner if needed).
         - `cancel`: cancel the job (same effect as `wf_cancel_task`).
         For `wait`/`nudge`, ties the decision to `alert_id` (defaulting to the currently open/acked alert) so a
         late decision is ignored as stale if the job already recovered. Refuses terminal jobs clearly.
 
         Args:
             job_id: Active job id.
-            action: 'wait', 'set_stall', 'nudge', or 'cancel'.
+            action: 'wait', 'set_stall', 'nudge', 'cancel', or 'unpark'.
             minutes: For action='wait', minutes to suppress re-alerting (0 < minutes <= 1440, default 30).
                 For action='set_stall', new stall threshold in minutes (clamped to 3-720, default 30).
             note: Optional short rationale logged in `status.json` `supervisor_log`.
-            message: Optional instruction appended to the worker's continuation prompt on `nudge`.
+            message: Optional instruction appended to the worker's continuation prompt on `nudge` or `unpark`.
             alert_id: Optional stall alert id this decision responds to (guards against acting on a cleared alert;
-                unused for `set_stall` and `cancel`).
+                unused for `set_stall`, `unpark`, and `cancel`).
         """
         _, payload = await manager.supervise_task(
             job_id=job_id, action=action, minutes=minutes, note=note, message=message,
@@ -254,7 +280,7 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
 
         Args:
             limit: Maximum rows (1-50).
-            active_only: Only queued / running jobs.
+            active_only: Only queued / running / parked jobs.
         """
         return _dump(manager.list_jobs(limit=limit, active_only=active_only))
 
@@ -265,7 +291,7 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
         mark_seen: bool = True,
         max_bytes: int = 4000,
     ) -> str:
-        """Compact digest of unseen finished jobs (newest first) plus one line per QUEUED/RUNNING job.
+        """Compact digest of unseen finished jobs (newest first) plus one line per QUEUED/RUNNING/PARKED job.
 
         Tracks seen finished job IDs per Claude conversation in `<state_dir>/digest_seen.json` (or `_all` when
         `scope="all"`). When truncated to `max_bytes`, only shown finished jobs are marked seen so a follow-up
