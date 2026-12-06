@@ -24,6 +24,17 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from .models import JobStatus
+from .park import (
+    DEFAULT_PARK_HOURS,
+    DEFAULT_POLL_SECONDS,
+    MAX_PARK_HOURS,
+    MAX_PARKS_PER_JOB,
+    MAX_POLL_SECONDS,
+    MAX_WAIT_FOR_ITEMS,
+    MIN_PARK_HOURS,
+    MIN_POLL_SECONDS,
+    normalize_park_policy,
+)
 from .process_utils import kill_process_tree
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -114,6 +125,8 @@ def build_prompt_document(
     max_fuse_review_calls: int,
     active_guardrails: tuple[str, ...] = (),
     write_scope: Optional[Iterable[str]] = None,
+    park_policy: str = "auto",
+    gq_enabled: bool = True,
 ) -> str:
     """UTF-8 task brief written to <job_dir>/prompt.md (avoids the Windows command-line limit).
 
@@ -248,6 +261,44 @@ def build_prompt_document(
         f"- Active guardrails: {', '.join(active_guardrails)} (checked automatically after completion)\n"
         if active_guardrails else ""
     )
+    policy = normalize_park_policy(park_policy, default="auto")
+    if policy == "auto" and ssh_hosts:
+        example_host = ssh_hosts[0]
+        gq_hint = (
+            f'`{{"host": "{example_host}", "gq_ids": ["job_id_1", "job_id_2"]}}` '
+            "(satisfied when every id reaches a terminal `gq` state: `done`, `failed`, or `cancelled`) or "
+            if gq_enabled else ""
+        )
+        gq_note = "" if gq_enabled else (
+            " (`ZTC_WF_GQ_ROOT` is not configured for this server, so use `path_exists` rather than `gq_ids`.)"
+        )
+        park_header = "- Park policy: AUTO (use `outcome: \"parked\"` instead of waiting on long remote work)\n"
+        park_section = (
+            "\n## Parking on long remote work\n\n"
+            "When you have launched remote work expected to take longer than ~15 minutes and nothing useful "
+            "is left to do before it ends, do **NOT** wait in foreground loops (`gq wait`, `sleep`, repeated "
+            "polling). Instead, end this turn cleanly with `outcome: \"parked\"`, a valid `park` object, and "
+            "everything done so far in the report (`changes`, `server_jobs`, `checks`, `numbers`, `artifacts`, "
+            "`fuse_review`). The runner frees the concurrency slot while keeping your session locked, polls "
+            "the remote conditions read-only over SSH, and automatically resumes **this same conversation** "
+            "with your `resume_prompt` plus each condition's observed final state (including `gq` exit code "
+            "and log path when available, or a timeout notice if `max_hours` expires).\n\n"
+            f"- `wait_for` (1–{MAX_WAIT_FOR_ITEMS} total conditions; each item has `host` in your allowed "
+            f"ssh_hosts and **either** `gq_ids` or `path_exists`, never both): {gq_hint}"
+            f'`{{"host": "{example_host}", "path_exists": "/abs/path/to/done.sentinel"}}` '
+            f"(prefer an atomic sentinel file written at job completion, because file existence alone does "
+            f"not mean writing finished).{gq_note}\n"
+            "- `resume_prompt`: concise instructions for what to inspect and finish after wake-up.\n"
+            f"- `max_hours` (optional, `{MIN_PARK_HOURS}`–`{MAX_PARK_HOURS}`, default `{int(DEFAULT_PARK_HOURS)}`) "
+            f"and `poll_seconds` (optional, `{MIN_POLL_SECONDS}`–`{MAX_POLL_SECONDS}`, default `{DEFAULT_POLL_SECONDS}`).\n"
+            f"- **Never park on local processes** (every local process dies when your turn exits). "
+            f"Max {MAX_PARKS_PER_JOB} parks per job (the {MAX_PARKS_PER_JOB + 1}th request ends as `partial` "
+            "with a blocking flag). If the task asks only to submit remote work and stop without follow-up, "
+            "finish with `outcome: \"success\"` instead of `\"parked\"`.\n"
+        )
+    else:
+        park_header = ""
+        park_section = ""
     rules_md = "\n".join(f"{i}. {r}" for i, r in enumerate(rules, 1))
     return (
         f"# Engineering task: {task_title.strip()}\n\n"
@@ -256,9 +307,11 @@ def build_prompt_document(
         f"- Independent reviewer `{fuse_mcp_name}`: {mode.upper()}\n"
         f"- Artifact directory (local, for your notes, scripts and long outputs): `{jd}`\n"
         f"{scope_header}"
+        f"{park_header}"
         f"{guard_line}\n"
         "## Hard rules (from the ztc-workfusion dispatcher; they override anything below)\n"
-        f"{rules_md}\n\n"
+        f"{rules_md}\n"
+        f"{park_section}\n"
         "Project rules: follow the workspace GEMINI.md (loaded automatically).\n\n"
         "## Task\n\n"
         f"{task_spec.strip()}\n"
@@ -467,6 +520,49 @@ class StreamTracker:
         self.active_tool = None
         self.result = None
         self.config_problem = None
+
+    def to_snapshot(self) -> dict[str, Any]:
+        """Serialize accumulated cross-turn counters/traces for PARKED crash recovery."""
+        return {
+            "version": 1,
+            "conversation_id": self.conversation_id,
+            "tool_calls": int(self.tool_calls),
+            "tool_errors": int(self.tool_errors),
+            "consecutive_failures": int(self.consecutive_failures),
+            "tokens": int(self.tokens),
+            "last_text": str(self.last_text)[-1500:],
+            "trace": list(self.trace),
+            "history": list(self.history)[-1000:],
+            "launches": list(self.launches)[-100:],
+            "step_errors": list(self.step_errors)[-50:],
+            "fuse_calls": int(self.fuse_calls),
+            "fuse_failed": int(self.fuse_failed),
+        }
+
+    def restore_snapshot(self, snap: dict[str, Any]) -> None:
+        """Restore accumulated counters/traces written by `to_snapshot()`."""
+        if not isinstance(snap, dict):
+            return
+        conv = snap.get("conversation_id")
+        self.conversation_id = str(conv) if isinstance(conv, str) and conv.strip() else self.conversation_id
+        for attr in ("tool_calls", "tool_errors", "consecutive_failures", "tokens", "fuse_calls", "fuse_failed"):
+            raw = snap.get(attr)
+            if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+                setattr(self, attr, raw)
+        if isinstance(snap.get("last_text"), str):
+            self.last_text = snap["last_text"][-1500:]
+        if isinstance(snap.get("trace"), list):
+            self.trace.clear()
+            for item in snap["trace"]:
+                if isinstance(item, str):
+                    self.trace.append(item)
+        if isinstance(snap.get("history"), list):
+            self.history = [x for x in snap["history"] if isinstance(x, str)][-1000:]
+        if isinstance(snap.get("launches"), list):
+            self.launches = [x for x in snap["launches"] if isinstance(x, str)][-100:]
+        if isinstance(snap.get("step_errors"), list):
+            self.step_errors = [x for x in snap["step_errors"] if isinstance(x, str)][-50:]
+        self.begin_attempt()
 
     @property
     def active_mcp(self) -> dict[Any, str]:
