@@ -9,7 +9,9 @@
   runner.log        runner diagnostics
   runner.lock       held by the live runner (OS lock; free = runner gone)
   cancel.request    created by wf_cancel_task; the runner kills agy and exits CANCELLED
-  supervisor.json   ordered supervisor decisions (wait|set_stall|nudge|cancel), each applied once by the runner
+  supervisor.json   ordered supervisor decisions (wait|set_stall|nudge|cancel|unpark), each applied once by the runner
+  park_state.json   persisted PARKED state snapshot for crash/reboot recovery (deleted before resuming agy)
+  recover.stamp     spawn throttle + respawn attempt counter for PARKED recovery
   full_result.json  final payload (report or error), never truncated
   resolution.json   written when a failed terminal job is resolved or superseded
   flag_verdicts.json coordinator false-positive verdicts keyed by verification flag code
@@ -34,7 +36,7 @@ from .models import JobStatus, is_terminal_value
 
 JOB_ID_RE = re.compile(r"^wf_\d{8}_\d{6}_[0-9a-f]{6}$")
 RESOLUTION_ACTORS = frozenset({"coordinator", "user", "auto"})
-SUPERVISOR_ACTIONS = frozenset({"wait", "set_stall", "nudge", "cancel"})
+SUPERVISOR_ACTIONS = frozenset({"wait", "set_stall", "nudge", "cancel", "unpark"})
 SUPERVISOR_ACTORS = frozenset({"coordinator", "user", "backstop"})
 FAILED_REPORT_OUTCOMES = frozenset({"failed", "blocked"})
 SUCCEEDED_REPORT_OUTCOMES = frozenset({"success", "partial"})
@@ -64,6 +66,8 @@ class JobFiles:
     cancel = property(lambda self: self.dir / "cancel.request")
     supervisor = property(lambda self: self.dir / "supervisor.json")
     supervisor_lock = property(lambda self: self.dir / "supervisor.lock")
+    park_state = property(lambda self: self.dir / "park_state.json")
+    recover_stamp = property(lambda self: self.dir / "recover.stamp")
     full_result = property(lambda self: self.dir / "full_result.json")
     resolution = property(lambda self: self.dir / "resolution.json")
     flag_verdicts = property(lambda self: self.dir / "flag_verdicts.json")
@@ -180,6 +184,8 @@ def append_supervisor_decision(
     message: Optional[str] = None,
     alert_id: Optional[int] = None,
     attempt_resumes: Optional[int] = None,
+    attempt_park_resumes: Optional[int] = None,
+    attempt_park_count: Optional[int] = None,
     only_if_all_applied: Optional[set[str]] = None,
     created_at: Optional[float] = None,
 ) -> Optional[dict[str, Any]]:
@@ -231,6 +237,10 @@ def append_supervisor_decision(
             record["alert_id"] = int(alert_id)
         if attempt_resumes is not None and not isinstance(attempt_resumes, bool):
             record["attempt_resumes"] = int(attempt_resumes)
+        if attempt_park_resumes is not None and not isinstance(attempt_park_resumes, bool):
+            record["attempt_park_resumes"] = int(attempt_park_resumes)
+        if attempt_park_count is not None and not isinstance(attempt_park_count, bool):
+            record["attempt_park_count"] = int(attempt_park_count)
         if act in ("wait", "set_stall"):
             record["minutes"] = float(30.0 if minutes is None else minutes)
         if message is not None and str(message).strip():
@@ -369,13 +379,32 @@ def runner_alive(files: JobFiles) -> bool:
 RUNNER_START_GRACE_S = 60.0
 
 
+def has_active_park_state(files: JobFiles) -> bool:
+    """True if `<job_dir>/park_state.json` exists and records `active: true`."""
+    data = read_json(files.park_state, default=None)
+    return isinstance(data, dict) and data.get("active") is True
+
+
+def job_effectively_parked(files: JobFiles, st: Optional[dict[str, Any]] = None) -> bool:
+    """True when a non-terminal job is PARKED (including crash between park_state.json and status.json writes)."""
+    status_data = st if st is not None else read_status(files)
+    status = status_data.get("status")
+    if is_terminal_value(status):
+        return False
+    if status == JobStatus.PARKED.value:
+        return True
+    return has_active_park_state(files)
+
+
 def job_still_pending(files: JobFiles) -> bool:
-    """True while a job may still run: not terminal and its runner is alive or still starting."""
+    """True while a job may still run: not terminal and its runner is alive, starting, or awaiting PARKED recovery."""
     st = read_status(files)
     if is_terminal_value(st.get("status")):
         return False
     if runner_alive(files):
         return True
+    if job_effectively_parked(files, st):
+        return not files.cancel.exists()
     if st.get("runner_started_at"):
         return False  # runner started and is gone: dead
     return time.time() - float(st.get("created_at") or 0) < RUNNER_START_GRACE_S

@@ -102,6 +102,8 @@ FLAG_SEVERITIES: dict[str, str] = {
     "bulk_pull_size": "blocking",
     "append_only_local_edit": "blocking",
     "append_only_unlocked": "blocking",
+    "park_invalid": "blocking",
+    "park_limit_reached": "blocking",
     "verification_error": "blocking",
 }
 KNOWN_FLAG_CODES: frozenset[str] = frozenset(FLAG_SEVERITIES)
@@ -135,6 +137,8 @@ _LEGACY_FLAG_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"^bulk pull exceeds max_bytes"), "bulk_pull_size"),
     (re.compile(r"^local edit of "), "append_only_local_edit"),
     (re.compile(r" written without "), "append_only_unlocked"),
+    (re.compile(r"^(?:invalid park request|park rejected|park requested while park_policy)"), "park_invalid"),
+    (re.compile(r"^park limit reached\b"), "park_limit_reached"),
     (re.compile(r"^verification itself failed:"), "verification_error"),
 )
 
@@ -2339,7 +2343,8 @@ def verify_report(*, report: dict[str, Any], ev: Evidence, job_id: str, read_onl
                   artifacts_dir: str, ssh_hosts: Iterable[str], launches: list[str], gq_root: Optional[str],
                   remote: bool = True, workspace_dir: Optional[str] = None,
                   rules_file: Optional[str] = None, brief_text: str = "",
-                  write_scope: Optional[Iterable[str]] = None) -> dict[str, Any]:
+                  write_scope: Optional[Iterable[str]] = None,
+                  extra_flags: Optional[Iterable[tuple[str, str]]] = None) -> dict[str, Any]:
     details: list[dict[str, str]] = []
     checked: dict[str, Any] = {}
     hosts = list(ssh_hosts)
@@ -2647,6 +2652,9 @@ def verify_report(*, report: dict[str, Any], ev: Evidence, job_id: str, read_onl
     for rf in rule_flags:
         code, _ = classify_legacy_flag(rf)
         add_flag(code, rf)
+    for extra_code, extra_text in (extra_flags or ()):
+        if extra_code and extra_text:
+            add_flag(str(extra_code), str(extra_text))
 
     # Stable sort: blocking flags first, then info flags.
     blocking = [d for d in details if d["severity"] == "blocking"]

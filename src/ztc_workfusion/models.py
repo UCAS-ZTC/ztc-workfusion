@@ -8,6 +8,7 @@ from enum import Enum
 class JobStatus(str, Enum):
     QUEUED = "QUEUED"  # written at submit; runner waits for a session lock / concurrency slot
     RUNNING = "RUNNING"  # agy process is running
+    PARKED = "PARKED"  # agy stopped, concurrency slot released, session lock held, polling remote conditions
     SUCCESS = "SUCCESS"  # agy returned a result (check report.outcome for the task's own verdict)
     CIRCUIT_BROKEN = "CIRCUIT_BROKEN"  # tool-call cap or consecutive-failure cap hit; agy killed
     AUTH_REQUIRED = "AUTH_REQUIRED"  # agy sign-in expired: user must run interactive `agy`
@@ -19,7 +20,7 @@ class JobStatus(str, Enum):
 
     @property
     def is_terminal(self) -> bool:
-        return self not in (JobStatus.QUEUED, JobStatus.RUNNING)
+        return self not in (JobStatus.QUEUED, JobStatus.RUNNING, JobStatus.PARKED)
 
 
 TERMINAL_VALUES = frozenset(s.value for s in JobStatus if s.is_terminal)

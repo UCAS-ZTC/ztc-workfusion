@@ -7,9 +7,10 @@
         "success",
         "partial",
         "blocked",
-        "failed"
+        "failed",
+        "parked"
       ],
-      "description": "Verdict on the task itself: success = every requested step done and checked; partial = some done; blocked = could not proceed (see needs_decision); failed = attempted and did not work."
+      "description": "Verdict on the task itself: success = every requested step done and checked; partial = some done; blocked = could not proceed (see needs_decision); failed = attempted and did not work; parked = waiting on long remote work (requires valid `park` object; runner resumes this conversation automatically when done)."
     },
     "summary": {
       "type": "string",
@@ -195,6 +196,55 @@
         "type": "string"
       },
       "description": "Questions only the coordinator can answer (research choices, deletions, sudo, test-set use)."
+    },
+    "park": {
+      "type": "object",
+      "description": "Only when outcome is 'parked': remote conditions for the runner to poll read-only before auto-resuming this same conversation.",
+      "properties": {
+        "wait_for": {
+          "type": "array",
+          "description": "Remote wait conditions (1 to 50 total conditions). Each item specifies `host` and either `gq_ids` or `path_exists` (never both).",
+          "items": {
+            "type": "object",
+            "properties": {
+              "host": {
+                "type": "string",
+                "description": "Allowed SSH host alias from this job's ssh_hosts (never local/localhost)."
+              },
+              "gq_ids": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Shell-safe gq job ids; satisfied when every id reaches a terminal gq state (done, failed, or cancelled)."
+              },
+              "path_exists": {
+                "type": "string",
+                "description": "Shell-safe remote absolute POSIX path (e.g. a sentinel file) that must exist."
+              }
+            },
+            "required": [
+              "host"
+            ]
+          }
+        },
+        "resume_prompt": {
+          "type": "string",
+          "description": "Concise instructions for what to do when the waited-on remote work finishes (or times out)."
+        },
+        "max_hours": {
+          "type": "number",
+          "description": "Maximum hours to remain parked before auto-resuming with a timeout notice (0.25 to 168, default 48)."
+        },
+        "poll_seconds": {
+          "type": "integer",
+          "description": "Seconds between read-only SSH polls per host (60 to 1800, default 120)."
+        }
+      },
+      "required": [
+        "wait_for",
+        "resume_prompt"
+      ]
     }
   },
   "required": [
