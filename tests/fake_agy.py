@@ -3,7 +3,11 @@
 Behaviour is chosen by environment variables:
   FAKE_AGY_MODE      success | huge_output | plain_text | auth_error | quota_error | circuit_breaker |
                      nonzero_loop | slow | stall_once | stall_always | stall_then_recover | mcp_slow |
-                     log_progress | log_bg_only | report_failed | report_blocked | clean_success
+                     log_progress | log_bg_only | report_failed | report_blocked | clean_success |
+                     park_sequence | park_invalid | park_extra_tools
+  FAKE_AGY_PARK_TIMES number of turns to emit outcome='parked' before returning 'success' (default 1)
+  FAKE_AGY_PARK_JSON  optional JSON object overriding the emitted `park` payload
+  FAKE_AGY_CALL_LOG   append JSON line {pid, conv_in, conv, prompt, call_num} per invocation
   FAKE_AGY_DELAY     seconds to sleep before the result (default 0.05; 'slow' sleeps 30)
   FAKE_AGY_GATE_FILE path whose appearance unblocks 'stall_then_recover' (max wait 30s)
   FAKE_AGY_PIDFILE   write own PID here (cancel tests)
@@ -182,6 +186,87 @@ def main() -> int:
         for i in range(2, 30):
             _tool(conv, i, "ls /missing", exit_code=2)
             time.sleep(0.01)
+        return 0
+
+    if mode in ("park_sequence", "park_invalid", "park_extra_tools"):
+        log_path = os.environ.get("FAKE_AGY_CALL_LOG", "")
+        call_num = 1
+        if log_path:
+            if os.path.exists(log_path):
+                with open(log_path, encoding="utf-8") as cfh:
+                    call_num = sum(1 for ln in cfh if ln.strip()) + 1
+            with open(log_path, "a", encoding="utf-8") as cfh:
+                cfh.write(json.dumps({
+                    "pid": os.getpid(),
+                    "conv_in": conv_in,
+                    "conv": conv,
+                    "prompt": _arg("-p", ""),
+                    "call_num": call_num,
+                }, ensure_ascii=False) + "\n")
+        else:
+            call_num = 2 if conv_in else 1
+        # Emit distinct verifiable numbers per turn so cross-turn verification is tested.
+        if call_num == 1:
+            _tool(conv, 2, "ssh -o BatchMode=yes gpu-box 'gq submit job_1'",
+                  output_text='submitted job_1 {"baseline_loss": 2.418}')
+        else:
+            _tool(conv, 2, f"ssh -o BatchMode=yes gpu-box 'cat /work/metrics_{call_num}.json'",
+                  output_text=f'{{"final_acc": 0.942, "turn": {call_num}}}')
+        if mode == "park_extra_tools" and call_num >= 2:
+            for ti in range(10, 22):
+                _tool(conv, ti, f"echo step_{ti}", output_text=f"step_{ti}")
+        park_times = int(os.environ.get("FAKE_AGY_PARK_TIMES", "1"))
+        raw_pjson = os.environ.get("FAKE_AGY_PARK_JSON", "")
+        if mode == "park_invalid":
+            park_obj = json.loads(raw_pjson) if raw_pjson else {
+                "wait_for": [{"host": "evil-host", "gq_ids": ["j1"]}],
+                "resume_prompt": "should be rejected",
+            }
+            report = {
+                "outcome": "parked",
+                "summary": "Attempted invalid park request.",
+                "changes": [],
+                "checks": [{"name": "submit", "result": "pass"}],
+                "numbers": [{"name": "baseline_loss", "value": "2.418", "source": "gpu-box:gq submit job_1"}],
+                "park": park_obj,
+            }
+        elif call_num <= park_times:
+            park_obj = json.loads(raw_pjson) if raw_pjson else {
+                "wait_for": [{"host": "gpu-box", "gq_ids": ["job_1"]}],
+                "resume_prompt": f"Collect results after park #{call_num} and report final_acc.",
+                "max_hours": 1.0,
+                "poll_seconds": 60,
+            }
+            report = {
+                "outcome": "parked",
+                "summary": f"Launched remote job_1; parking (turn {call_num}).",
+                "changes": [],
+                "server_jobs": [{"host": "gpu-box", "id": "job_1", "kind": "gq", "state": "running"}],
+                "checks": [{"name": "submit", "result": "pass"}],
+                "numbers": [{"name": "baseline_loss", "value": "2.418", "source": "gpu-box:gq submit job_1"}],
+                "park": park_obj,
+            }
+        else:
+            report = {
+                "outcome": "success",
+                "summary": f"Completed after {call_num - 1} park(s) in {conv}.",
+                "changes": [],
+                "server_jobs": [{"host": "gpu-box", "id": "job_1", "kind": "gq", "state": "done"}],
+                "checks": [{"name": "eval", "result": "pass"}],
+                "numbers": [
+                    {"name": "baseline_loss", "value": "2.418", "source": "gpu-box:gq submit job_1"},
+                    {"name": "final_acc", "value": "0.942", "source": f"gpu-box:/work/metrics_{call_num}.json"},
+                ],
+                "fuse_review": {"used": False, "calls": 0},
+            }
+        text = json.dumps(report, ensure_ascii=False)
+        _step(conv, 3, "DONE", "agent_response", text_delta=text + "\n")
+        _step(conv, 4, "DONE", "finish")
+        _emit({"event": "result", "result": {
+            "conversation_id": conv, "status": "SUCCESS", "response": text + "\n",
+            "structured_output": report, "duration_seconds": delay, "num_turns": 1,
+            "usage": {"input_tokens": 500, "output_tokens": 120, "total_tokens": 620},
+        }})
         return 0
 
     if mode not in ("mcp_slow", "log_progress", "stall_then_recover"):
