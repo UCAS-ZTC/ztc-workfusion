@@ -13,6 +13,7 @@ from typing import Literal, Optional
 
 from mcp.server.mcpserver import MCPServer
 
+import ztc_workfusion
 from .config import (
     DEFAULT_STALL_MINUTES,
     MAX_CONCURRENT_CAP,
@@ -23,6 +24,12 @@ from .config import (
 )
 from .gpu_status import gpu_poll_loop
 from .job_manager import JobManager
+from .server_registry import (
+    SERVER_HEARTBEAT_INTERVAL_S,
+    ServerHeartbeat,
+    server_heartbeat_loop,
+    stall_minutes_from_seconds,
+)
 from .verify import format_audit
 
 # A stdio MCP server must never write anything but protocol messages to stdout.
@@ -102,38 +109,67 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
 
     @contextlib.asynccontextmanager
     async def _lifespan(_server: MCPServer) -> AsyncIterator[None]:
-        try:
-            rec = await asyncio.to_thread(manager.recover_parked_jobs)
-            if rec.get("recovered") or rec.get("cancelled") or rec.get("failed"):
-                logger.info(
-                    "Recovered parked jobs on startup: recovered=%s cancelled=%s failed=%s",
-                    rec.get("recovered"), rec.get("cancelled"), rec.get("failed"),
-                )
-        except Exception as exc:  # noqa: BLE001 - recovery must never break server startup
-            logger.warning("Parked job recovery on startup failed: %s", exc)
+        hb: Optional[ServerHeartbeat] = None
         stop_event = asyncio.Event()
         abort_event = threading.Event()
+        hb_task: Optional[asyncio.Task[None]] = None
         poll_task: Optional[asyncio.Task[None]] = None
-        if cfg.gpu_poll_seconds > 0 and cfg.default_ssh_hosts:
-            poll_task = asyncio.create_task(
-                gpu_poll_loop(
-                    status_file=cfg.gpu_status_file,
-                    lock_file=cfg.gpu_poll_lock,
-                    host=cfg.default_ssh_hosts[0],
-                    gq_root=cfg.gq_root,
-                    interval_seconds=float(cfg.gpu_poll_seconds),
-                    stop_event=stop_event,
-                    abort_event=abort_event,
-                )
-            )
         try:
+            try:
+                hb = ServerHeartbeat(
+                    cfg.servers_dir,
+                    version=ztc_workfusion.__version__,
+                    python_exe=cfg.python_exe,
+                    max_concurrent_jobs=cfg.max_concurrent_jobs,
+                    reserved_slots=cfg.reserved_slots,
+                    stall_minutes_default=stall_minutes_from_seconds(cfg.stall_seconds),
+                )
+                await asyncio.to_thread(hb.start)
+            except Exception as exc:  # noqa: BLE001 - heartbeat must never break server startup
+                logger.debug("Server heartbeat startup failed: %s", exc)
+            try:
+                rec = await asyncio.to_thread(manager.recover_parked_jobs)
+                if rec.get("recovered") or rec.get("cancelled") or rec.get("failed"):
+                    logger.info(
+                        "Recovered parked jobs on startup: recovered=%s cancelled=%s failed=%s",
+                        rec.get("recovered"), rec.get("cancelled"), rec.get("failed"),
+                    )
+            except Exception as exc:  # noqa: BLE001 - recovery must never break server startup
+                logger.warning("Parked job recovery on startup failed: %s", exc)
+            if hb is not None:
+                hb_task = asyncio.create_task(
+                    server_heartbeat_loop(
+                        hb,
+                        interval_seconds=SERVER_HEARTBEAT_INTERVAL_S,
+                        stop_event=stop_event,
+                    )
+                )
+            if cfg.gpu_poll_seconds > 0 and cfg.default_ssh_hosts:
+                poll_task = asyncio.create_task(
+                    gpu_poll_loop(
+                        status_file=cfg.gpu_status_file,
+                        lock_file=cfg.gpu_poll_lock,
+                        host=cfg.default_ssh_hosts[0],
+                        gq_root=cfg.gq_root,
+                        interval_seconds=float(cfg.gpu_poll_seconds),
+                        stop_event=stop_event,
+                        abort_event=abort_event,
+                    )
+                )
             yield
         finally:
             abort_event.set()
             stop_event.set()
-            if poll_task is not None:
-                poll_task.cancel()
-                await asyncio.gather(poll_task, return_exceptions=True)
+            bg_tasks = [t for t in (hb_task, poll_task) if t is not None]
+            for t in bg_tasks:
+                t.cancel()
+            if bg_tasks:
+                await asyncio.gather(*bg_tasks, return_exceptions=True)
+            if hb is not None:
+                try:
+                    await asyncio.to_thread(hb.remove)
+                except Exception as exc:  # noqa: BLE001 - heartbeat must never break shutdown
+                    logger.debug("Server heartbeat removal failed: %s", exc)
 
     mcp = MCPServer(name="ztc-workfusion", instructions=build_instructions(cfg), lifespan=_lifespan)
 

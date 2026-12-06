@@ -107,19 +107,30 @@ def kill_process_tree(pid: Optional[int]) -> None:
 
 
 def pid_alive(pid: Optional[int]) -> bool:
-    if not pid:
+    if pid is None or isinstance(pid, bool):
+        return False
+    try:
+        p = int(pid)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if p <= 0:
         return False
     if os.name == "nt":
-        h = _k32.OpenProcess(_QUERY_LIMITED, False, int(pid))
-        if not h:
+        if p > 0xFFFFFFFF:
             return False
+        ctypes.set_last_error(0)
+        h = _k32.OpenProcess(_QUERY_LIMITED, False, p)
+        if not h:
+            return ctypes.get_last_error() == _ERROR_ACCESS_DENIED
         try:
             code = wintypes.DWORD()
             return bool(_k32.GetExitCodeProcess(h, ctypes.byref(code))) and code.value == _STILL_ACTIVE
         finally:
             _k32.CloseHandle(h)
     try:  # pragma: no cover
-        os.kill(int(pid), 0)
+        os.kill(p, 0)
+        return True
+    except PermissionError:
         return True
     except OSError:
         return False
