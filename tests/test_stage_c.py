@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -23,6 +24,7 @@ from ztc_workfusion.brief_templates import (
 )
 from ztc_workfusion.config import (
     DEFAULT_RESERVED_SLOTS,
+    MAX_RESERVED_SLOTS,
     WorkfusionConfig,
     allowed_slot_indices,
     effective_reserved_slots,
@@ -42,7 +44,7 @@ from ztc_workfusion.notes_inbox import (
     reject_inbox_notes,
 )
 from ztc_workfusion.runner import _acquire_slot_lock, StatusWriter
-from ztc_workfusion.server import create_server
+from ztc_workfusion.server import build_instructions, create_server
 from ztc_workfusion.workstreams import (
     format_workstreams_overview,
     read_workstream_detail,
@@ -650,7 +652,7 @@ async def test_workstream_file_tracks_park_and_resume_and_bounded_newest_turns(
 
 
 # ======================================================================================
-# 4. Priority slot reservation
+# 4. Priority slot reservation (additive 4+1)
 # ======================================================================================
 
 def test_priority_config_and_slot_index_matrix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -658,31 +660,63 @@ def test_priority_config_and_slot_index_matrix(tmp_path: Path, monkeypatch: pyte
     monkeypatch.delenv("ZTC_WF_RESERVED_SLOTS", raising=False)
     cfg = WorkfusionConfig.from_env()
     assert cfg.max_concurrent_jobs == 4
-    assert cfg.reserved_slots == DEFAULT_RESERVED_SLOTS == 0
+    assert MAX_RESERVED_SLOTS == 1
+    assert cfg.reserved_slots == DEFAULT_RESERVED_SLOTS == 1
 
-    # Default: cap=4, reserved=1 -> normal=[0,1,2], high=[3,0,1,2] (reserved probed first)
-    assert allowed_slot_indices(4, 1, "normal") == [0, 1, 2]
-    assert allowed_slot_indices(4, 1, "high") == [3, 0, 1, 2]
-    assert allowed_slot_indices(4, 1, None) == [0, 1, 2]  # missing priority -> normal
+    # Default additive 4+1: normal=[0,1,2,3], high=[4,0,1,2,3] (extra reserved slot probed first)
+    assert allowed_slot_indices(4, 1, "normal") == [0, 1, 2, 3]
+    assert allowed_slot_indices(4, 1, "high") == [4, 0, 1, 2, 3]
+    assert allowed_slot_indices(4, 1, None) == [0, 1, 2, 3]  # missing priority -> normal
 
-    # reserved=0 disables reservation
+    # reserved=0 disables the extra slot (exact 4-slot behaviour)
     assert allowed_slot_indices(4, 0, "normal") == [0, 1, 2, 3]
     assert allowed_slot_indices(4, 0, "high") == [0, 1, 2, 3]
 
-    # cap=1 with reserved=1 clamps to reserved=0 (never deadlocks normal jobs)
+    # Clamp no longer depends on cap: cap=1 with reserved=1 yields 1 normal + 1 extra high slot
     monkeypatch.setenv("ZTC_WF_MAX_CONCURRENT", "1")
     monkeypatch.setenv("ZTC_WF_RESERVED_SLOTS", "1")
     cfg_c1 = WorkfusionConfig.from_env()
-    assert cfg_c1.max_concurrent_jobs == 1 and cfg_c1.reserved_slots == 0
+    assert cfg_c1.max_concurrent_jobs == 1 and cfg_c1.reserved_slots == 1
     assert allowed_slot_indices(1, 1, "normal") == [0]
-    assert effective_reserved_slots(1, 1) == 0
+    assert allowed_slot_indices(1, 1, "high") == [1, 0]
 
-    # cap=4 with reserved=4/99 clamps to 3 (normal always gets at least slot 0)
-    assert _config(tmp_path, max_concurrent_jobs=4, reserved_slots=4).reserved_slots == 3
-    assert _config(tmp_path, max_concurrent_jobs=4, reserved_slots=99).reserved_slots == 3
-    assert _config(tmp_path, max_concurrent_jobs=4, reserved_slots=-2).reserved_slots == 0
+    # Env clamp: 2 -> 1, -1 -> 0, 0 -> 0
+    monkeypatch.setenv("ZTC_WF_MAX_CONCURRENT", "4")
+    monkeypatch.setenv("ZTC_WF_RESERVED_SLOTS", "2")
+    assert WorkfusionConfig.from_env().reserved_slots == 1
+    monkeypatch.setenv("ZTC_WF_RESERVED_SLOTS", "-1")
+    assert WorkfusionConfig.from_env().reserved_slots == 0
+    monkeypatch.setenv("ZTC_WF_RESERVED_SLOTS", "0")
+    assert WorkfusionConfig.from_env().reserved_slots == 0
+
+    # effective_reserved_slots clamps independently of cap to 0..MAX_RESERVED_SLOTS
+    assert effective_reserved_slots(2) == 1
+    assert effective_reserved_slots(99) == 1
+    assert effective_reserved_slots(1) == 1
+    assert effective_reserved_slots(0) == 0
+    assert effective_reserved_slots(-1) == 0
+    assert effective_reserved_slots(None) == 0
+    assert effective_reserved_slots(True) == 0
+    assert effective_reserved_slots("bad") == 0
+    assert effective_reserved_slots(float("inf")) == 0
+    assert allowed_slot_indices(4, 2, "high") == [4, 0, 1, 2, 3]
+    assert allowed_slot_indices(4, -1, "high") == [0, 1, 2, 3]
+
+    # Dataclass clamp to 0..MAX_RESERVED_SLOTS and invalid-type rejection
+    assert _config(tmp_path, max_concurrent_jobs=4, reserved_slots=2).reserved_slots == 1
+    assert _config(tmp_path, max_concurrent_jobs=4, reserved_slots=99).reserved_slots == 1
+    assert _config(tmp_path, max_concurrent_jobs=4, reserved_slots=-1).reserved_slots == 0
     with pytest.raises(ValueError, match="reserved_slots"):
         _config(tmp_path, reserved_slots=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="reserved_slots"):
+        _config(tmp_path, reserved_slots=float("inf"))  # type: ignore[arg-type]
+
+    # Server instructions reflect additive 4+1 (and reserved=0) without "< cap"
+    instr_on = build_instructions(_config(tmp_path, max_concurrent_jobs=4, reserved_slots=1))
+    assert "at most 4 normal Gemini jobs plus 1 extra slot reserved for priority='high'" in instr_on
+    assert "total 5" in instr_on and "< cap" not in instr_on
+    instr_off = build_instructions(_config(tmp_path, max_concurrent_jobs=4, reserved_slots=0))
+    assert "at most 4 normal Gemini jobs" in instr_off and "disabled" in instr_off and "< cap" not in instr_off
 
     # Validation
     assert normalize_priority(None) == "normal"
@@ -693,65 +727,109 @@ def test_priority_config_and_slot_index_matrix(tmp_path: Path, monkeypatch: pyte
 
 
 @pytest.mark.asyncio
-async def test_priority_3_normal_plus_1_high_starts_4th_normal_waits_and_reserved_zero(
+async def test_priority_4_normal_plus_1_high_starts_5th_normal_and_2nd_high_wait_and_reserved_zero(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cfg = _config(tmp_path, max_concurrent_jobs=4, reserved_slots=1)
     mgr = JobManager(cfg)
     locks_dir = cfg.locks_dir
     locks_dir.mkdir(parents=True, exist_ok=True)
+    gate = tmp_path / "hi1.gate"
 
-    # Hold slots 0, 1, 2 (simulating 3 running normal jobs).
-    held = [FileLock(locks_dir / f"slot_{i}.lock") for i in range(3)]
+    # Verify tool docstring reflects additive 4+1 and drops "< cap" wording.
+    mcp, _ = create_server(cfg)
+    tools = {t.name: t for t in await mcp.list_tools()}
+    sub_desc = tools["wf_submit_task"].description or ""
+    assert "< cap" not in sub_desc and "cap + reserved <= 5" in sub_desc
+
+    # Hold slots 0, 1, 2, 3 (simulating 4 running normal jobs).
+    held = [FileLock(locks_dir / f"slot_{i}.lock") for i in range(4)]
     for lk in held:
         assert lk.try_acquire()
     try:
         monkeypatch.setenv("FAKE_AGY_MODE", "clean_success")
         monkeypatch.setenv("FAKE_AGY_DELAY", "0.05")
 
-        # 4th normal job MUST wait even though slot_3 is free.
-        n4 = await mgr.submit_task("4th normal", "Wait for slot", priority="normal", fuse_review="off")
-        assert n4["priority"] == "normal"
+        # 5th normal job MUST wait even though extra slot_4 is free.
+        n5 = await mgr.submit_task("5th normal", "Wait for slot", priority="normal", fuse_review="off")
+        assert n5["priority"] == "normal"
         await _wait_until(
-            lambda: "waiting_for" in mgr.snapshot(n4["job_id"])[1],
+            lambda: "waiting_for" in mgr.snapshot(n5["job_id"])[1],
             timeout=10.0,
         )
-        term_n4, snap_n4 = mgr.snapshot(n4["job_id"])
-        assert term_n4 is False and snap_n4["status"] == "QUEUED"
-        assert snap_n4["priority"] == "normal"
-        assert "reserved for high" in (snap_n4.get("waiting_for") or "")
+        term_n5, snap_n5 = mgr.snapshot(n5["job_id"])
+        assert term_n5 is False and snap_n5["status"] == "QUEUED"
+        assert snap_n5["priority"] == "normal"
+        assert "4/5 eligible; 4 normal + 1 extra reserved for high" in (snap_n5.get("waiting_for") or "")
 
-        # High-priority job starts IMMEDIATELY on reserved slot_3 and finishes while 0..2 are still held!
-        hi = await mgr.submit_task("Urgent readout", "Run now", priority="high", fuse_review="off")
-        assert hi["priority"] == "high"
-        res_hi = await mgr.poll_task(hi["job_id"], wait_seconds=15)
-        assert res_hi["status"] == "SUCCESS" and res_hi["priority"] == "high"
+        # 1st high-priority job starts IMMEDIATELY on extra slot_4 while slots 0..3 remain held.
+        monkeypatch.setenv("FAKE_AGY_MODE", "stall_then_recover")
+        monkeypatch.setenv("FAKE_AGY_GATE_FILE", str(gate))
+        hi1 = await mgr.submit_task("Urgent readout 1", "Run now on slot_4", priority="high", fuse_review="off")
+        assert hi1["priority"] == "high"
+        await _wait_until(
+            lambda: mgr.snapshot(hi1["job_id"])[1].get("status") == "RUNNING",
+            timeout=10.0,
+        )
+        # Confirm slot_4.lock is actively held by hi1.
+        probe_slot4 = FileLock(locks_dir / "slot_4.lock")
+        assert probe_slot4.try_acquire() is False
 
-        # 4th normal is STILL queued!
-        assert mgr.snapshot(n4["job_id"])[1]["status"] == "QUEUED"
+        # With 4 normal (0..3) + 1 high (slot_4) running, a 2nd high job MUST wait.
+        monkeypatch.setenv("FAKE_AGY_MODE", "clean_success")
+        monkeypatch.delenv("FAKE_AGY_GATE_FILE", raising=False)
+        hi2 = await mgr.submit_task("Urgent readout 2", "Wait for slot", priority="high", fuse_review="off")
+        await _wait_until(
+            lambda: "waiting_for" in mgr.snapshot(hi2["job_id"])[1],
+            timeout=10.0,
+        )
+        term_hi2, snap_hi2 = mgr.snapshot(hi2["job_id"])
+        assert term_hi2 is False and snap_hi2["status"] == "QUEUED"
+        assert "5/5 eligible; 4 normal + 1 extra reserved for high" in (snap_hi2.get("waiting_for") or "")
 
-        # Verify priority displayed in list, digest, and health_check.
+        # Release hi1 -> hi1 completes and hi2 acquires slot_4 and finishes while 0..3 stay held.
+        gate.write_text("go", encoding="utf-8")
+        res_hi1 = await mgr.poll_task(hi1["job_id"], wait_seconds=15)
+        res_hi2 = await mgr.poll_task(hi2["job_id"], wait_seconds=15)
+        assert res_hi1["status"] == "SUCCESS" and res_hi1["priority"] == "high"
+        assert res_hi2["status"] == "SUCCESS" and res_hi2["priority"] == "high"
+
+        # 5th normal is STILL queued (cannot use slot_4)!
+        assert mgr.snapshot(n5["job_id"])[1]["status"] == "QUEUED"
+
+        # Verify priority displayed in list, digest, and additive health_check fields.
         rows = {r["job_id"]: r for r in mgr.list_jobs(limit=10)["jobs"]}
-        assert rows[hi["job_id"]]["priority"] == "high"
-        assert rows[n4["job_id"]]["priority"] == "normal"
+        assert rows[hi1["job_id"]]["priority"] == "high"
+        assert rows[hi2["job_id"]]["priority"] == "high"
+        assert rows[n5["job_id"]]["priority"] == "normal"
         dig = mgr.digest(scope="all", include_running=True, mark_seen=False)
         assert "priority=high" in dig and "priority=normal" in dig
         hc = await mgr.health_check()
-        assert hc["reserved_slots"] == 1 and hc["normal_slots"] == 3
+        assert hc["max_concurrent_jobs"] == 4
+        assert hc["normal_slots"] == 4
+        assert hc["reserved_slots"] == 1
+        assert hc["total_slots"] == 5
 
-        # Release one normal slot -> 4th normal finishes immediately.
+        # Release one normal slot -> 5th normal finishes immediately.
         held[0].release()
-        res_n4 = await mgr.poll_task(n4["job_id"], wait_seconds=15)
-        assert res_n4["status"] == "SUCCESS" and res_n4["priority"] == "normal"
+        res_n5 = await mgr.poll_task(n5["job_id"], wait_seconds=15)
+        assert res_n5["status"] == "SUCCESS" and res_n5["priority"] == "normal"
     finally:
+        if not gate.exists():
+            gate.write_text("go", encoding="utf-8")
         for lk in held:
             lk.release()
 
-    # With reserved_slots=0, 4th normal job starts immediately on slot_3.
+    # With reserved_slots=0, behaviour matches exact 4-slot cap (no slot_4 even for high).
     r0_dir = tmp_path / "r0"
     r0_dir.mkdir()
     cfg0 = _config(r0_dir, max_concurrent_jobs=4, reserved_slots=0)
     mgr0 = JobManager(cfg0)
+    hc0 = await mgr0.health_check()
+    assert hc0["max_concurrent_jobs"] == 4
+    assert hc0["normal_slots"] == 4
+    assert hc0["reserved_slots"] == 0
+    assert hc0["total_slots"] == 4
     cfg0.locks_dir.mkdir(parents=True, exist_ok=True)
     held0 = [FileLock(cfg0.locks_dir / f"slot_{i}.lock") for i in range(3)]
     for lk in held0:
@@ -760,6 +838,29 @@ async def test_priority_3_normal_plus_1_high_starts_4th_normal_waits_and_reserve
         j4 = await mgr0.submit_task("Normal with r=0", "Runs on slot 3", fuse_review="off")
         r4 = await mgr0.poll_task(j4["job_id"], wait_seconds=15)
         assert r4["status"] == "SUCCESS"
+
+        # Now hold slot_3 as well (all 4 slots busy): both normal and high jobs wait and never touch slot_4.
+        lk3 = FileLock(cfg0.locks_dir / "slot_3.lock")
+        assert lk3.try_acquire()
+        held0.append(lk3)
+        n5_r0 = await mgr0.submit_task("Normal 5 with r=0", "Must wait", priority="normal", fuse_review="off")
+        hi_r0 = await mgr0.submit_task("High with r=0", "Must wait", priority="high", fuse_review="off")
+        await _wait_until(
+            lambda: (
+                "waiting_for" in mgr0.snapshot(n5_r0["job_id"])[1]
+                and "waiting_for" in mgr0.snapshot(hi_r0["job_id"])[1]
+            ),
+            timeout=10.0,
+        )
+        for jsub in (n5_r0, hi_r0):
+            term_j, snap_j = mgr0.snapshot(jsub["job_id"])
+            assert term_j is False and snap_j["status"] == "QUEUED"
+            assert snap_j.get("waiting_for") == "a free slot (max 4 concurrent agy jobs)"
+        assert not (cfg0.locks_dir / "slot_4.lock").exists()
+        lk3.release()
+        res_n5_r0 = await mgr0.poll_task(n5_r0["job_id"], wait_seconds=15)
+        res_hr0 = await mgr0.poll_task(hi_r0["job_id"], wait_seconds=15)
+        assert res_n5_r0["status"] == "SUCCESS" and res_hr0["status"] == "SUCCESS"
     finally:
         for lk in held0:
             lk.release()
@@ -775,7 +876,7 @@ def test_acquire_slot_lock_legacy_specs_and_high_prefers_reserved(tmp_path: Path
     atomic_write_json(files.status, base_st)
     sw = StatusWriter(files, base_st)
 
-    # High job with all 4 slots free picks reserved slot_3 first (leaving 0,1,2 for normal jobs).
+    # High job with all 5 slots free picks extra reserved slot_4 first (leaving 0..3 for normal jobs).
     spec_hi = {
         "job_id": "wf_20261206_110000_000001",
         "priority": "high",
@@ -783,30 +884,99 @@ def test_acquire_slot_lock_legacy_specs_and_high_prefers_reserved(tmp_path: Path
     }
     sl, canc, ext, _ = _acquire_slot_lock(spec_hi, files, sw)
     assert sl is not None and not canc and not ext
-    assert sl.path.name == "slot_3.lock"
+    assert sl.path.name == "slot_4.lock"
+
+    # When slot_4 is occupied, a second high job falls back to normal slot_0.
+    sl_fb, canc_fb, ext_fb, _ = _acquire_slot_lock(spec_hi, files, sw)
+    assert sl_fb is not None and not canc_fb and not ext_fb
+    assert sl_fb.path.name == "slot_0.lock"
+    sl_fb.release()
     sl.release()
 
-    # Legacy v0.9.0 spec without `priority` or `reserved_slots` can still acquire slot_3 (back-compat).
+    # Hold slots 0, 1, 2 (3 normal slots): both legacy spec and additive spec without priority use slot_3.
     held = [FileLock(locks_dir / f"slot_{i}.lock") for i in range(3)]
     for lk in held:
         assert lk.try_acquire()
     try:
-        spec_v09 = {
+        spec_legacy_norm = {
             "job_id": "wf_20261206_110000_000001",
             "runtime": {"locks_dir": str(locks_dir), "state_dir": str(tmp_path), "max_concurrent_jobs": 4},
         }
-        sl2, _, _, _ = _acquire_slot_lock(spec_v09, files, sw)
+        sl2, _, _, _ = _acquire_slot_lock(spec_legacy_norm, files, sw)
         assert sl2 is not None and sl2.path.name == "slot_3.lock"
         sl2.release()
 
-        # Spec without `priority` WITH `reserved_slots=1` behaves as normal (waits, cancels cleanly).
-        files.cancel.write_text("stop", encoding="utf-8")
         spec_noprio = {
             "job_id": "wf_20261206_110000_000001",
             "runtime": {"locks_dir": str(locks_dir), "state_dir": str(tmp_path), "max_concurrent_jobs": 4, "reserved_slots": 1},
         }
-        sl3, canc3, _, _ = _acquire_slot_lock(spec_noprio, files, sw)
-        assert sl3 is None and canc3 is True
+        sl_np, _, _, _ = _acquire_slot_lock(spec_noprio, files, sw)
+        assert sl_np is not None and sl_np.path.name == "slot_3.lock"
+        sl_np.release()
+
+        # Hold slot_3 as well (all 4 normal slots held; slot_4 is free).
+        lk3 = FileLock(locks_dir / "slot_3.lock")
+        assert lk3.try_acquire()
+        held.append(lk3)
+
+        # High job WITH reserved_slots=1 acquires slot_4 immediately.
+        sl_hi4, _, _, _ = _acquire_slot_lock(spec_hi, files, sw)
+        assert sl_hi4 is not None and sl_hi4.path.name == "slot_4.lock"
+        sl_hi4.release()
+
+        # Legacy spec WITHOUT reserved_slots (= 4 normal slots): even priority='high' CANNOT use slot_4.
+        def _assert_waits_without_slot4(spec: dict[str, Any], expected_wait_substr: str) -> None:
+            (locks_dir / "slot_4.lock").unlink(missing_ok=True)
+            files.cancel.unlink(missing_ok=True)
+            sw.update(force=True, waiting_for=None)
+            done = threading.Event()
+            seen: dict[str, str] = {}
+
+            def _canceller() -> None:
+                deadline = time.monotonic() + 5.0
+                while not done.is_set() and time.monotonic() < deadline:
+                    wf = (read_status(files) or {}).get("waiting_for")
+                    if wf:
+                        seen["waiting_for"] = str(wf)
+                        files.cancel.write_text("stop", encoding="utf-8")
+                        return
+                    done.wait(0.02)
+                if not done.is_set():
+                    files.cancel.write_text("timeout", encoding="utf-8")
+
+            t = threading.Thread(target=_canceller, daemon=True)
+            t.start()
+            try:
+                got_sl, got_canc, _, _ = _acquire_slot_lock(spec, files, sw)
+            finally:
+                done.set()
+                t.join(timeout=5.0)
+                files.cancel.unlink(missing_ok=True)
+            if got_sl is not None:
+                name = got_sl.path.name
+                got_sl.release()
+                raise AssertionError(f"Expected spec to wait on slots 0..3, but acquired {name}")
+            assert got_canc is True
+            assert expected_wait_substr in seen.get("waiting_for", "")
+            assert not (locks_dir / "slot_4.lock").exists()
+
+        spec_legacy_hi = {
+            "job_id": "wf_20261206_110000_000001",
+            "priority": "high",
+            "runtime": {"locks_dir": str(locks_dir), "state_dir": str(tmp_path), "max_concurrent_jobs": 4},
+        }
+        _assert_waits_without_slot4(spec_legacy_hi, "max 4 concurrent agy jobs")
+
+        # Legacy spec with reserved_slots=0 and priority='high' also cannot use slot_4.
+        spec_r0_hi = {
+            "job_id": "wf_20261206_110000_000001",
+            "priority": "high",
+            "runtime": {"locks_dir": str(locks_dir), "state_dir": str(tmp_path), "max_concurrent_jobs": 4, "reserved_slots": 0},
+        }
+        _assert_waits_without_slot4(spec_r0_hi, "max 4 concurrent agy jobs")
+
+        # Spec without `priority` WITH `reserved_slots=1` behaves as normal (waits on 0..3, cancels cleanly).
+        _assert_waits_without_slot4(spec_noprio, "4/5 eligible; 4 normal + 1 extra reserved for high")
     finally:
         for lk in held:
             lk.release()
@@ -817,7 +987,6 @@ async def test_parked_jobs_reacquire_slot_using_original_priority(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     probe_hi = tmp_path / "probe_hi.json"
-    probe_norm = tmp_path / "probe_norm.json"
     _write_probe(probe_hi, {"gq": {"job_1": {"state": "running", "done": False}}})
     spawned: list[subprocess.Popen[Any]] = []
     _patch_spawn_with_fake_probe(monkeypatch, tmp_path, probe_hi, spawned=spawned)
@@ -836,25 +1005,29 @@ async def test_parked_jobs_reacquire_slot_using_original_priority(
             ),
             timeout=15.0,
         )
-        # Occupy all 3 normal slots (0, 1, 2); leave slot_3 free for high priority.
-        for i in range(3):
+        # Occupy all 4 normal slots (0, 1, 2, 3); leave extra slot_4 free for high priority.
+        for i in range(4):
             lk = FileLock(cfg.locks_dir / f"slot_{i}.lock")
             assert lk.try_acquire()
             held.append(lk)
+        (cfg.locks_dir / "slot_4.lock").unlink(missing_ok=True)
 
         # Wake BOTH parked jobs simultaneously.
         _write_probe(probe_hi, {"gq": {"job_1": {"state": "done", "done": True, "exit_code": 0}}})
 
-        # High parked job re-acquires slot_3 and finishes immediately!
+        # High parked job re-acquires extra slot_4 and finishes immediately!
         res_hi = await mgr.poll_task(sub_hi["job_id"], wait_seconds=15)
         assert res_hi["status"] == "SUCCESS" and res_hi["park_resumes"] == 1
+        assert (cfg.locks_dir / "slot_4.lock").exists()
 
-        # Normal parked job waits for a normal slot (does NOT steal slot_3).
+        # Normal parked job waits for a normal slot (does NOT steal slot_4).
         await _wait_until(
             lambda: "to resume from park" in (mgr.snapshot(sub_no["job_id"])[1].get("waiting_for") or ""),
             timeout=10.0,
         )
-        assert mgr.snapshot(sub_no["job_id"])[0] is False
+        term_no, snap_no = mgr.snapshot(sub_no["job_id"])
+        assert term_no is False
+        assert "4/5 eligible; 4 normal + 1 extra reserved for high" in (snap_no.get("waiting_for") or "")
 
         # Free one normal slot -> normal parked job finishes cleanly.
         held[0].release()
@@ -866,7 +1039,6 @@ async def test_parked_jobs_reacquire_slot_using_original_priority(
         for p in spawned:
             if p.poll() is None:
                 p.kill()
-    _ = probe_norm
 
 
 # ======================================================================================
