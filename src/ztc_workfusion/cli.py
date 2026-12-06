@@ -7,6 +7,8 @@
   python -m ztc_workfusion.cli cancel    <job_id> [--reason TEXT]
   python -m ztc_workfusion.cli resolve   <job_id> [--note TEXT]       # mark a failed terminal job resolved
   python -m ztc_workfusion.cli audit     <job_id> [--reverify] [--max-bytes 16000]  # supervisor's evidence view
+  python -m ztc_workfusion.cli flag-fp   <job_id> <code> [--note TEXT]  # mark a verification flag false positive
+  python -m ztc_workfusion.cli flag-stats [--json]                      # per-code flag counts and FP rates
   python -m ztc_workfusion.cli origins   [--backfill] [--state-dir DIR]  # list/backfill submitting Claude session
 
 `wait` is meant to run as a background Bash task: Claude Code re-invokes the coordinator when it
@@ -75,8 +77,15 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_origins = sub.add_parser("origins")
     p_origins.add_argument("--backfill", action="store_true",
                            help="fill missing claude_session by streaming Claude transcripts")
+    p_flag_fp = sub.add_parser("flag-fp")
+    p_flag_fp.add_argument("job_id")
+    p_flag_fp.add_argument("code")
+    p_flag_fp.add_argument("--note", default="")
+    p_flag_stats = sub.add_parser("flag-stats")
+    p_flag_stats.add_argument("--json", dest="as_json", action="store_true")
     # also accept --state-dir after the subcommand
-    for p in (p_wait, p_supervise, p_status, p_list, p_cancel, p_resolve, p_audit, p_origins):
+    for p in (p_wait, p_supervise, p_status, p_list, p_cancel, p_resolve, p_audit, p_origins,
+              p_flag_fp, p_flag_stats):
         p.add_argument("--state-dir", dest="state_dir_sub", default=None)
     args = parser.parse_args(argv)
 
@@ -152,6 +161,34 @@ def main(argv: Optional[list[str]] = None) -> int:
                 sys.stdout.write(f"{jid} -> {label}\n")
             else:
                 sys.stdout.write(f"{jid} -> (none)\n")
+        sys.stdout.flush()
+        return 0
+    if args.cmd == "flag-fp":
+        ok, payload = mgr.record_flag_fp(args.job_id, args.code, note=args.note, by="coordinator")
+        if ok:
+            _print(payload)
+            return 0
+        sys.stderr.write(str(payload.get("error") or "Cannot record flag verdict.") + "\n")
+        _print(payload)
+        return 2
+    if args.cmd == "flag-stats":
+        stats = mgr.flag_stats()
+        if args.as_json:
+            _print(stats)
+            return 0
+        rows = stats["codes"]
+        sys.stdout.write(f"Flag statistics ({stats['jobs_scanned']} job(s) scanned):\n")
+        if not rows:
+            sys.stdout.write("  (no verification flags recorded)\n")
+            sys.stdout.flush()
+            return 0
+        w = max(4, max(len(r["code"]) for r in rows))
+        sys.stdout.write(f"{'CODE':<{w}}  {'SEVERITY':<8}  {'COUNT':>5}  {'JOBS':>4}  {'FP':>4}  {'FP_RATE':>7}\n")
+        for r in rows:
+            rate_s = f"{r['fp_rate'] * 100:.1f}%" if r["fp_rate"] is not None else "-"
+            sys.stdout.write(
+                f"{r['code']:<{w}}  {r['severity']:<8}  {r['count']:>5}  {r['jobs']:>4}  {r['fp']:>4}  {rate_s:>7}\n"
+            )
         sys.stdout.flush()
         return 0
     return 1

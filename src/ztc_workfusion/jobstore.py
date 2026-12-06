@@ -12,6 +12,7 @@
   supervisor.json   ordered supervisor decisions (wait|nudge|cancel), each applied once by the runner
   full_result.json  final payload (report or error), never truncated
   resolution.json   written when a failed terminal job is resolved or superseded
+  flag_verdicts.json coordinator false-positive verdicts keyed by verification flag code
 
 <state_dir>/jobs/<job_id>.json maps a job id to its directory so the server, a restarted server
 and the CLI can all find it.
@@ -65,6 +66,8 @@ class JobFiles:
     supervisor_lock = property(lambda self: self.dir / "supervisor.lock")
     full_result = property(lambda self: self.dir / "full_result.json")
     resolution = property(lambda self: self.dir / "resolution.json")
+    flag_verdicts = property(lambda self: self.dir / "flag_verdicts.json")
+    flag_verdicts_lock = property(lambda self: self.dir / "flag_verdicts.lock")
 
 
 class JobStore:
@@ -260,6 +263,52 @@ def write_resolution(
         atomic_write_json(files.resolution, record)
         return record
     return record if atomic_create_json_if_absent(files.resolution, record) else None
+
+
+_FLAG_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+
+
+def read_flag_verdicts(files: JobFiles) -> dict[str, dict[str, Any]]:
+    """Read `<job_dir>/flag_verdicts.json` mapping flag code -> verdict record. Tolerates missing/malformed files."""
+    data = read_json(files.flag_verdicts, default=None)
+    if not isinstance(data, dict):
+        return {}
+    raw = data.get("verdicts")
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k): v for k, v in raw.items() if isinstance(k, str) and isinstance(v, dict)}
+
+
+def record_flag_verdict(
+    files: JobFiles,
+    *,
+    code: str,
+    verdict: str = "fp",
+    note: str = "",
+    by: str = "coordinator",
+    recorded_at: Optional[str] = None,
+) -> dict[str, Any]:
+    """Atomically record or update a coordinator verdict for verification flag `code` under lock."""
+    clean_code = str(code or "").strip().lower()
+    if not _FLAG_CODE_RE.match(clean_code):
+        raise ValueError(f"Invalid flag code {code!r}; expected lowercase snake_case identifier.")
+    if by not in RESOLUTION_ACTORS:
+        raise ValueError(f"verdict 'by' must be one of {sorted(RESOLUTION_ACTORS)}, got {by!r}.")
+    clean_verdict = str(verdict or "").strip().lower()
+    if clean_verdict not in ("fp", "tp"):
+        raise ValueError(f"verdict must be 'fp' or 'tp', got {verdict!r}.")
+    record: dict[str, Any] = {
+        "code": clean_code,
+        "verdict": clean_verdict,
+        "note": _trim_utf8(str(note or "").strip(), 500),
+        "recorded_at": utc_timestamp() if recorded_at is None else str(recorded_at),
+        "by": by,
+    }
+    with FileLock(files.flag_verdicts_lock):
+        existing = read_flag_verdicts(files)
+        existing[clean_code] = record
+        atomic_write_json(files.flag_verdicts, {"verdicts": existing})
+    return record
 
 
 def report_outcome_for(files: JobFiles, st: Optional[dict[str, Any]] = None) -> Optional[str]:

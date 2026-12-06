@@ -393,6 +393,13 @@ def truncate_json_payload(payload: dict[str, Any], max_bytes: int,
         candidate = {**keep, **rest, "truncated": True}
         if utf8_size(candidate) <= max_bytes:
             return candidate
+    if isinstance(keep.get("verification"), dict) and "flag_details" in keep["verification"]:
+        # Full flag_details stays in full_result.json; drop it before shrinking report content.
+        keep = dict(keep)
+        keep["verification"] = {k: v for k, v in keep["verification"].items() if k != "flag_details"}
+        candidate = {**keep, **rest, "truncated": True}
+        if utf8_size(candidate) <= max_bytes:
+            return candidate
     for max_str, max_list in _SHRINK_STEPS:
         shrunk = {**keep, **_shrink(rest, max_str, max_list), "truncated": True}
         if utf8_size(shrunk) <= max_bytes:
@@ -424,12 +431,18 @@ def truncate_json_payload(payload: dict[str, Any], max_bytes: int,
             return fallback
     ver = fallback.get("verification")
     if isinstance(ver, dict):
+        counts = {k: ver[k] for k in ("flags_blocking", "flags_info") if k in ver}
+        if "flag_details" in ver:
+            compact_ver = {k: v for k, v in ver.items() if k != "flag_details"}
+            fallback["verification"] = compact_ver
+            if utf8_size(fallback) <= max_bytes:
+                return fallback
         flags = [str(f) for f in (ver.get("flags") or [])]
-        fallback["verification"] = {"ok": ver.get("ok"), "flags": [_cut(f, 150) for f in flags]}
+        fallback["verification"] = {"ok": ver.get("ok"), "flags": [_cut(f, 150) for f in flags], **counts}
         if utf8_size(fallback) <= max_bytes:
             return fallback
         # last resort: keep only the verdict and the number of flags
-        fallback["verification"] = {"ok": ver.get("ok"), "flag_count": len(flags)}
+        fallback["verification"] = {"ok": ver.get("ok"), "flag_count": len(flags), **counts}
         if utf8_size(fallback) <= max_bytes:
             return fallback
     return {k: _cut(str(v), 200) if isinstance(v, str) else v for k, v in fallback.items()}

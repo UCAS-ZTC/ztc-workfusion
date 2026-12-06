@@ -190,7 +190,7 @@ def result_brief(report: Optional[dict[str, Any]], verification: Optional[dict[s
     if not isinstance(report, dict):
         return None
     flags = list((verification or {}).get("flags") or []) if isinstance(verification, dict) else []
-    return {
+    brief: dict[str, Any] = {
         "outcome": report.get("outcome"),
         "summary": str(report.get("summary") or "")[:240],
         "verification_ok": verification.get("ok") if isinstance(verification, dict) else None,
@@ -200,6 +200,12 @@ def result_brief(report: Optional[dict[str, Any]], verification: Optional[dict[s
         "open_issues": len(report.get("open_issues") or []),
         "server_jobs": [str(j.get("id")) for j in (report.get("server_jobs") or []) if isinstance(j, dict)][:6],
     }
+    if isinstance(verification, dict):
+        if "flags_blocking" in verification:
+            brief["flags_blocking"] = int(verification.get("flags_blocking") or 0)
+        if "flags_info" in verification:
+            brief["flags_info"] = int(verification.get("flags_info") or 0)
+    return brief
 
 
 class StatusWriter:
@@ -1792,8 +1798,15 @@ def _verify(spec: dict[str, Any], rt: dict[str, Any], files: JobFiles, tracker: 
             rules_file=rt.get("rules_file"),
             brief_text=brief_text)
     except Exception as exc:  # noqa: BLE001
-        return {"ok": None, "flags": [f"verification itself failed: {type(exc).__name__}: {str(exc)[:150]}"],
-                "checked": {}}
+        msg = f"verification itself failed: {type(exc).__name__}: {str(exc)[:150]}"
+        return {
+            "ok": None,
+            "flags": [msg],
+            "flag_details": [{"code": "verification_error", "severity": "blocking", "text": msg}],
+            "flags_blocking": 1,
+            "flags_info": 0,
+            "checked": {},
+        }
 
 
 _STOP_STATUS = {

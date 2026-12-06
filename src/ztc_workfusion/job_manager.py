@@ -23,14 +23,15 @@ from .fsutil import atomic_write_json, read_json
 from .guardrails import load_rules
 from .jobstore import (RUNNER_START_GRACE_S, SUPERVISOR_ACTIONS, JobFiles, JobStore,
                        agy_version_warning, append_supervisor_decision, is_failed_terminal_job,
-                       new_job_id, pending_predecessor, read_resolution, read_status,
-                       report_outcome_for, runner_alive, session_queue_entry, utc_timestamp,
-                       write_resolution, write_status)
+                       new_job_id, pending_predecessor, read_flag_verdicts, read_resolution,
+                       read_status, record_flag_verdict, report_outcome_for, runner_alive,
+                       session_queue_entry, utc_timestamp, write_resolution, write_status)
 from .models import JobStatus, is_terminal_value
 from .process_utils import kill_if_same, kill_process_tree, truncate_json_payload, utf8_size
 from .runner import write_full_result
 from .session_store import SessionStore
-from .verify import load_evidence, number_evidence, verify_report
+from .verify import (FLAG_SEVERITIES, KNOWN_FLAG_CODES, extract_flag_details, load_evidence,
+                     number_evidence, verify_report)
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -757,6 +758,84 @@ class JobManager:
             }
         record = write_resolution(files, by=by, note=note, superseded_by=None)
         return True, {"job_id": job_id, "status": status, "resolution": record}
+
+    def record_flag_fp(
+        self, job_id: str, code: str, note: str = "", by: str = "coordinator"
+    ) -> tuple[bool, dict[str, Any]]:
+        """Record a coordinator false-positive verdict for verification flag `code` on `job_id`."""
+        files = self._files(job_id)
+        if files is None:
+            return False, {"job_id": job_id, "error": f"Unknown job_id '{job_id}'."}
+        clean_code = str(code or "").strip().lower()
+        full = read_json(files.full_result, default=None)
+        ver = full.get("verification") if isinstance(full, dict) else None
+        job_codes = {d["code"] for d in extract_flag_details(ver)}
+        if clean_code not in KNOWN_FLAG_CODES and clean_code not in job_codes:
+            return False, {
+                "job_id": job_id,
+                "error": (f"Unknown flag code {code!r}. Known codes: {', '.join(sorted(KNOWN_FLAG_CODES))}."),
+            }
+        try:
+            record = record_flag_verdict(files, code=clean_code, verdict="fp", note=note, by=by)
+        except (ValueError, OSError, TimeoutError) as exc:
+            return False, {"job_id": job_id, "error": str(exc)}
+        out: dict[str, Any] = {
+            "job_id": job_id,
+            "verdict": record,
+            "file": str(files.flag_verdicts),
+        }
+        if clean_code not in job_codes:
+            out["warning"] = f"Flag code '{clean_code}' was not present in this job's recorded verification flags."
+        return True, out
+
+    def flag_stats(self) -> dict[str, Any]:
+        """Aggregate verification flag counts and marked false positives across all indexed jobs."""
+        counts: dict[str, int] = {}
+        jobs_seen: dict[str, set[str]] = {}
+        fp_jobs: dict[str, set[str]] = {}
+        severities: dict[str, str] = {}
+        jobs_scanned = 0
+        for jid in self.store.all_ids():
+            files = self._files(jid)
+            if files is None:
+                continue
+            jobs_scanned += 1
+            full = read_json(files.full_result, default=None)
+            ver = full.get("verification") if isinstance(full, dict) else None
+            details = extract_flag_details(ver)
+            present_codes: set[str] = set()
+            for d in details:
+                code = d["code"]
+                counts[code] = counts.get(code, 0) + 1
+                jobs_seen.setdefault(code, set()).add(jid)
+                severities.setdefault(code, d["severity"])
+                present_codes.add(code)
+            verdicts = read_flag_verdicts(files)
+            for vcode, vrec in verdicts.items():
+                if str(vrec.get("verdict") or "").lower() == "fp":
+                    fp_jobs.setdefault(vcode, set()).add(jid)
+                    severities.setdefault(vcode, FLAG_SEVERITIES.get(vcode, "blocking"))
+        all_codes = sorted(
+            set(counts) | set(fp_jobs),
+            key=lambda c: (-counts.get(c, 0), -len(fp_jobs.get(c, set())), c),
+        )
+        rows: list[dict[str, Any]] = []
+        for code in all_codes:
+            jset = jobs_seen.get(code, set())
+            fset = fp_jobs.get(code, set())
+            job_n = len(jset)
+            fp_n = len(fset & jset) if jset else len(fset)
+            fp_rate: Optional[float] = round(fp_n / job_n, 4) if job_n > 0 else None
+            rows.append({
+                "code": code,
+                "severity": severities.get(code, FLAG_SEVERITIES.get(code, "blocking")),
+                "count": counts.get(code, 0),
+                "jobs": job_n,
+                "fp": fp_n,
+                "fp_total_marked": len(fset),
+                "fp_rate": fp_rate,
+            })
+        return {"jobs_scanned": jobs_scanned, "codes": rows}
 
     def manage_sessions(self, action: str = "list", session_key: Optional[str] = None) -> dict[str, Any]:
         act = (action or "").strip().lower()
