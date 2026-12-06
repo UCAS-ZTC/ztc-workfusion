@@ -111,7 +111,27 @@ REMOTE_BOOTSTRAP_PY = (
     'c=b.read(n);exec(compile(c,"<wf_src>","exec"),'
     '{"PAYLOAD":json.loads(b.read().decode("utf-8"))})'
 )
-REMOTE_SSH_COMMAND = f"python3 -I -S -c '{REMOTE_BOOTSTRAP_PY}'"
+# Probe standard python3 interpreters (handles servers where `python3` is a dangling symlink or only
+# versioned `python3.X` / conda python3 exists in non-interactive SSH PATH).
+_REMOTE_PY_CANDIDATES = (
+    "python3",
+    "python3.14", "python3.13", "python3.12", "python3.11",
+    "python3.10", "python3.9", "python3.8",
+    "/usr/local/bin/python3", "/usr/bin/python3",
+    "/opt/conda/bin/python3",
+    '"$HOME"/miniconda3/bin/python3',
+    '"$HOME"/miniforge3/bin/python3',
+    '"$HOME"/mambaforge/bin/python3',
+    '"$HOME"/anaconda3/bin/python3',
+)
+REMOTE_SSH_COMMAND = (
+    'py=""; for c in ' + " ".join(_REMOTE_PY_CANDIDATES) + '; do '
+    'p="$(command -v "$c" 2>/dev/null || true)"; '
+    'if [ -n "$p" ] && [ -f "$p" ] && [ -x "$p" ]; then py="$p"; break; fi; '
+    'done; '
+    '[ -n "$py" ] || { echo "python3 not found on remote host" >&2; exit 127; }; '
+    f'exec "$py" -I -S -c \'{REMOTE_BOOTSTRAP_PY}\''
+)
 
 RemoteProbeFn = Callable[[str, list[dict[str, Any]], float], tuple[bool, dict[int, dict[str, Any]], Optional[str]]]
 

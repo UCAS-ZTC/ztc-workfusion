@@ -469,7 +469,7 @@ def test_injection_payloads_stay_strictly_data(tmp_path: Path, monkeypatch: pyte
     assert "RequestTTY=no" in seen_argv[0]
     assert "ClearAllForwardings=yes" in seen_argv[0]
     assert seen_argv[0][-3:] == ["--", "gpu-box", ns.REMOTE_SSH_COMMAND]
-    assert "python3 -I -S -c" in ns.REMOTE_SSH_COMMAND
+    assert 'exec "$py" -I -S -c' in ns.REMOTE_SSH_COMMAND
     assert all("PWNED" not in tok and "touch" not in tok for tok in seen_argv[0])
     monkeypatch.undo()
 
