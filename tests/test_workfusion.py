@@ -1707,7 +1707,7 @@ async def test_mcp_stdio_end_to_end(tmp_path: Path) -> None:
             await session.initialize()
             names = {t.name for t in (await session.list_tools()).tools}
             assert names == {"wf_submit_task", "wf_supervise_task", "wf_poll_task", "wf_cancel_task",
-                             "wf_list_jobs", "wf_manage_sessions", "wf_health_check", "wf_audit_task"}
+                             "wf_list_jobs", "wf_digest", "wf_manage_sessions", "wf_health_check", "wf_audit_task"}
             h = json.loads((await session.call_tool("wf_health_check", {})).content[0].text)
             assert h["agy_available"] is True and h["settings_problem"] is None
             assert h["allowed_models"] == ["gemini-4-neon-high", "gemini-4-neon-xhigh"]

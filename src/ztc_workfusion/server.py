@@ -231,6 +231,37 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
         return _dump(manager.list_jobs(limit=limit, active_only=active_only))
 
     @mcp.tool()
+    async def wf_digest(
+        scope: Literal["this_session", "all"] = "this_session",
+        include_running: bool = True,
+        mark_seen: bool = True,
+        max_bytes: int = 4000,
+    ) -> str:
+        """Compact digest of unseen finished jobs (newest first) plus one line per QUEUED/RUNNING job.
+
+        Tracks seen finished job IDs per Claude conversation in `<state_dir>/digest_seen.json` (or `_all` when
+        `scope="all"`). When truncated to `max_bytes`, only shown finished jobs are marked seen so a follow-up
+        call returns the rest.
+
+        Args:
+            scope: 'this_session' (only jobs from the current Claude conversation; falls back to 'all' if
+                undetected) or 'all'.
+            include_running: Append one compact status line per QUEUED/RUNNING job.
+            mark_seen: Record returned finished job IDs as seen so subsequent digests skip them.
+            max_bytes: UTF-8 byte cap (256-40000, default 4000).
+        """
+        try:
+            return await asyncio.to_thread(
+                manager.digest,
+                scope=scope,
+                include_running=include_running,
+                mark_seen=mark_seen,
+                max_bytes=max_bytes,
+            )
+        except ValueError as exc:
+            return _dump({"error": str(exc)})
+
+    @mcp.tool()
     async def wf_manage_sessions(action: Literal["list", "reset"] = "list",
                                  session_key: Optional[str] = None) -> str:
         """List workstream sessions (session_key -> agy conversation) or reset one to start fresh.

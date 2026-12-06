@@ -19,6 +19,8 @@ from . import claude_origin
 from .agy_runner import build_prompt_document, normalize_fuse_mode, probe_agy_version
 from .config import FUSE_MIN_TIMEOUT_S, LOCAL_ENV_STATE, PACKAGE_ROOT, WorkfusionConfig, read_mcp_timeout
 from .diagnostics import DEFAULT_DIAG_MAX_BYTES, bound_diagnostics
+from .digest import (ALL_SCOPE_KEY, DEFAULT_DIGEST_MAX_BYTES, build_active_item,
+                     build_finished_item, mark_digest_seen, read_digest_seen, render_digest)
 from .fsutil import FileLock, atomic_write_json, read_json
 from .gpu_status import gpu_status_summary, poll_once_if_stale
 from .guardrails import load_rules
@@ -962,6 +964,87 @@ class JobManager:
                 "fp_rate": fp_rate,
             })
         return {"jobs_scanned": jobs_scanned, "codes": rows}
+
+    def digest(
+        self,
+        *,
+        scope: str = "this_session",
+        include_running: bool = True,
+        mark_seen: bool = True,
+        max_bytes: int = DEFAULT_DIGEST_MAX_BYTES,
+        session_id: Optional[str] = None,
+    ) -> str:
+        """Render a compact digest of unseen finished jobs and (optionally) active jobs."""
+        sc = str(scope or "this_session").strip().lower()
+        if sc not in ("this_session", "all"):
+            raise ValueError(f"scope must be 'this_session' or 'all', got {scope!r}.")
+        note: Optional[str] = None
+        filter_sid: Optional[str] = None
+        if sc == "all":
+            bucket_key = ALL_SCOPE_KEY
+            scope_label = "all"
+        else:
+            det_sid = session_id.strip() if isinstance(session_id, str) and session_id.strip() else None
+            if det_sid is None:
+                cs_rec = _detect_claude_session_record()
+                det_sid = str(cs_rec["session_id"]).strip() if cs_rec and cs_rec.get("session_id") else None
+            if det_sid:
+                bucket_key = det_sid
+                filter_sid = det_sid
+                scope_label = f"session:{det_sid[:12]}"
+            else:
+                bucket_key = ALL_SCOPE_KEY
+                scope_label = "all"
+                note = "no Claude session detected"
+
+        seen_map = read_digest_seen(self.config.digest_seen_file)
+        seen_ids = set(seen_map.get(bucket_key, []))
+        finished: list[dict[str, Any]] = []
+        active: list[dict[str, Any]] = []
+        now = time.time()
+
+        for jid in reversed(self.store.all_ids()):
+            files = self._files(jid)
+            if files is None:
+                continue
+            st = read_status(files)
+            if not is_terminal_value(st.get("status")):
+                self.snapshot(jid)  # convert dead orphan runners to terminal
+                st = read_status(files)
+            if filter_sid is not None:
+                cs = self._claude_session_for(jid, st)
+                job_sid = cs.get("session_id") if isinstance(cs, dict) else None
+                if job_sid != filter_sid:
+                    continue
+            status_val = st.get("status")
+            if is_terminal_value(status_val):
+                if jid in seen_ids:
+                    continue
+                full = read_json(files.full_result, default=None)
+                full_dict = full if isinstance(full, dict) else None
+                finished.append(build_finished_item(
+                    jid, st, full_dict, str(files.full_result),
+                    resolved=files.resolution.exists(), now_epoch=now,
+                ))
+            elif include_running:
+                active.append(build_active_item(jid, st, now_epoch=now))
+
+        finished.sort(key=lambda it: (float(it.get("finished_at") or 0.0), str(it["job_id"])), reverse=True)
+        text, shown_ids = render_digest(
+            scope_label=scope_label,
+            finished=finished,
+            active=active,
+            include_running=bool(include_running),
+            mark_seen=bool(mark_seen),
+            max_bytes=int(max_bytes),
+            note=note,
+        )
+        if mark_seen and shown_ids:
+            try:
+                mark_digest_seen(self.config.digest_seen_file, self.config.digest_seen_lock, bucket_key, shown_ids)
+            except (OSError, TimeoutError):
+                pass
+        return text
 
     def manage_sessions(self, action: str = "list", session_key: Optional[str] = None) -> dict[str, Any]:
         act = (action or "").strip().lower()

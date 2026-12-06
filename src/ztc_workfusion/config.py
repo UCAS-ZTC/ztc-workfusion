@@ -265,6 +265,14 @@ class WorkfusionConfig:
     def gpu_poll_lock(self) -> Path:
         return self.locks_dir / "gpu_status.lock"
 
+    @property
+    def digest_seen_file(self) -> Path:
+        return self.state_dir / "digest_seen.json"
+
+    @property
+    def digest_seen_lock(self) -> Path:
+        return self.locks_dir / "digest_seen.lock"
+
     def agy_argv(self) -> list[str]:
         return list(self.agy_command_prefix) if self.agy_command_prefix else [self.agy_bin]
 

@@ -1,0 +1,532 @@
+"""Compact zero-token digest of unseen finished jobs and currently active jobs.
+
+Tracks already-digested finished job IDs per Claude conversation in `<state_dir>/digest_seen.json`
+(keyed by `claude_session.session_id`, or `"_all"` for `scope="all"`). When output is truncated to
+`max_bytes`, only the finished jobs actually included in the returned text are marked seen so a
+follow-up digest picks up the remaining ones.
+"""
+
+from __future__ import annotations
+
+import re
+import time
+from pathlib import Path
+from typing import Any, Optional
+
+from .fsutil import FileLock, atomic_write_json, read_json
+from .verify import _tokens, extract_flag_details
+
+ALL_SCOPE_KEY = "_all"
+DEFAULT_DIGEST_MAX_BYTES = 4000
+MIN_DIGEST_MAX_BYTES = 256
+MAX_DIGEST_MAX_BYTES = 40000
+_MAX_SEEN_PER_KEY = 2000
+
+_NUM_CHECKED_RE = re.compile(r"^(\d+)/(\d+)\s+values found")
+
+
+def _one_line(text: Any, limit: int) -> str:
+    s = " ".join(str(text or "").split())
+    if limit <= 0:
+        return ""
+    if len(s) <= limit:
+        return s
+    return s[: max(1, limit - 1)] + "…"
+
+
+def _utf8_len(text: str) -> int:
+    return len(text.encode("utf-8"))
+
+
+def _clip_utf8(text: str, max_bytes: int) -> str:
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    if max_bytes <= 4:
+        return raw[:max_bytes].decode("utf-8", errors="ignore")
+    return raw[: max_bytes - 3].decode("utf-8", errors="ignore") + "…"
+
+
+def short_job_id(job_id: str) -> str:
+    parts = str(job_id or "").split("_")
+    if len(parts) >= 4 and parts[-1]:
+        return parts[-1]
+    return str(job_id or "")[-8:]
+
+
+def read_digest_seen(path: Path) -> dict[str, list[str]]:
+    """Read `<state_dir>/digest_seen.json` mapping bucket key -> list of seen job IDs."""
+    data = read_json(path, default=None)
+    if not isinstance(data, dict):
+        return {}
+    out: dict[str, list[str]] = {}
+    for k, v in data.items():
+        if isinstance(k, str) and isinstance(v, list):
+            out[k] = [str(x) for x in v if isinstance(x, str) and x.strip()]
+    return out
+
+
+def mark_digest_seen(path: Path, lock_path: Path, bucket_key: str, job_ids: list[str]) -> None:
+    """Atomically record `job_ids` as digested under `bucket_key`."""
+    clean = [str(j).strip() for j in job_ids if isinstance(j, str) and j.strip()]
+    if not clean:
+        return
+    with FileLock(lock_path):
+        data = read_digest_seen(path)
+        merged = set(data.get(bucket_key, []))
+        merged.update(clean)
+        ordered = sorted(merged)
+        if len(ordered) > _MAX_SEEN_PER_KEY:
+            ordered = ordered[-_MAX_SEEN_PER_KEY:]
+        data[bucket_key] = ordered
+        atomic_write_json(path, data)
+
+
+def _legacy_bad_names(details: list[dict[str, str]], code: str) -> tuple[set[str], bool]:
+    """Parse names from legacy `number_not_found` / `number_source_untouched` flag text.
+
+    Returns `(names, was_truncated_with_ellipsis)`.
+    """
+    names: set[str] = set()
+    truncated = False
+    for d in details:
+        if d.get("code") != code:
+            continue
+        txt = d.get("text") or ""
+        if ":" not in txt:
+            continue
+        tail = txt.split(":", 1)[1].strip()
+        if tail.endswith("…"):
+            truncated = True
+            tail = tail[:-1].strip()
+        for part in tail.split(","):
+            item = part.strip()
+            if not item:
+                continue
+            if " (computed_by" in item:
+                names.add(item.split(" (computed_by", 1)[0].strip())
+            elif "=" in item:
+                names.add(item.split("=", 1)[0].strip())
+            else:
+                names.add(item)
+    return names, truncated
+
+
+def _number_statuses(
+    numbers: list[dict[str, Any]], ver: Optional[dict[str, Any]]
+) -> list[tuple[str, str, str]]:
+    """Return `[(name, value, status_label)]` prioritizing unverified numbers first."""
+    if not numbers:
+        return []
+    if not isinstance(ver, dict):
+        return [
+            (str(n.get("name") or "?")[:32], str(n.get("value") if n.get("value") is not None else "")[:28], "unchecked")
+            for n in numbers
+        ]
+    checked = ver.get("checked") if isinstance(ver.get("checked"), dict) else {}
+    details = extract_flag_details(ver)
+    has_unverified_flag = any(d["code"] == "number_not_found" for d in details)
+
+    unverified: set[str] = set()
+    unverified_complete = True
+    raw_unv = checked.get("numbers_unverified")
+    if isinstance(raw_unv, list):
+        unverified.update(str(x) for x in raw_unv if isinstance(x, str))
+        if len(raw_unv) >= 20:
+            unverified_complete = False
+    elif has_unverified_flag:
+        leg_names, leg_trunc = _legacy_bad_names(details, "number_not_found")
+        unverified.update(leg_names)
+        if leg_trunc:
+            unverified_complete = False
+
+    src_untouched: set[str] = set()
+    raw_src = checked.get("sources_untouched")
+    if isinstance(raw_src, list):
+        src_untouched.update(str(x) for x in raw_src if isinstance(x, str))
+    else:
+        leg_src, _ = _legacy_bad_names(details, "number_source_untouched")
+        src_untouched.update(leg_src)
+
+    typed: set[str] = set()
+    raw_typed = checked.get("typed_values")
+    if isinstance(raw_typed, list):
+        typed.update(str(x) for x in raw_typed if isinstance(x, str))
+
+    all_ok_checked = ver.get("ok") is True or not has_unverified_flag
+    num_summary = checked.get("numbers")
+    if isinstance(num_summary, str):
+        m = _NUM_CHECKED_RE.match(num_summary.strip())
+        if m and m.group(1) == m.group(2):
+            all_ok_checked = True
+
+    rows: list[tuple[int, str, str, str]] = []
+    for n in numbers:
+        raw_name = str(n.get("name") or "?")[:40]
+        disp_name = raw_name[:30]
+        raw_val = str(n.get("value") if n.get("value") is not None else "").strip()
+        disp_val = _one_line(raw_val, 24)
+        if raw_name in unverified:
+            prio, label = 0, "UNVERIFIED"
+        elif not _tokens(raw_val) and not n.get("computed_by"):
+            prio, label = (2, "src-untouched") if raw_name in src_untouched else (4, "n/a")
+        elif raw_name in src_untouched:
+            prio, label = (1 if not all_ok_checked and not unverified_complete else 2), "src-untouched"
+        elif raw_name in typed:
+            prio, label = 3, "ok/typed"
+        elif all_ok_checked or unverified_complete:
+            prio, label = 4, "ok"
+        else:
+            prio, label = 1, "check-audit"
+        rows.append((prio, disp_name, disp_val, label))
+    rows.sort(key=lambda r: r[0])
+    return [(name, val, label) for _, name, val, label in rows]
+
+
+def _flag_counts_and_blocking(ver: Optional[dict[str, Any]]) -> tuple[int, int, list[str]]:
+    if not isinstance(ver, dict):
+        return 0, 0, []
+    details = extract_flag_details(ver)
+    blocking_texts = [d["text"] for d in details if d["severity"] == "blocking" and d["text"]]
+    raw_b = ver.get("flags_blocking")
+    raw_i = ver.get("flags_info")
+    b_cnt = int(raw_b) if isinstance(raw_b, int) and not isinstance(raw_b, bool) else len(blocking_texts)
+    i_cnt = (
+        int(raw_i)
+        if isinstance(raw_i, int) and not isinstance(raw_i, bool)
+        else sum(1 for d in details if d["severity"] != "blocking")
+    )
+    return b_cnt, i_cnt, blocking_texts
+
+
+def format_finished_block(
+    item: dict[str, Any],
+    *,
+    title_cap: int = 60,
+    summary_cap: int = 200,
+    max_nums: int = 4,
+    max_blocking: int = 3,
+    flag_text_cap: int = 130,
+) -> str:
+    """Format one finished job as a compact multi-line block."""
+    jid = str(item["job_id"])
+    sid = short_job_id(jid)
+    title = _one_line(item.get("title") or "", title_cap)
+    status = str(item.get("status") or "?")
+    outcome = item.get("outcome")
+    st_label = f"{status} ({outcome})" if outcome else status
+    if item.get("resolved"):
+        st_label += " [resolved]"
+    mins = item.get("minutes")
+    min_s = f"{mins:.1f}m" if isinstance(mins, (int, float)) else "?m"
+    lines = [f'[{sid}] "{title}" | {st_label} | {min_s}']
+
+    summary = item.get("summary")
+    error = item.get("error")
+    if summary_cap > 0:
+        if summary:
+            lines.append(f"  summary: {_one_line(summary, summary_cap)}")
+        elif error:
+            lines.append(f"  error: {_one_line(error, summary_cap)}")
+
+    ver = item.get("verification")
+    numbers = item.get("numbers") or []
+    if numbers and max_nums > 0:
+        st_rows = _number_statuses(numbers, ver)
+        shown = [f"{nm}={vl} [{lb}]" for nm, vl, lb in st_rows[:max_nums]]
+        extra = f" (+{len(st_rows) - max_nums} more)" if len(st_rows) > max_nums else ""
+        lines.append(f"  numbers: {', '.join(shown)}{extra}")
+
+    if isinstance(ver, dict):
+        b_cnt, i_cnt, b_texts = _flag_counts_and_blocking(ver)
+        fline = f"  flags: {b_cnt} blocking, {i_cnt} info"
+        if b_texts and max_blocking > 0 and flag_text_cap > 0:
+            shown_b = [_one_line(t, flag_text_cap) for t in b_texts[:max_blocking]]
+            more_b = f" (+{len(b_texts) - max_blocking} more)" if len(b_texts) > max_blocking else ""
+            fline += f" | BLOCKING: {'; '.join(shown_b)}{more_b}"
+        lines.append(fline)
+
+    full_path = item.get("full_result_file")
+    if full_path:
+        lines.append(f"  full: {full_path}")
+    return "\n".join(lines)
+
+
+def _activity_summary(st: dict[str, Any]) -> str:
+    active_tool = st.get("active_tool")
+    waiting_for = st.get("waiting_for")
+    alert = st.get("stall_alert")
+    remote_hint = ""
+    if isinstance(alert, dict) and alert.get("state") in ("open", "acked"):
+        diag = alert.get("diagnostics")
+        if isinstance(diag, dict):
+            rem = diag.get("remote")
+            if isinstance(rem, dict) and rem.get("host"):
+                rhost = str(rem["host"])
+                rcmd = _one_line(rem.get("remote_command") or "", 55)
+                remote_hint = f"remote {rhost}: {rcmd}" if rcmd else f"remote {rhost}"
+    if isinstance(active_tool, str) and active_tool.strip():
+        at = active_tool.strip()
+        if remote_hint and remote_hint.split(":", 1)[0].split()[-1].lower() not in at.lower():
+            return f"act={at} ({remote_hint})"
+        return f"act={at}"
+    if remote_hint:
+        return f"waiting on {remote_hint}"
+    if isinstance(waiting_for, str) and waiting_for.strip():
+        return f"wait={waiting_for.strip()}"
+    trace = st.get("recent_trace")
+    if isinstance(trace, list) and trace:
+        return f"last={trace[-1]}"
+    return "act=starting"
+
+
+def format_active_line(item: dict[str, Any], *, title_cap: int = 44, act_cap: int = 80) -> str:
+    jid = str(item["job_id"])
+    title = _one_line(item.get("title") or "", title_cap)
+    status = str(item.get("status") or "?")
+    mins = item.get("minutes")
+    min_s = f"{mins:.1f}m" if isinstance(mins, (int, float)) else "?m"
+    tools = int(item.get("tool_calls") or 0)
+    act = _one_line(item.get("activity") or "act=starting", act_cap)
+    stall_id = item.get("open_stall_id")
+    stall_s = f"yes (#{stall_id})" if stall_id is not None else ("yes" if item.get("open_stall") else "no")
+    return f'- {jid} "{title}" | {status} | {min_s} | tools={tools} | {act} | stall={stall_s}'
+
+
+def build_finished_item(
+    job_id: str,
+    st: dict[str, Any],
+    full: Optional[dict[str, Any]],
+    full_result_file: str,
+    *,
+    resolved: bool = False,
+    now_epoch: Optional[float] = None,
+) -> dict[str, Any]:
+    now = time.time() if now_epoch is None else float(now_epoch)
+    start = st.get("started_at") or st.get("created_at")
+    end = st.get("finished_at") or now
+    minutes = round(max(0.0, float(end) - float(start)) / 60.0, 1) if start else None
+    report = full.get("report") if isinstance(full, dict) and isinstance(full.get("report"), dict) else None
+    ver = full.get("verification") if isinstance(full, dict) and isinstance(full.get("verification"), dict) else None
+    brief = st.get("brief") if isinstance(st.get("brief"), dict) else {}
+    summary: Optional[str] = None
+    outcome: Optional[str] = None
+    numbers: list[dict[str, Any]] = []
+    if report is not None:
+        raw_sum = report.get("summary") or report.get("conclusion")
+        if isinstance(raw_sum, str) and raw_sum.strip():
+            summary = raw_sum.strip()
+        raw_out = report.get("outcome")
+        if isinstance(raw_out, str) and raw_out.strip():
+            outcome = raw_out.strip()
+        raw_nums = report.get("numbers")
+        if isinstance(raw_nums, list):
+            numbers = [n for n in raw_nums if isinstance(n, dict)]
+    else:
+        if isinstance(brief.get("summary"), str) and brief["summary"].strip():
+            summary = brief["summary"].strip()
+        if isinstance(brief.get("outcome"), str) and brief["outcome"].strip():
+            outcome = brief["outcome"].strip()
+    error = None
+    if isinstance(full, dict) and isinstance(full.get("error"), str) and full["error"].strip():
+        error = full["error"].strip()
+    elif isinstance(st.get("error"), str) and st["error"].strip():
+        error = st["error"].strip()
+    return {
+        "job_id": job_id,
+        "title": st.get("title") or (full.get("title") if isinstance(full, dict) else "") or "",
+        "status": st.get("status") or (full.get("status") if isinstance(full, dict) else "?"),
+        "outcome": outcome,
+        "minutes": minutes,
+        "finished_at": float(st.get("finished_at") or 0.0),
+        "summary": summary,
+        "error": error,
+        "numbers": numbers,
+        "verification": ver,
+        "resolved": resolved,
+        "full_result_file": str(full_result_file),
+    }
+
+
+def build_active_item(job_id: str, st: dict[str, Any], *, now_epoch: Optional[float] = None) -> dict[str, Any]:
+    now = time.time() if now_epoch is None else float(now_epoch)
+    start = st.get("started_at") or st.get("created_at")
+    minutes = round(max(0.0, now - float(start)) / 60.0, 1) if start else None
+    alert = st.get("stall_alert")
+    is_open = isinstance(alert, dict) and alert.get("state") == "open"
+    raw_aid = alert.get("id") if is_open else None
+    aid = int(raw_aid) if isinstance(raw_aid, int) and not isinstance(raw_aid, bool) else None
+    return {
+        "job_id": job_id,
+        "title": st.get("title") or "",
+        "status": st.get("status") or "?",
+        "minutes": minutes,
+        "tool_calls": int(st.get("tool_calls") or 0),
+        "activity": _activity_summary(st),
+        "open_stall": is_open,
+        "open_stall_id": aid,
+    }
+
+
+def _pack_finished(items: list[dict[str, Any]], budget: int) -> tuple[list[str], list[str]]:
+    """Pack finished blocks newest-first into `budget` UTF-8 bytes. Returns `(blocks, shown_ids)`."""
+    if not items or budget <= 0:
+        return [], []
+    blocks: list[str] = []
+    shown_ids: list[str] = []
+    used = 0
+    for item in items:
+        blk = format_finished_block(item)
+        sep = 2 if blocks else 0
+        sz = _utf8_len(blk) + sep
+        if used + sz <= budget:
+            blocks.append(blk)
+            shown_ids.append(item["job_id"])
+            used += sz
+            continue
+        # If no block has been added yet, shrink progressively so at least one fits when possible.
+        if not blocks:
+            for tcap, scap, mnums, mblk, fcap in (
+                (45, 120, 2, 2, 90),
+                (32, 60, 1, 1, 60),
+                (24, 0, 0, 1, 45),
+                (20, 0, 0, 0, 0),
+            ):
+                cand = format_finished_block(
+                    item, title_cap=tcap, summary_cap=scap,
+                    max_nums=mnums, max_blocking=mblk, flag_text_cap=fcap,
+                )
+                if _utf8_len(cand) <= budget:
+                    blocks.append(cand)
+                    shown_ids.append(item["job_id"])
+                    used += _utf8_len(cand)
+                    break
+        break
+    return blocks, shown_ids
+
+
+def _pack_active(items: list[dict[str, Any]], budget: int) -> list[str]:
+    """Pack active one-line entries into `budget` UTF-8 bytes."""
+    if not items or budget <= 0:
+        return []
+    lines: list[str] = []
+    used = 0
+    for item in items:
+        ln = format_active_line(item)
+        sep = 1 if lines else 0
+        sz = _utf8_len(ln) + sep
+        if used + sz <= budget:
+            lines.append(ln)
+            used += sz
+            continue
+        if not lines:
+            for tcap, acap in ((28, 45), (18, 24), (12, 12)):
+                cand = format_active_line(item, title_cap=tcap, act_cap=acap)
+                if _utf8_len(cand) <= budget:
+                    lines.append(cand)
+                    break
+        break
+    return lines
+
+
+def render_digest(
+    *,
+    scope_label: str,
+    finished: list[dict[str, Any]],
+    active: list[dict[str, Any]],
+    include_running: bool,
+    mark_seen: bool,
+    max_bytes: int = DEFAULT_DIGEST_MAX_BYTES,
+    note: Optional[str] = None,
+) -> tuple[str, list[str]]:
+    """Render a compact UTF-8 digest strictly within `max_bytes`.
+
+    Returns `(text, shown_finished_ids)`. Splits budget fairly between finished and active sections
+    when both are present, and appends an explicit cut count when items are omitted.
+    """
+    budget = max(MIN_DIGEST_MAX_BYTES, min(int(max_bytes), MAX_DIGEST_MAX_BYTES))
+    hdr_parts = [f"DIGEST ({scope_label}) | unseen_finished={len(finished)}"]
+    if include_running:
+        hdr_parts.append(f"active={len(active)}")
+    header = " | ".join(hdr_parts)
+    if note:
+        header += f" | {note}"
+
+    if not finished and (not include_running or not active):
+        msg = header + "\n(no unseen finished jobs" + (" and no active jobs" if include_running else "") + ")\n"
+        return _clip_utf8(msg, budget), []
+
+    fin_hdr = f"FINISHED ({len(finished)}):\n" if finished else ""
+    act_hdr = f"ACTIVE ({len(active)}):\n" if (include_running and active) else ""
+
+    # Try full rendering first (no footer reservation needed if everything fits).
+    full_fin_blocks = [format_finished_block(it) for it in finished]
+    full_act_lines = [format_active_line(it) for it in active] if include_running else []
+    full_parts = [header]
+    if full_fin_blocks:
+        full_parts.append(fin_hdr + "\n\n".join(full_fin_blocks))
+    if full_act_lines:
+        full_parts.append(act_hdr + "\n".join(full_act_lines))
+    full_text = "\n\n".join(full_parts) + "\n"
+    if _utf8_len(full_text) <= budget:
+        return full_text, [it["job_id"] for it in finished]
+
+    # Budget is tight: reserve room for header, section headers, separators, and worst-case cut footer.
+    def _cut_footer(cut_f: int, cut_a: int) -> str:
+        bits: list[str] = []
+        if cut_f > 0:
+            extra = " (not marked seen)" if mark_seen else ""
+            bits.append(f"{cut_f} finished{extra}")
+        if cut_a > 0:
+            bits.append(f"{cut_a} active")
+        if not bits:
+            return ""
+        return f"… cut: {', '.join(bits)} (max_bytes={budget})"
+
+    worst_footer = _cut_footer(len(finished), len(active) if include_running else 0)
+    overhead = _utf8_len(header) + _utf8_len(worst_footer) + 6  # newlines + trailing newline
+    if finished:
+        overhead += _utf8_len(fin_hdr) + 2
+    if include_running and active:
+        overhead += _utf8_len(act_hdr) + 2
+    body_budget = max(0, budget - overhead)
+
+    fin_blocks: list[str] = []
+    shown_fin_ids: list[str] = []
+    act_lines: list[str] = []
+
+    if finished and include_running and active:
+        full_act_sz = _utf8_len("\n".join(full_act_lines))
+        # Fair split: reserve up to 35% of body budget for active lines (minimum ~1 line when room exists),
+        # give the rest to finished blocks, then recycle any unused finished bytes back to active.
+        act_share = min(full_act_sz, max(int(body_budget * 0.35), min(110, body_budget // 2)))
+        fin_share = max(0, body_budget - act_share)
+        fin_blocks, shown_fin_ids = _pack_finished(finished, fin_share)
+        fin_used = _utf8_len("\n\n".join(fin_blocks)) if fin_blocks else 0
+        rem_for_act = max(0, body_budget - fin_used)
+        act_lines = _pack_active(active, rem_for_act)
+        # If active still didn't use its share and finished was cut, try fitting extra finished blocks
+        if len(shown_fin_ids) < len(finished):
+            act_used = _utf8_len("\n".join(act_lines)) if act_lines else 0
+            extra_fin_budget = max(0, body_budget - act_used)
+            if extra_fin_budget > fin_share:
+                fin_blocks, shown_fin_ids = _pack_finished(finished, extra_fin_budget)
+    elif finished:
+        fin_blocks, shown_fin_ids = _pack_finished(finished, body_budget)
+    elif include_running and active:
+        act_lines = _pack_active(active, body_budget)
+
+    parts = [header]
+    if fin_blocks:
+        parts.append(fin_hdr + "\n\n".join(fin_blocks))
+    if act_lines:
+        parts.append(act_hdr + "\n".join(act_lines))
+    cut_f = len(finished) - len(shown_fin_ids)
+    cut_a = (len(active) - len(act_lines)) if include_running else 0
+    footer = _cut_footer(cut_f, cut_a)
+    if footer:
+        parts.append(footer)
+    text = "\n\n".join(parts) + "\n"
+    if _utf8_len(text) > budget:
+        text = _clip_utf8(text, budget)
+    return text, shown_fin_ids

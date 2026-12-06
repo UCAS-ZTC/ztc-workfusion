@@ -10,6 +10,7 @@
   python -m ztc_workfusion.cli flag-fp   <job_id> <code> [--note TEXT]  # mark a verification flag false positive
   python -m ztc_workfusion.cli flag-stats [--json]                      # per-code flag counts and FP rates
   python -m ztc_workfusion.cli gpu       [--host HOST] [--json]         # probe default SSH host GPU & gq status now
+  python -m ztc_workfusion.cli digest    [--all] [--no-mark]            # compact digest of unseen finished + active jobs
   python -m ztc_workfusion.cli origins   [--backfill] [--state-dir DIR]  # list/backfill submitting Claude session
 
 `wait` is meant to run as a background Bash task: Claude Code re-invokes the coordinator when it
@@ -89,9 +90,17 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_gpu.add_argument("--host", default=None, help="override default SSH host (must be in allowed hosts)")
     p_gpu.add_argument("--timeout", type=float, default=15.0)
     p_gpu.add_argument("--json", dest="as_json", action="store_true")
+    p_digest = sub.add_parser("digest")
+    p_digest.add_argument("--all", dest="scope_all", action="store_true",
+                          help="include jobs from all Claude conversations (bucket '_all')")
+    p_digest.add_argument("--no-mark", dest="no_mark", action="store_true",
+                          help="do not mark returned finished jobs as seen")
+    p_digest.add_argument("--no-running", dest="no_running", action="store_true",
+                          help="omit active QUEUED/RUNNING jobs")
+    p_digest.add_argument("--max-bytes", type=int, default=4000)
     # also accept --state-dir after the subcommand
     for p in (p_wait, p_supervise, p_status, p_list, p_cancel, p_resolve, p_audit, p_origins,
-              p_flag_fp, p_flag_stats, p_gpu):
+              p_flag_fp, p_flag_stats, p_gpu, p_digest):
         p.add_argument("--state-dir", dest="state_dir_sub", default=None)
     args = parser.parse_args(argv)
 
@@ -210,6 +219,16 @@ def main(argv: Optional[list[str]] = None) -> int:
             sys.stdout.write(format_gpu_table(payload))
             sys.stdout.flush()
         return 0 if ok else 1
+    if args.cmd == "digest":
+        text = mgr.digest(
+            scope="all" if args.scope_all else "this_session",
+            include_running=not args.no_running,
+            mark_seen=not args.no_mark,
+            max_bytes=args.max_bytes,
+        )
+        sys.stdout.write(text)
+        sys.stdout.flush()
+        return 0
     return 1
 
 
