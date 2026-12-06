@@ -20,7 +20,8 @@ from .agy_runner import build_prompt_document, normalize_fuse_mode, probe_agy_ve
 from .config import FUSE_MIN_TIMEOUT_S, LOCAL_ENV_STATE, PACKAGE_ROOT, WorkfusionConfig, read_mcp_timeout
 from .diagnostics import DEFAULT_DIAG_MAX_BYTES, bound_diagnostics
 from .digest import (ALL_SCOPE_KEY, DEFAULT_DIGEST_MAX_BYTES, build_active_item,
-                     build_finished_item, mark_digest_seen, read_digest_seen, render_digest)
+                     build_finished_item, is_job_seen, mark_digest_seen, read_digest_seen,
+                     read_digest_watermarks, render_digest)
 from .fsutil import FileLock, atomic_write_json, read_json
 from .gpu_status import gpu_status_summary, poll_once_if_stale
 from .guardrails import load_rules
@@ -999,35 +1000,39 @@ class JobManager:
 
         seen_map = read_digest_seen(self.config.digest_seen_file)
         seen_ids = set(seen_map.get(bucket_key, []))
+        watermark = read_digest_watermarks(self.config.digest_seen_file).get(bucket_key)
         finished: list[dict[str, Any]] = []
         active: list[dict[str, Any]] = []
         now = time.time()
 
         for jid in reversed(self.store.all_ids()):
-            files = self._files(jid)
-            if files is None:
-                continue
-            st = read_status(files)
-            if not is_terminal_value(st.get("status")):
-                self.snapshot(jid)  # convert dead orphan runners to terminal
+            try:
+                files = self._files(jid)
+                if files is None:
+                    continue
                 st = read_status(files)
-            if filter_sid is not None:
-                cs = self._claude_session_for(jid, st)
-                job_sid = cs.get("session_id") if isinstance(cs, dict) else None
-                if job_sid != filter_sid:
-                    continue
-            status_val = st.get("status")
-            if is_terminal_value(status_val):
-                if jid in seen_ids:
-                    continue
-                full = read_json(files.full_result, default=None)
-                full_dict = full if isinstance(full, dict) else None
-                finished.append(build_finished_item(
-                    jid, st, full_dict, str(files.full_result),
-                    resolved=files.resolution.exists(), now_epoch=now,
-                ))
-            elif include_running:
-                active.append(build_active_item(jid, st, now_epoch=now))
+                if not is_terminal_value(st.get("status")):
+                    self.snapshot(jid)  # convert dead orphan runners to terminal
+                    st = read_status(files)
+                if filter_sid is not None:
+                    cs = self._claude_session_for(jid, st)
+                    job_sid = cs.get("session_id") if isinstance(cs, dict) else None
+                    if job_sid != filter_sid:
+                        continue
+                status_val = st.get("status")
+                if is_terminal_value(status_val):
+                    if is_job_seen(jid, seen_ids, watermark):
+                        continue
+                    full = read_json(files.full_result, default=None)
+                    full_dict = full if isinstance(full, dict) else None
+                    finished.append(build_finished_item(
+                        jid, st, full_dict, str(files.full_result),
+                        resolved=files.resolution.exists(), now_epoch=now,
+                    ))
+                elif include_running:
+                    active.append(build_active_item(jid, st, now_epoch=now))
+            except Exception:  # noqa: BLE001 - one corrupt job must never break the digest
+                continue
 
         finished.sort(key=lambda it: (float(it.get("finished_at") or 0.0), str(it["job_id"])), reverse=True)
         text, shown_ids = render_digest(
@@ -1072,6 +1077,8 @@ class JobManager:
             return False, {
                 "error": "No default SSH host configured. Set ZTC_WF_ALLOWED_SSH_HOSTS / ZTC_WF_DEFAULT_SSH_HOSTS.",
             }
+        default_host = self.config.default_ssh_hosts[0] if self.config.default_ssh_hosts else None
+        is_default_host = default_host is None or chosen.lower() == default_host.lower()
         _, record = poll_once_if_stale(
             status_file=self.config.gpu_status_file,
             lock_file=self.config.gpu_poll_lock,
@@ -1080,6 +1087,7 @@ class JobManager:
             interval_seconds=max(1.0, float(self.config.gpu_poll_seconds or 60)),
             force=True,
             timeout=timeout,
+            write_file=is_default_host,
         )
         assert record is not None
         return bool(record.get("ok")), record

@@ -54,6 +54,19 @@ def short_job_id(job_id: str) -> str:
     return str(job_id or "")[-8:]
 
 
+_WATERMARKS_KEY = "_watermarks"
+
+
+def _safe_float(val: Any) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if f == f else None
+
+
 def read_digest_seen(path: Path) -> dict[str, list[str]]:
     """Read `<state_dir>/digest_seen.json` mapping bucket key -> list of seen job IDs."""
     data = read_json(path, default=None)
@@ -61,25 +74,57 @@ def read_digest_seen(path: Path) -> dict[str, list[str]]:
         return {}
     out: dict[str, list[str]] = {}
     for k, v in data.items():
-        if isinstance(k, str) and isinstance(v, list):
+        if isinstance(k, str) and k != _WATERMARKS_KEY and isinstance(v, list):
             out[k] = [str(x) for x in v if isinstance(x, str) and x.strip()]
     return out
 
 
-def mark_digest_seen(path: Path, lock_path: Path, bucket_key: str, job_ids: list[str]) -> None:
-    """Atomically record `job_ids` as digested under `bucket_key`."""
+def read_digest_watermarks(path: Path) -> dict[str, str]:
+    """Read per-bucket oldest-trimmed job-id watermarks from `<state_dir>/digest_seen.json`."""
+    data = read_json(path, default=None)
+    if not isinstance(data, dict):
+        return {}
+    raw = data.get(_WATERMARKS_KEY)
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k): str(v) for k, v in raw.items() if isinstance(k, str) and isinstance(v, str) and v.strip()}
+
+
+def is_job_seen(job_id: str, seen_ids: set[str], watermark: Optional[str]) -> bool:
+    if job_id in seen_ids:
+        return True
+    if watermark and job_id <= watermark:
+        return True
+    return False
+
+
+def mark_digest_seen(
+    path: Path, lock_path: Path, bucket_key: str, job_ids: list[str], *, max_per_key: int = _MAX_SEEN_PER_KEY
+) -> None:
+    """Atomically record `job_ids` as digested under `bucket_key`, advancing a watermark if trimmed."""
     clean = [str(j).strip() for j in job_ids if isinstance(j, str) and j.strip()]
     if not clean:
         return
+    cap = max(1, int(max_per_key))
     with FileLock(lock_path):
-        data = read_digest_seen(path)
-        merged = set(data.get(bucket_key, []))
-        merged.update(clean)
+        seen_map = read_digest_seen(path)
+        watermarks = read_digest_watermarks(path)
+        wm = watermarks.get(bucket_key)
+        merged = {j for j in seen_map.get(bucket_key, []) if not wm or j > wm}
+        for j in clean:
+            if not wm or j > wm:
+                merged.add(j)
         ordered = sorted(merged)
-        if len(ordered) > _MAX_SEEN_PER_KEY:
-            ordered = ordered[-_MAX_SEEN_PER_KEY:]
-        data[bucket_key] = ordered
-        atomic_write_json(path, data)
+        if len(ordered) > cap:
+            trimmed = ordered[:-cap]
+            ordered = ordered[-cap:]
+            new_wm = trimmed[-1]
+            watermarks[bucket_key] = max(wm, new_wm) if wm else new_wm
+        payload: dict[str, Any] = dict(seen_map)
+        payload[bucket_key] = ordered
+        if watermarks:
+            payload[_WATERMARKS_KEY] = watermarks
+        atomic_write_json(path, payload)
 
 
 def _legacy_bad_names(details: list[dict[str, str]], code: str) -> tuple[set[str], bool]:
@@ -93,6 +138,8 @@ def _legacy_bad_names(details: list[dict[str, str]], code: str) -> tuple[set[str
         if d.get("code") != code:
             continue
         txt = d.get("text") or ""
+        if len(txt) >= 215:
+            truncated = True
         if ":" not in txt:
             continue
         tail = txt.split(":", 1)[1].strip()
@@ -303,9 +350,10 @@ def build_finished_item(
     now_epoch: Optional[float] = None,
 ) -> dict[str, Any]:
     now = time.time() if now_epoch is None else float(now_epoch)
-    start = st.get("started_at") or st.get("created_at")
-    end = st.get("finished_at") or now
-    minutes = round(max(0.0, float(end) - float(start)) / 60.0, 1) if start else None
+    start = _safe_float(st.get("started_at")) or _safe_float(st.get("created_at"))
+    end = _safe_float(st.get("finished_at"))
+    end_eff = end if end is not None else now
+    minutes = round(max(0.0, end_eff - start) / 60.0, 1) if start is not None else None
     report = full.get("report") if isinstance(full, dict) and isinstance(full.get("report"), dict) else None
     ver = full.get("verification") if isinstance(full, dict) and isinstance(full.get("verification"), dict) else None
     brief = st.get("brief") if isinstance(st.get("brief"), dict) else {}
@@ -338,7 +386,7 @@ def build_finished_item(
         "status": st.get("status") or (full.get("status") if isinstance(full, dict) else "?"),
         "outcome": outcome,
         "minutes": minutes,
-        "finished_at": float(st.get("finished_at") or 0.0),
+        "finished_at": end if end is not None else 0.0,
         "summary": summary,
         "error": error,
         "numbers": numbers,
@@ -350,18 +398,20 @@ def build_finished_item(
 
 def build_active_item(job_id: str, st: dict[str, Any], *, now_epoch: Optional[float] = None) -> dict[str, Any]:
     now = time.time() if now_epoch is None else float(now_epoch)
-    start = st.get("started_at") or st.get("created_at")
-    minutes = round(max(0.0, now - float(start)) / 60.0, 1) if start else None
+    start = _safe_float(st.get("started_at")) or _safe_float(st.get("created_at"))
+    minutes = round(max(0.0, now - start) / 60.0, 1) if start is not None else None
     alert = st.get("stall_alert")
     is_open = isinstance(alert, dict) and alert.get("state") == "open"
     raw_aid = alert.get("id") if is_open else None
     aid = int(raw_aid) if isinstance(raw_aid, int) and not isinstance(raw_aid, bool) else None
+    raw_tc = st.get("tool_calls")
+    tc = int(raw_tc) if isinstance(raw_tc, (int, float)) and not isinstance(raw_tc, bool) else 0
     return {
         "job_id": job_id,
         "title": st.get("title") or "",
         "status": st.get("status") or "?",
         "minutes": minutes,
-        "tool_calls": int(st.get("tool_calls") or 0),
+        "tool_calls": tc,
         "activity": _activity_summary(st),
         "open_stall": is_open,
         "open_stall_id": aid,

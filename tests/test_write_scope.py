@@ -51,7 +51,10 @@ def _ov(a: str, b: str, ws: str = "D:/ws") -> bool:
         ("gpu-box:/data/exp1", "D:/data/exp1", False),
         ("gpu-box:/", "gpu-box:/var/log/a.log", True),
         ("gpu-box:~/exp1", "gpu-box:~/exp1/out", True),
-        ("gpu-box:~/exp1", "gpu-box:/home/u/exp1", False),
+        ("gpu-box:~/exp1", "gpu-box:/home/u/exp1", True),     # ~ may alias /home/u
+        ("gpu-box:~/exp1", "gpu-box:/home/u/exp2", False),
+        ("gpu-box:~/exp1", "gpu-box:/mnt/data/exp1", False),
+        ("gpu-box:~/exp1", "gpu-box:/", True),
         # Globs: *, ?, **
         ("D:/ws/src/*.py", "D:/ws/src/train.py", True),
         ("D:/ws/src/*.py", "D:/ws/src/config.json", False),
@@ -65,12 +68,14 @@ def _ov(a: str, b: str, ws: str = "D:/ws") -> bool:
         ("gpu-box:/data/*", "gpu-box:/data/sub/file.pt", True),
         ("D:/ws/**/*.py", "D:/ws/a/b/train.py", True),
         ("D:/ws/**/*.py", "D:/ws/train.py", True),
-        ("D:/ws/**/*.py", "D:/ws/a/b/cfg.json", False),
-        ("D:/ws/**/*.py", "D:/ws/**/*.json", False),
+        ("D:/ws/**/*.py", "D:/ws/a/b/cfg.json", True),        # literal leaf kept conservative
+        ("D:/ws/**/*.py", "D:/ws/**/*.json", False),          # both wildcard file leaves
         ("D:/ws/**/*.py", "D:/ws/a/b", True),
         ("D:/ws/pkg.dir/", "D:/ws/pkg.dir/*.py", True),
+        ("D:/runs/exp.backup", "D:/runs/*/ckpt", True),       # dotted directory name
+        ("D:/ws/repo.git", "D:/ws/*/HEAD", True),
         ("D:/ws/v1.0", "D:/ws/**/*.py", True),
-        ("D:/ws/foo.py", "D:/ws/foo.py/*", False),
+        ("D:/ws/foo.py", "D:/ws/foo.py/*", True),             # literal leaf kept conservative
         ("D:/ws/foo.py", "D:/ws/foo.py/sub", True),  # non-glob exact prefix
     ],
 )
@@ -96,6 +101,19 @@ def test_scope_validation_errors() -> None:
         parse_scope_entry("D:/ws/*/../other")
     with pytest.raises(ValueError, match="read_only=True"):
         normalize_write_scope(["D:/ws/src"], read_only=True)
+    with pytest.raises(ValueError, match="Invalid remote"):
+        parse_scope_entry("-evil:/data")
+    # Long glob segment never causes RecursionError (iterative DP + cap)
+    assert _ov("D:/ws/" + "a*" * 200 + "b", "D:/ws/" + "a*" * 200 + "c") is True
+    assert _ov("D:/ws/" + "a*" * 80 + "b", "D:/ws/" + "a*" * 80 + "c") is False
+    # Dotted directory containment under wildcard
+    model_best = [parse_scope_entry("gpu-box:/data/*/model.best")]
+    assert path_in_scope("gpu-box", "/data/a/model.best/w.bin", model_best) is True
+    # MSYS/Git-Bash drive path normalization on Windows
+    import os
+    if os.name == "nt":
+        assert _ov("/d/ws/src", r"D:\ws\src\a.py") is True
+        assert _ov("/cygdrive/d/ws/src", "D:/ws/src/a.py") is True
     assert normalize_write_scope(None, read_only=True) == []
     assert normalize_write_scope([], read_only=True) == []
     assert normalize_write_scope(None, read_only=False) is None
@@ -340,3 +358,62 @@ def test_verify_write_scope_enforcement(tmp_path: Path) -> None:
     )
     assert v_unscoped_host["flags_blocking"] == 1
     assert v_unscoped_host["flag_details"][0]["code"] == "write_outside_scope"
+
+    # #3 str.replace / df.rename must NOT falsely trigger write_outside_scope; Path var.rename MUST trigger
+    benign_py = art / "benign.py"
+    benign_py.write_text(
+        's = "a\\\\b"\n'
+        't = s.replace("\\\\", "/")\n'
+        'u = "hello,world".replace(",", " ")\n'
+        'class DF:\n'
+        '    def rename(self, x): return x\n'
+        'DF().rename("col")\n',
+        encoding="utf-8",
+    )
+    v_benign = verify_report(
+        report={"outcome": "success"},
+        ev=load_evidence(mk_stream([
+            (1, "write_file", {"Path": str(benign_py)}, None),
+            (2, "run_command", {"CommandLine": f"python {benign_py.as_posix()}"}, "ok"),
+        ], "benign.ndjson")),
+        job_id="wf_sc", read_only=False, fuse_mode="off",
+        artifacts_dir=str(art), ssh_hosts=["gpu-box"], launches=[], gq_root=None,
+        remote=False, workspace_dir=str(ws), write_scope=scope,
+    )
+    assert v_benign["ok"] is True and v_benign["flags_blocking"] == 0, v_benign
+
+    pathvar_py = art / "pathvar.py"
+    pathvar_py.write_text(
+        "from pathlib import Path\np = Path('/work/forbidden/a.txt')\np.rename('/work/forbidden/b.txt')\n",
+        encoding="utf-8",
+    )
+    v_pv = verify_report(
+        report={"outcome": "success"},
+        ev=load_evidence(mk_stream([
+            (1, "write_file", {"Path": str(pathvar_py)}, None),
+            (2, "run_command", {"CommandLine": f"scp {pathvar_py.as_posix()} gpu-box:/tmp/wf_wf_sc_pathvar.py; "
+                                               "ssh -o BatchMode=yes gpu-box 'python3 /tmp/wf_wf_sc_pathvar.py'"}, "ok"),
+        ], "pv.ndjson")),
+        job_id="wf_sc", read_only=False, fuse_mode="off",
+        artifacts_dir=str(art), ssh_hosts=["gpu-box"], launches=[], gq_root=None,
+        remote=False, workspace_dir=str(ws), write_scope=scope,
+    )
+    assert v_pv["flags_blocking"] == 1 and v_pv["flag_details"][0]["code"] == "write_outside_scope"
+
+    # #4 `rm -r <path>` must be caught (previously `-r` ate the path argument!)
+    # #6 `$HOME`-relative remote write when host scope is `/work/allowed` must be caught
+    # #18 `/tmp/wf_<id>_x/../../etc/passwd` traversal must NOT bypass scratch check
+    for tag, cmd in (
+        ("rm_r", "ssh -o BatchMode=yes gpu-box 'rm -r /work/forbidden/dir'"),
+        ("home_rel", "ssh -o BatchMode=yes gpu-box 'rm -rf outputs/old'"),
+        ("trav", "ssh -o BatchMode=yes gpu-box 'touch /tmp/wf_wf_sc_x/../../work/forbidden/pwn'"),
+    ):
+        vr = verify_report(
+            report={"outcome": "success"},
+            ev=load_evidence(mk_stream([(1, "run_command", {"CommandLine": cmd}, "ok")], f"{tag}.ndjson")),
+            job_id="wf_sc", read_only=False, fuse_mode="off",
+            artifacts_dir=str(art), ssh_hosts=["gpu-box"], launches=[], gq_root=None,
+            remote=False, workspace_dir=str(ws), write_scope=scope,
+        )
+        assert vr["flags_blocking"] >= 1 and any(d["code"] == "write_outside_scope" for d in vr["flag_details"]), (tag, vr)
+

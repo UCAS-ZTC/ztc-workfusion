@@ -23,8 +23,10 @@ from .guardrails import is_remote_spec
 
 _CTRL_RE = re.compile(r"[\x00-\x1f]")
 _WIN_DRIVE_RE = re.compile(r"^([A-Za-z]:)(?:/(.*))?$")
+_MSYS_DRIVE_RE = re.compile(r"^/(?:cygdrive/)?([A-Za-z])(?:/(.*))?$")
 _ALPHA_FILE_EXT_RE = re.compile(r"\.[A-Za-z]{1,8}$")
-_MAX_GLOB_SEG_LEN = 512
+_HOME_ROOT_SEGS = frozenset({"home", "root", "users"})
+_MAX_GLOB_SEG_LEN = 255
 _MAX_PATH_SEGS = 128
 
 
@@ -86,8 +88,8 @@ def parse_scope_entry(
     rs = is_remote_spec(trimmed)
     if rs is not None:
         raw_host, raw_rpath = rs[0].strip(), rs[1].strip()
-        if not raw_host:
-            raise ValueError(f"Invalid remote write_scope entry (empty host): {raw!r}.")
+        if not raw_host or raw_host.startswith("-"):
+            raise ValueError(f"Invalid remote write_scope host: {raw!r}.")
         canon_host = raw_host
         if allowed_hosts is not None:
             allowed_list = list(allowed_hosts)
@@ -132,6 +134,13 @@ def parse_scope_entry(
     explicit_dir = lp.endswith("/") and lp != "/" and not re.fullmatch(r"[A-Za-z]:/", lp)
     if lp == "~" or lp.startswith("~/"):
         lp = os.path.expanduser(lp).replace("\\", "/")
+    # On Windows, map Git-Bash/MSYS (`/d/foo`) and Cygwin (`/cygdrive/d/foo`) paths to `D:/foo`.
+    if os.name == "nt" and lp.startswith("/") and not lp.startswith("//"):
+        m_msys = _MSYS_DRIVE_RE.match(lp)
+        if m_msys:
+            rest_m = m_msys.group(2) or ""
+            lp = f"{m_msys.group(1).upper()}:/{rest_m}"
+            explicit_dir = lp.endswith("/") and not re.fullmatch(r"[A-Za-z]:/", lp)
 
     is_unc = lp.startswith("//")
     if re.match(r"^[A-Za-z]:(?!/|$)", lp):
@@ -308,7 +317,10 @@ def _collapse_stars(pat: str) -> str:
 
 @lru_cache(maxsize=4096)
 def _seg_overlap(p: str, q: str) -> bool:
-    """True iff there exists at least one non-empty string (no `/`) matching both `*`/`?` patterns `p` and `q`."""
+    """True iff there exists at least one non-empty string (no `/`) matching both `*`/`?` patterns `p` and `q`.
+
+    Iterative BFS over `(i, j, non_empty)` states so deep patterns never hit Python's recursion limit.
+    """
     p = _collapse_stars(p)
     q = _collapse_stars(q)
     if p == q:
@@ -316,37 +328,38 @@ def _seg_overlap(p: str, q: str) -> bool:
     if len(p) > _MAX_GLOB_SEG_LEN or len(q) > _MAX_GLOB_SEG_LEN:
         return True  # conservative fallback for pathological pattern lengths
     np, nq = len(p), len(q)
-
-    @lru_cache(maxsize=None)
-    def dp(i: int, j: int, non_empty: bool) -> bool:
+    start = (0, 0, False)
+    visited: set[tuple[int, int, bool]] = {start}
+    stack: list[tuple[int, int, bool]] = [start]
+    while stack:
+        i, j, non_empty = stack.pop()
         if i == np and j == nq:
-            return non_empty
+            if non_empty:
+                return True
+            continue
         cp = p[i] if i < np else ""
         cq = q[j] if j < nq else ""
+        nxt_states: list[tuple[int, int, bool]] = []
         if cp == "*":
-            # `*` matches 0 chars in p
-            if dp(i + 1, j, non_empty):
-                return True
-            # `*` matches 1 char also matched by q[j]
+            nxt_states.append((i + 1, j, non_empty))
             if j < nq:
                 if cq == "*":
-                    # Either advance q past `*`, or consume one shared char staying on both `*`
-                    return dp(i, j + 1, non_empty) or (not non_empty and dp(i, j, True))
-                return dp(i, j + 1, True)
-            return False
-        if cq == "*":
-            if dp(i, j + 1, non_empty):
-                return True
+                    nxt_states.append((i, j + 1, non_empty))
+                    if not non_empty:
+                        nxt_states.append((i, j, True))
+                else:
+                    nxt_states.append((i, j + 1, True))
+        elif cq == "*":
+            nxt_states.append((i, j + 1, non_empty))
             if i < np:
-                return dp(i + 1, j, True)
-            return False
-        if i == np or j == nq:
-            return False
-        if cp == "?" or cq == "?" or cp == cq:
-            return dp(i + 1, j + 1, True)
-        return False
-
-    return dp(0, 0, False)
+                nxt_states.append((i + 1, j, True))
+        elif i < np and j < nq and (cp == "?" or cq == "?" or cp == cq):
+            nxt_states.append((i + 1, j + 1, True))
+        for st in nxt_states:
+            if st not in visited:
+                visited.add(st)
+                stack.append(st)
+    return False
 
 
 @lru_cache(maxsize=4096)
@@ -383,18 +396,56 @@ def _seg_matches_literal(pat: str, text: str) -> bool:
 
 
 def _looks_like_file_leaf(entry: ScopeEntry) -> bool:
-    """Heuristic used only when matching globs past the end of an entry (e.g. `**/*.py` vs `**/*.json`)."""
+    """True only for wildcard file-extension leaves (e.g. `*.py`, `foo_*.json`).
+
+    Literal leaves (e.g. `repo.git`, `exp.backup`, `model.best`) keep conservative directory-prefix
+    semantics so directories whose names contain dots never miss a conflict or fail containment.
+    """
     if entry.is_explicit_dir or not entry.segments:
         return False
     last = entry.segments[-1]
-    if last in ("*", "**") or last.endswith(("*", "?")):
+    if not _has_glob(last) or last in ("*", "**") or last.endswith(("*", "?")):
         return False
     return bool(_ALPHA_FILE_EXT_RE.search(last))
 
 
+def _tilde_abs_overlap(tilde_entry: ScopeEntry, abs_entry: ScopeEntry) -> bool:
+    """Conservative overlap check between remote `~/...` and `/...` entries on the same host."""
+    sa = abs_entry.segments
+    if not sa or sa[0] == "**":
+        return True  # `/` or `/**` covers `$HOME`
+    first = sa[0].lower()
+    if _has_glob(first):
+        if any(_seg_overlap(first, hr) for hr in _HOME_ROOT_SEGS):
+            return True
+        return False
+    if first not in _HOME_ROOT_SEGS:
+        return False
+    # Strip `/root` (1 seg) or `/home/<user>` / `/Users/<user>` (2 segs) and compare against `~/` suffix.
+    home_depth = 1 if first == "root" else 2
+    if len(sa) <= home_depth:
+        return True  # `/home` or `/home/<user>` covers `~/...`
+    stripped = ScopeEntry(
+        raw=abs_entry.raw,
+        display=abs_entry.display,
+        host=abs_entry.host,
+        root="~",
+        segments=sa[home_depth:],
+        is_glob=any(_has_glob(s) for s in sa[home_depth:]),
+        is_explicit_dir=abs_entry.is_explicit_dir,
+        case_insensitive=abs_entry.case_insensitive,
+    )
+    return entries_overlap(tilde_entry, stripped)
+
+
 def entries_overlap(a: ScopeEntry, b: ScopeEntry) -> bool:
     """True if scope entries `a` and `b` can cover any common path (prefix or glob intersection)."""
-    if a.host != b.host or a.root != b.root:
+    if a.host != b.host:
+        return False
+    if a.root != b.root:
+        if a.host != "local" and {a.root, b.root} == {"~", ""}:
+            t_e, a_e = (a, b) if a.root == "~" else (b, a)
+            return _tilde_abs_overlap(t_e, a_e)
         return False
     sa, sb = a.segments, b.segments
     # Fast exact path when neither entry contains wildcards: segment-boundary prefix check.

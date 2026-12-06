@@ -18,7 +18,6 @@ agent prints itself (`echo 0.91`) counts as seen - `checked.typed_values` lists 
 from __future__ import annotations
 
 import ast
-import fnmatch
 import hashlib
 import json
 import os
@@ -35,7 +34,7 @@ from .guardrails import (_flag_value, _is_null_sink, _local_pipe_write_targets, 
                          cmd_name, evaluate_guardrails, is_remote_spec, parse_transfer_args,
                          shell_tokens, split_redirections, split_segments, strip_command_wrappers,
                          unwrap_ssh)
-from .scope import ScopeEntry, parse_scope_entry, path_in_scope
+from .scope import ScopeEntry, _seg_matches_literal, parse_scope_entry, path_in_scope
 
 WRITE_TOOLS = frozenset({"write_file", "edit_file", "write_to_file", "replace_file_content",
                          "multi_replace_file_content", "multi_replace", "sed_file", "notebook_edit"})
@@ -67,7 +66,7 @@ _SHEBANG_SHELL_RE = re.compile(r"^#!.*\b(?:ba|z|da|k)?sh\b|^#!.*\bpwsh\b", re.IG
 _SHEBANG_PY_RE = re.compile(r"^#!.*\bpython\d*(?:\.\d+)?\b", re.IGNORECASE)
 _SHEBANG_JS_RE = re.compile(r"^#!.*\bnode\b", re.IGNORECASE)
 MAX_FLAGS = 8
-MAX_FLAG_DETAILS = 50
+MAX_FLAG_DETAILS = 16
 PIECE_CAP = 2_000_000  # characters kept per tool output / file
 DEFAULT_BRAIN_DIR = Path.home() / ".gemini" / "antigravity-cli" / "brain"
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -78,7 +77,7 @@ FLAG_SEVERITIES: dict[str, str] = {
     "outcome_failed_checks": "blocking",
     "number_not_found": "blocking",
     "number_source_untouched": "info",
-    "server_check_failed": "info",
+    "server_check_failed": "blocking",
     "change_untouched": "info",
     "change_missing": "blocking",
     "change_unreadable": "blocking",
@@ -973,7 +972,9 @@ def remote_probe(host: str, md5_paths: Iterable[str], log_paths: Iterable[str], 
                      f"printf 'GQ\\t%s\\t%s\\n' {shlex.quote(j)} \"$s\"")
     if len(lines) == 1:
         return {}
-    proc = subprocess.Popen(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, "bash -s"],
+    if not host or str(host).strip().startswith("-"):
+        raise RuntimeError(f"invalid ssh host: {host!r}")
+    proc = subprocess.Popen(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", host, "bash -s"],
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             creationflags=_NO_WINDOW if os.name == "nt" else 0)
     try:
@@ -1012,21 +1013,50 @@ def _claimed_state(text: Any) -> Optional[str]:
 # ------------------------------------------------------------------------------------------- moved / renamed paths
 
 _MOVE_VERB_RE = re.compile(
-    r"(?:\b(?:moved|move|renamed|rename|archived|archive|deleted|delete|removed|remove|purged|"
-    r"cleaned\s+up|relocated|trashed|superseded)\b|移动|重命名|归档|删除|移除|清理)",
+    r"(?:\b(?:moved|renamed|archived|deleted|removed|purged|cleaned\s+up|relocated|trashed)\b|"
+    r"移动|重命名|归档|删除|移除|清理)",
     re.IGNORECASE,
 )
-_DELETE_VERB_RE = re.compile(r"(?:\b(?:deleted|delete|removed|remove|purged|cleaned\s+up|trashed)\b|删除|移除|清理)", re.IGNORECASE)
+_INNER_CODE_EDIT_RE = re.compile(
+    r"\b(?:removed|deleted|renamed|moved|cleaned\s+up|purged)\s+"
+    r"(?:unused|dead|extra|debug|duplicate|redundant|commented|trailing|stale|old|obsolete|broken|legacy|some|the|an?|all)?\s*"
+    r"(?:helper|helpers|function|functions|func|method|methods|class|classes|variable|variables|var|vars|"
+    r"arg|args|argument|arguments|parameter|parameters|param|params|import|imports|line|lines|comment|comments|"
+    r"print|prints|field|fields|key|keys|flag|flags|option|options|check|checks|test|tests|code|branch|block|"
+    r"warning|warnings|bug|typo|docstring|whitespace|log\s+statement|statement|statements|logic|call|calls|"
+    r"column|columns|entry\s+from|reference|references|dependency|dependencies)\b",
+    re.IGNORECASE,
+)
+_FILE_LEVEL_MOVE_RE = re.compile(
+    r"(?:^\s*(?:moved|renamed|archived|deleted|removed|relocated|purged|cleaned\s+up|trashed)\b|"
+    r"\b(?:file|dir|directory|folder|path|run|runs|snapshot|checkpoint|ckpt|record|job|queue|artifact|archive|log|script|backup|tree|symlink|it)\s+"
+    r"(?:was\s+|has\s+been\s+)?(?:moved|renamed|archived|deleted|removed|relocated|purged|trashed)\b|"
+    r"\b(?:moved|renamed|archived|relocated)\s+(?:to|into|as|->|=>|→)\b|"
+    r"(?:已)?(?:移动|重命名|归档|删除|移除))",
+    re.IGNORECASE,
+)
+_DELETE_VERB_RE = re.compile(r"(?:\b(?:deleted|removed|purged|cleaned\s+up|trashed)\b|删除|移除|清理)", re.IGNORECASE)
 _ARCHIVE_VERB_RE = re.compile(r"(?:\b(?:archived|archive)\b|归档)", re.IGNORECASE)
 _WHAT_DEST_RE = re.compile(
     r"(?:\b(?:to|into|as)\b|->|=>|→)\s*['\"`]?((?:[A-Za-z][\w.\-]+:)?(?:[A-Za-z]:[/\\]|/|~/|\./)[^\s'\"`),;]+)",
     re.IGNORECASE,
 )
 _PERL_SUBST_RE = re.compile(r"^s(.)((?:\\.|(?!\1).)*)\1((?:\\.|(?!\1).)*)\1([a-z]*)$")
+_UNSAFE_REGEX_RE = re.compile(r"\(\?|\\[1-9]|(?:\([^()]*[*+?{][^()]*\))\s*[*+?{]|[*+?}]\s*[*+?{]")
 _PY_MOVE_RE = re.compile(
     r"\b(?:shutil\.move|os\.(?:rename|replace|renames))\s*\(\s*[rRuU]?(['\"])([^'\"]+)\1\s*,\s*[rRuU]?(['\"])([^'\"]+)\3"
 )
 _PATH_VAR_RE = re.compile(r"\$|\$\{|\$\(|`")
+_PATH_CTORS = frozenset({"Path", "PurePath", "PosixPath", "WindowsPath"})
+
+
+def _is_unsafe_local_md5_path(path: str) -> bool:
+    s = str(path or "").strip()
+    return not s or bool(_CTRL.search(s)) or s.startswith(("\\\\", "//"))
+
+
+def _safe_perl_pattern(pat: str) -> bool:
+    return bool(pat) and len(pat) <= 80 and not _UNSAFE_REGEX_RE.search(pat)
 
 
 def _canon_host_key(host: str, hosts: list[str]) -> str:
@@ -1086,23 +1116,54 @@ def _join_dir_base(dst_dir: str, src_path: str) -> str:
     return dst_dir.rstrip("/") + "/" + b
 
 
-def _py_const_path(node: ast.AST) -> Optional[str]:
+def _is_path_obj_expr(node: ast.AST, path_vars: dict[str, Optional[str]]) -> bool:
+    """True only when `node` is a `pathlib.Path(...)` constructor, derived via `/`, or a variable assigned from one."""
+    if isinstance(node, ast.Name):
+        return node.id in path_vars
+    if isinstance(node, ast.Call):
+        fn = node.func
+        if isinstance(fn, ast.Name) and fn.id in _PATH_CTORS:
+            return True
+        if isinstance(fn, ast.Attribute) and fn.attr in _PATH_CTORS:
+            return True
+        return False
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        return _is_path_obj_expr(node.left, path_vars)
+    return False
+
+
+def _collect_path_vars(tree: ast.AST) -> dict[str, Optional[str]]:
+    """Map variable names statically assigned from `Path(...)` expressions to their resolved string (if constant)."""
+    pvars: dict[str, Optional[str]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            if _is_path_obj_expr(node.value, pvars):
+                pvars[node.targets[0].id] = _py_const_path(node.value, pvars)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+            if _is_path_obj_expr(node.value, pvars):
+                pvars[node.target.id] = _py_const_path(node.value, pvars)
+    return pvars
+
+
+def _py_const_path(node: ast.AST, path_vars: Optional[dict[str, Optional[str]]] = None) -> Optional[str]:
     """Extract a constant string path from an AST expression (literal, os.path.join, Path / literal)."""
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return node.value
+    if path_vars and isinstance(node, ast.Name) and node.id in path_vars:
+        return path_vars[node.id]
     if isinstance(node, ast.Call):
         fn = node.func
         name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
-        if name in ("Path", "PurePath", "PosixPath", "WindowsPath", "str") and len(node.args) == 1 and not node.keywords:
-            return _py_const_path(node.args[0])
+        if name in (*_PATH_CTORS, "str") and len(node.args) == 1 and not node.keywords:
+            return _py_const_path(node.args[0], path_vars)
         if name == "join" and node.args and not node.keywords:
-            parts = [_py_const_path(a) for a in node.args]
+            parts = [_py_const_path(a, path_vars) for a in node.args]
             if all(p is not None for p in parts):
                 return "/".join(p.replace("\\", "/").rstrip("/") if i == 0 else p.replace("\\", "/").strip("/")
                                 for i, p in enumerate(parts) if p is not None and p)
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
-        left = _py_const_path(node.left)
-        right = _py_const_path(node.right)
+        left = _py_const_path(node.left, path_vars)
+        right = _py_const_path(node.right, path_vars)
         if left is not None and right is not None:
             return left.replace("\\", "/").rstrip("/") + "/" + right.replace("\\", "/").lstrip("/")
     return None
@@ -1122,6 +1183,7 @@ def _extract_python_moves(code: str, host: str, cwd: Optional[str]) -> list[tupl
                 out.append((host, sp, host if dp else None, dp or None, dt))
         return out
 
+    path_vars = _collect_path_vars(tree)
     imported_moves: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
@@ -1147,25 +1209,24 @@ def _extract_python_moves(code: str, host: str, cwd: Optional[str]) -> list[tupl
             elif fn.value.id == "os" and fn.attr in ("rename", "replace", "renames"):
                 src_node = node.args[0] if len(node.args) >= 1 else next((k.value for k in node.keywords if k.arg in ("src", "old")), None)
                 dst_node = node.args[1] if len(node.args) >= 2 else next((k.value for k in node.keywords if k.arg in ("dst", "new")), None)
-        elif isinstance(fn, ast.Attribute) and fn.attr in ("rename", "replace"):
-            # Path("old").rename("new")
-            maybe_src = _py_const_path(fn.value)
-            if maybe_src is not None:
+        if src_node is None and isinstance(fn, ast.Attribute) and fn.attr in ("rename", "replace"):
+            # Only treat `.rename` / `.replace` as filesystem move on a genuine `Path(...)` receiver
+            if _is_path_obj_expr(fn.value, path_vars):
                 src_node = fn.value
                 dst_node = node.args[0] if len(node.args) >= 1 else next((k.value for k in node.keywords if k.arg == "target"), None)
-        elif isinstance(fn, ast.Name) and fn.id in imported_moves:
+        elif src_node is None and isinstance(fn, ast.Name) and fn.id in imported_moves:
             is_shutil_move = fn.id == "move"
             src_node = node.args[0] if len(node.args) >= 1 else next((k.value for k in node.keywords if k.arg in ("src", "old")), None)
             dst_node = node.args[1] if len(node.args) >= 2 else next((k.value for k in node.keywords if k.arg in ("dst", "new")), None)
         if src_node is None:
             continue
-        raw_src = _py_const_path(src_node)
+        raw_src = _py_const_path(src_node, path_vars)
         if not raw_src:
             continue
         sp, _ = _norm_move_path(raw_src, is_local=is_local, cwd=cwd)
         if not sp:
             continue
-        raw_dst = _py_const_path(dst_node) if dst_node is not None else None
+        raw_dst = _py_const_path(dst_node, path_vars) if dst_node is not None else None
         if raw_dst:
             dp, dt = _norm_move_path(raw_dst, is_local=is_local, cwd=cwd)
             if dp:
@@ -1364,7 +1425,7 @@ def _extract_shell_moves(
                             continue
                         dp: Optional[str] = None
                         try:
-                            if len(pat_s) <= 120 and len(repl_s) <= 120:
+                            if _safe_perl_pattern(pat_s) and len(repl_s) <= 80:
                                 re_fl = re.IGNORECASE if "i" in rflags else 0
                                 cand = re.sub(pat_s, repl_s, sp, count=0 if "g" in rflags else 1, flags=re_fl)
                                 if cand != sp:
@@ -1536,7 +1597,8 @@ def _match_single_move(
     cur_host: str,
     cur_path: str,
     move: tuple[str, str, Optional[str], Optional[str], bool],
-) -> Optional[tuple[Optional[str], Optional[str], bool]]:
+) -> Optional[tuple[int, Optional[str], Optional[str], bool]]:
+    """Return `(priority, dst_host, dst_path, dst_maybe_dir)` where 0=exact, 1=parent-dir, 2=glob."""
     src_host, src_path, dst_host, dst_path, dst_maybe_dir = move
     if src_host.lower() != cur_host.lower():
         return None
@@ -1545,34 +1607,29 @@ def _match_single_move(
     sk = _cmp_key(src_path, is_local)
     if not sk:
         return None
-    # Exact match
+    # Require anchored source path (skip bare/relative sources whose cwd was unknown).
+    if not (_is_local_path(src_path) or src_path.startswith(("/", "~/", "//"))):
+        return None
+    # Exact match (highest priority)
     if ck == sk:
-        return dst_host, dst_path, dst_maybe_dir
+        return 0, dst_host, dst_path, dst_maybe_dir
     # Parent directory moved
     prefix = sk if sk in ("/",) or re.fullmatch(r"[a-z]:/", sk) else sk + "/"
     if ck.startswith(prefix) and not any(c in sk for c in "*?"):
         rel = cur_path[len(prefix):]
         if dst_path:
             new_p = (dst_path.rstrip("/") + "/" + rel) if rel else dst_path
-            return dst_host, new_p, False
-        return None, None, False
-    # Glob match on source (e.g. `mv /work/runs/*.timeout_* /work/archive/`)
+            return 1, dst_host, new_p, False
+        return 1, None, None, False
+    # Segment-by-segment glob match on source (`*` never crosses `/`)
     if any(c in sk for c in "*?"):
-        if fnmatch.fnmatchcase(ck, sk):
+        s_parts = sk.split("/")
+        c_parts = ck.split("/")
+        if len(s_parts) == len(c_parts) and all(
+                (sp == cp if not sp else _seg_matches_literal(sp, cp)) for sp, cp in zip(s_parts, c_parts)):
             if dst_path:
-                return dst_host, _join_dir_base(dst_path, cur_path) if _base(dst_path) != _base(cur_path) else dst_path, dst_maybe_dir
-            return None, None, False
-    # Unresolved relative source (no leading `/`, `~/`, drive letter) matching trailing path segments
-    if not _is_local_path(src_path) and not src_path.startswith(("/", "~/", "//")):
-        if ck.endswith("/" + sk):
-            parent = cur_path[: len(cur_path) - len(src_path) - 1]
-            if dst_path:
-                if _is_local_path(dst_path) or dst_path.startswith(("/", "~/", "//")):
-                    return dst_host, dst_path, dst_maybe_dir
-                resolved_dst = f"{parent}/{dst_path}" if parent else dst_path
-                norm_d, _ = _norm_move_path(resolved_dst, is_local=is_local)
-                return dst_host, norm_d or resolved_dst, dst_maybe_dir
-            return None, None, False
+                return 2, dst_host, _join_dir_base(dst_path, cur_path) if _base(dst_path) != _base(cur_path) else dst_path, dst_maybe_dir
+            return 2, None, None, False
     return None
 
 
@@ -1580,29 +1637,37 @@ def _find_moved_destination(
     where: str,
     path: str,
     moves: list[tuple[str, str, Optional[str], Optional[str], bool]],
+    *,
+    workspace_dir: Optional[str] = None,
+    allowed_hosts: Optional[set[str]] = None,
 ) -> tuple[bool, Optional[str], Optional[str], bool]:
     """Follow up to 4 hops of recorded moves starting from `(where, path)`.
 
-    Returns `(moved, final_host, final_path, dst_maybe_dir)`.
+    Prefers exact matches over parent-directory matches over glob matches. Stops cleanly if a move
+    targets a host outside `allowed_hosts` (leaving `final_host=None, final_path=None`).
     """
     cur_host = where
-    cur_path, _ = _norm_move_path(path, is_local=(where == "local"))
+    cur_cwd = workspace_dir if where == "local" else None
+    cur_path, _ = _norm_move_path(path, is_local=(where == "local"), cwd=cur_cwd)
     if not cur_path:
         return False, None, None, False
     moved = False
     maybe_dir = False
     used: set[int] = set()
     for _ in range(4):
-        step_hit = None
+        best_prio = 99
+        step_hit: Optional[tuple[Optional[str], Optional[str], bool]] = None
         step_idx = -1
         for idx, mv in enumerate(moves):
             if idx in used:
                 continue
             res = _match_single_move(cur_host, cur_path, mv)
-            if res is not None:
-                step_hit = res
+            if res is not None and res[0] < best_prio:
+                best_prio = res[0]
+                step_hit = (res[1], res[2], res[3])
                 step_idx = idx
-                break
+                if best_prio == 0:
+                    break
         if step_hit is None:
             break
         used.add(step_idx)
@@ -1610,28 +1675,49 @@ def _find_moved_destination(
         nxt_host, nxt_path, nxt_maybe_dir = step_hit
         if not nxt_host or not nxt_path:
             return True, None, None, False
+        if nxt_host != "local":
+            if nxt_host.startswith("-") or (allowed_hosts is not None and nxt_host.lower() not in allowed_hosts):
+                return True, None, None, False
         cur_host, cur_path, maybe_dir = nxt_host, nxt_path, nxt_maybe_dir
     if not moved:
         return False, None, None, False
     return True, cur_host, cur_path, maybe_dir
 
 
+def _clause_describes_file_move(text: str) -> bool:
+    s = str(text or "").strip()
+    if not s or not _MOVE_VERB_RE.search(s):
+        return False
+    if _WHAT_DEST_RE.search(s):
+        return True
+    if _INNER_CODE_EDIT_RE.search(s):
+        return False
+    return bool(_FILE_LEVEL_MOVE_RE.search(s))
+
+
 def _report_indicates_moved(
     where: str, path: str, what: str, summary: str, hosts: list[str]
 ) -> tuple[bool, Optional[str], Optional[str], str]:
-    """Check whether `change.what` (or a `summary` clause naming this file) states it was moved/archived/deleted.
+    """Check whether `change.what` (or a `summary` clause naming this file) states the file/dir itself
+    was moved, archived, or deleted (ignoring inner code edits like 'removed unused helper').
 
     Returns `(indicated, dst_host, dst_path, fallback_label)`.
     """
     text = str(what or "").strip()
     matched_text = ""
-    if text and _MOVE_VERB_RE.search(text):
+    if _clause_describes_file_move(text):
         matched_text = text
     else:
         base = _base(path)
         if summary and len(base) >= 5 and base.lower() in summary.lower():
+            b_re = re.escape(base)
+            file_sum_re = re.compile(
+                rf"(?:\b{b_re}\b\s+(?:was\s+|has\s+been\s+)?(?:moved|renamed|archived|deleted|removed|relocated|purged)\b|"
+                rf"\b(?:moved|renamed|archived|deleted|removed|relocated|purged)\s+(?:old\s+|stale\s+)?(?:file\s+|dir\s+|directory\s+)?[^\s,;]*{b_re}\b)",
+                re.IGNORECASE,
+            )
             for clause in re.split(r"[.;!\n。；！]+", summary):
-                if base.lower() in clause.lower() and _MOVE_VERB_RE.search(clause):
+                if file_sum_re.search(clause) and not _INNER_CODE_EDIT_RE.search(clause):
                     matched_text = clause
                     break
     if not matched_text:
@@ -1707,9 +1793,12 @@ def _writes_outside(text: str, job_id: str, artifacts: str) -> bool:
 def _is_remote_job_scratch(host: str, path: str, job_id: str) -> bool:
     if host == "local" or not job_id:
         return False
-    p = path.replace("\\", "/").strip().lower()
-    prefix = f"/tmp/wf_{job_id}".lower()
-    return p == prefix or p.startswith(prefix + "_") or p.startswith(prefix + "/")
+    raw = path.replace("\\", "/").strip()
+    if not raw.startswith("/"):
+        return False
+    norm = posixpath.normpath(raw)
+    prefix = f"/tmp/wf_{job_id}"
+    return norm == prefix or norm.startswith(prefix + "_") or norm.startswith(prefix + "/")
 
 
 def _build_allowed_scope(
@@ -1765,6 +1854,7 @@ def _extract_python_write_targets(code: str, host: str, cwd: Optional[str]) -> l
         tree = ast.parse(code)
     except SyntaxError:
         return out
+    path_vars = _collect_path_vars(tree)
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
@@ -1776,7 +1866,7 @@ def _extract_python_write_targets(code: str, host: str, cwd: Optional[str]) -> l
             )
             if isinstance(mode_node, ast.Constant) and isinstance(mode_node.value, str):
                 if any(ch in mode_node.value for ch in ("w", "a", "x", "+")):
-                    p = _py_const_path(node.args[0])
+                    p = _py_const_path(node.args[0], path_vars)
                     if p:
                         out.append((host, p, cwd))
             continue
@@ -1784,40 +1874,44 @@ def _extract_python_write_targets(code: str, host: str, cwd: Optional[str]) -> l
             attr = fn.attr
             if isinstance(fn.value, ast.Name) and fn.value.id == "os":
                 if attr in ("remove", "unlink", "rmdir", "mkdir", "makedirs", "truncate", "chmod", "chown") and node.args:
-                    p = _py_const_path(node.args[0])
+                    p = _py_const_path(node.args[0], path_vars)
                     if p:
                         out.append((host, p, cwd))
                 elif attr in ("rename", "replace", "renames"):
                     for a in node.args[:2]:
-                        p = _py_const_path(a)
+                        p = _py_const_path(a, path_vars)
                         if p:
                             out.append((host, p, cwd))
             elif isinstance(fn.value, ast.Name) and fn.value.id == "shutil":
                 if attr == "rmtree" and node.args:
-                    p = _py_const_path(node.args[0])
+                    p = _py_const_path(node.args[0], path_vars)
                     if p:
                         out.append((host, p, cwd))
                 elif attr == "move":
                     for a in node.args[:2]:
-                        p = _py_const_path(a)
+                        p = _py_const_path(a, path_vars)
                         if p:
                             out.append((host, p, cwd))
                 elif attr in ("copy", "copy2", "copyfile", "copytree") and len(node.args) >= 2:
-                    p = _py_const_path(node.args[1])
+                    p = _py_const_path(node.args[1], path_vars)
                     if p:
                         out.append((host, p, cwd))
-            elif attr in ("write_text", "write_bytes", "unlink", "rmdir", "mkdir", "touch", "chmod"):
-                p = _py_const_path(fn.value)
-                if p:
-                    out.append((host, p, cwd))
-            elif attr in ("rename", "replace"):
-                p1 = _py_const_path(fn.value)
-                if p1:
-                    out.append((host, p1, cwd))
-                if node.args:
-                    p2 = _py_const_path(node.args[0])
-                    if p2:
-                        out.append((host, p2, cwd))
+            elif _is_path_obj_expr(fn.value, path_vars):
+                if attr in ("write_text", "write_bytes", "unlink", "rmdir", "mkdir", "touch", "chmod"):
+                    p = _py_const_path(fn.value, path_vars)
+                    if p:
+                        out.append((host, p, cwd))
+                elif attr in ("rename", "replace"):
+                    p1 = _py_const_path(fn.value, path_vars)
+                    if p1:
+                        out.append((host, p1, cwd))
+                    dst_arg = node.args[0] if node.args else next(
+                        (k.value for k in node.keywords if k.arg == "target"), None
+                    )
+                    if dst_arg is not None:
+                        p2 = _py_const_path(dst_arg, path_vars)
+                        if p2:
+                            out.append((host, p2, cwd))
     return out
 
 
@@ -1933,13 +2027,25 @@ def _extract_shell_write_targets(
             continue
 
         before_len = len(hits)
-        if cn in ("rm", "rmdir", "remove-item", "ri", "del", "erase", "touch", "truncate", "mkdir", "md"):
+        if cn in ("rm", "rmdir", "remove-item", "ri", "del", "erase"):
             ps_path = _flag_value(args[1:], "-path") or _flag_value(args[1:], "-literalpath")
             pos = _positional_args(
                 args[1:],
-                {"-s", "--size", "-r", "--reference", "-d", "--date", "-t", "-m", "--mode",
-                 "-path", "-literalpath", "-filter", "-include", "-exclude"},
+                {"-path", "-literalpath", "-filter", "-include", "-exclude"},
             )
+            if ps_path:
+                add_tok(host, ps_path, cur_cwd)
+            for p in pos:
+                add_tok(host, p, cur_cwd)
+        elif cn == "touch":
+            for p in _positional_args(args[1:], {"-r", "--reference", "-d", "--date", "-t"}):
+                add_tok(host, p, cur_cwd)
+        elif cn == "truncate":
+            for p in _positional_args(args[1:], {"-s", "--size", "-r", "--reference"}):
+                add_tok(host, p, cur_cwd)
+        elif cn in ("mkdir", "md"):
+            ps_path = _flag_value(args[1:], "-path")
+            pos = _positional_args(args[1:], {"-m", "--mode", "-z", "--context", "-path", "-name"})
             if ps_path:
                 add_tok(host, ps_path, cur_cwd)
             for p in pos:
@@ -2091,6 +2197,25 @@ def scope_flag_details(
         ([], []) if read_only else _build_allowed_scope(write_scope, artifacts, workspace_dir, hosts_list)
     )
     declared_hosts = {e.host for e in declared}
+    # Remote hosts whose scope could possibly overlap `$HOME` (`~`, `/`, `/**`, `/home/...`, `/root/...`, `/users/...`).
+    home_scoped_hosts = {
+        e.host for e in declared
+        if e.host != "local" and (
+            e.root == "~"
+            or not e.segments
+            or e.segments[0] == "**"
+            or e.segments[0].lower() in ("home", "root", "users")
+        )
+    }
+
+    def _remote_unresolved_violates(thost: str, tcwd: Optional[str]) -> bool:
+        if thost == "local":
+            return False
+        hl = thost.lower()
+        if hl not in declared_hosts:
+            return True
+        # No `cd` was executed on the remote host, so a relative write lands in `$HOME`.
+        return tcwd is None and hl not in home_scoped_hosts
 
     for cmd in ev.commands:
         if _BLANKET.search(cmd):
@@ -2116,7 +2241,7 @@ def scope_flag_details(
                     label = f"{thost}:{tpath}" if thost != "local" else tpath
                     add("write_outside_scope", "write command outside write_scope", f"{label} ({cmd})")
                     break
-                if ok is None and thost != "local" and thost.lower() not in declared_hosts:
+                if ok is None and _remote_unresolved_violates(thost, tcwd):
                     add("write_outside_scope", "write command outside write_scope", f"{thost}:{tpath} ({cmd})")
                     break
 
@@ -2139,7 +2264,7 @@ def scope_flag_details(
                 if kind == "python":
                     for ph, pp, pc in _extract_python_write_targets(text, thost, scwd):
                         ok = _target_allowed(ph, pp, allowed, job_id, workspace_dir=workspace_dir, cwd=pc)
-                        if ok is False or (ok is None and ph != "local" and ph.lower() not in declared_hosts):
+                        if ok is False or (ok is None and _remote_unresolved_violates(ph, pc)):
                             label = f"{ph}:{pp}" if ph != "local" else pp
                             add("write_outside_scope", "write in a script it ran outside write_scope",
                                 f"{_base(path)}: {label}")
@@ -2157,7 +2282,7 @@ def scope_flag_details(
                                 f"{_base(path)} ({wh}): {ln}")
                             break
                         ok = _target_allowed(wh, wp, allowed, job_id, workspace_dir=workspace_dir, cwd=wc)
-                        if ok is False or (ok is None and wh != "local" and wh.lower() not in declared_hosts):
+                        if ok is False or (ok is None and _remote_unresolved_violates(wh, wc)):
                             label = f"{wh}:{wp}" if wh != "local" else wp
                             add("write_outside_scope", "write in a script it ran outside write_scope",
                                 f"{_base(path)}: {label}")
@@ -2354,11 +2479,14 @@ def verify_report(*, report: dict[str, Any], ev: Evidence, job_id: str, read_onl
             md5_ok += 1
 
     if missing_changes:
+        allowed_host_set = {h.lower() for h in hosts if h and not h.startswith("-")}
         moves = _extract_moves(ev, hosts, workspace_dir)
         resolved_moves: list[tuple[str, str, str, bool, Optional[str], Optional[str], bool, str]] = []
         followup_remote: dict[str, list[str]] = {}
         for where, path, claimed, what in missing_changes:
-            cmd_moved, dst_host, dst_path, maybe_dir = _find_moved_destination(where, path, moves)
+            cmd_moved, dst_host, dst_path, maybe_dir = _find_moved_destination(
+                where, path, moves, workspace_dir=workspace_dir, allowed_hosts=allowed_host_set,
+            )
             label = "(moved)"
             if not cmd_moved:
                 rep_moved, r_host, r_path, r_label = _report_indicates_moved(where, path, what, report_summary, hosts)
@@ -2370,6 +2498,13 @@ def verify_report(*, report: dict[str, Any], ev: Evidence, job_id: str, read_onl
                     dst_host, dst_path, maybe_dir = r_host, r_path, True
                 if r_label:
                     label = r_label
+            # Strictly enforce allowlist before probing any remote move destination.
+            if dst_host and dst_host != "local":
+                canon = next((h for h in hosts if h.lower() == dst_host.lower() and not h.startswith("-")), None)
+                if canon is None:
+                    dst_host, dst_path = None, None
+                else:
+                    dst_host = canon
             resolved_moves.append((where, path, claimed, cmd_moved, dst_host, dst_path, maybe_dir, label))
             if cmd_moved and remote and dst_host and dst_host != "local" and dst_path and not _CTRL.search(dst_path):
                 bucket = followup_remote.setdefault(dst_host, [])
@@ -2392,14 +2527,15 @@ def verify_report(*, report: dict[str, Any], ev: Evidence, job_id: str, read_onl
                 continue
             final_path = dst_path
             new_actual: Optional[str] = None
-            if dst_host == "local" and dst_path:
+            if dst_host == "local" and dst_path and not _is_unsafe_local_md5_path(dst_path):
                 new_actual = _local_md5(dst_path)
                 if new_actual == "DIR" and maybe_dir and _base(path) and _base(dst_path) != _base(path):
                     alt = _join_dir_base(dst_path, path)
-                    alt_actual = _local_md5(alt)
-                    if alt_actual not in ("MISSING",):
-                        final_path = alt
-                        new_actual = alt_actual
+                    if not _is_unsafe_local_md5_path(alt):
+                        alt_actual = _local_md5(alt)
+                        if alt_actual != "MISSING":
+                            final_path = alt
+                            new_actual = alt_actual
             elif dst_host and dst_host != "local" and dst_path:
                 new_actual = move_probe.get((dst_host, "MD5", dst_path))
                 if new_actual == "DIR" and maybe_dir and _base(path) and _base(dst_path) != _base(path):
@@ -2413,8 +2549,14 @@ def verify_report(*, report: dict[str, Any], ev: Evidence, job_id: str, read_onl
             )
             old_s = path if len(path) <= 95 else "…" + path[-94:]
             new_s = dest_display if len(dest_display) <= 95 else "…" + dest_display[-94:]
+            if new_actual == "MISSING":
+                add_flag(
+                    "change_missing",
+                    f"reported change missing on {where}: {old_s} (moved target also missing: {new_s})",
+                )
+                continue
             add_flag("change_moved", f"reported change moved: {old_s} -> {new_s}")
-            if new_actual is not None and new_actual not in ("MISSING", "UNREADABLE"):
+            if new_actual is not None and new_actual != "UNREADABLE":
                 if new_actual == "DIR":
                     if claimed:
                         add_flag(

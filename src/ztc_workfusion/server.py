@@ -7,6 +7,7 @@ import contextlib
 import json
 import logging
 import sys
+import threading
 from collections.abc import AsyncIterator
 from typing import Literal, Optional
 
@@ -70,6 +71,7 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
     @contextlib.asynccontextmanager
     async def _lifespan(_server: MCPServer) -> AsyncIterator[None]:
         stop_event = asyncio.Event()
+        abort_event = threading.Event()
         poll_task: Optional[asyncio.Task[None]] = None
         if cfg.gpu_poll_seconds > 0 and cfg.default_ssh_hosts:
             poll_task = asyncio.create_task(
@@ -80,11 +82,13 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
                     gq_root=cfg.gq_root,
                     interval_seconds=float(cfg.gpu_poll_seconds),
                     stop_event=stop_event,
+                    abort_event=abort_event,
                 )
             )
         try:
             yield
         finally:
+            abort_event.set()
             stop_event.set()
             if poll_task is not None:
                 poll_task.cancel()

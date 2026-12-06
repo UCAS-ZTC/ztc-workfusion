@@ -289,3 +289,72 @@ async def test_health_check_and_cli_gpu(tmp_path: Path, monkeypatch: pytest.Monk
         capture_output=True, text=True, env=env, cwd=str(REPO_ROOT),
     )
     assert r_bad.returncode == 2
+
+
+def test_transient_error_preserves_idle_since_and_nondefault_host_no_overwrite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ztc_workfusion import gpu_status as gs_mod
+    from ztc_workfusion.fsutil import FileLock
+
+    sf = tmp_path / "gpu_status.json"
+    lf = tmp_path / "locks" / "gpu_status.lock"
+    t0 = 1700000000.0
+    # Poll 1: ok, GPU 0 idle
+    _, r1 = poll_once_if_stale(
+        status_file=sf, lock_file=lf, host="gpu-host", interval_seconds=60.0,
+        probe_fn=lambda h, g, t: (True, [{"index": 0, "util": 0, "mem_used": 64, "mem_total": 46068}], {}, None),
+        now_fn=lambda: t0,
+    )
+    first_idle = r1["gpus"][0]["idle_since"]
+    assert first_idle is not None
+    # Poll 2 (65s later): transient failure saves last_idle_since
+    _, r2 = poll_once_if_stale(
+        status_file=sf, lock_file=lf, host="gpu-host", interval_seconds=60.0,
+        probe_fn=lambda h, g, t: (False, [], {}, "temporary timeout"),
+        now_fn=lambda: t0 + 65.0,
+    )
+    assert r2["ok"] is False and r2["last_idle_since"]["0"] == first_idle
+    # Poll 3 (130s later, within gap): recovers and preserves original idle_since!
+    _, r3 = poll_once_if_stale(
+        status_file=sf, lock_file=lf, host="gpu-host", interval_seconds=60.0,
+        probe_fn=lambda h, g, t: (True, [{"index": 0, "util": 1, "mem_used": 64, "mem_total": 46068}], {}, None),
+        now_fn=lambda: t0 + 130.0,
+    )
+    assert r3["ok"] is True and r3["gpus"][0]["idle_since"] == first_idle
+
+    # #16 Non-default host probe does NOT overwrite default host's gpu_status.json
+    cfg = _config(tmp_path)
+    mgr = JobManager(cfg)
+    poll_once_if_stale(
+        status_file=cfg.gpu_status_file, lock_file=cfg.gpu_poll_lock, host="gpu-host", interval_seconds=60.0,
+        probe_fn=lambda h, g, t: (True, [{"index": 0, "util": 0, "mem_used": 64, "mem_total": 46068}], {}, None),
+        now_fn=lambda: t0,
+    )
+    monkeypatch.setattr(
+        gs_mod, "probe_ssh_gpu_status",
+        lambda h, g, to, **kw: (True, [{"index": 0, "util": 99, "mem_used": 8000, "mem_total": 8192}], {}, None),
+    )
+    ok_other, rec_other = mgr.probe_gpu_now(host="board-host")
+    assert ok_other is True and rec_other["host"] == "board-host"
+    assert read_gpu_status(cfg.gpu_status_file)["host"] == "gpu-host"  # untouched!
+
+    # #17 Forced probe never runs unlocked when lock is held elsewhere
+    holder = FileLock(lf)
+    assert holder.try_acquire()
+    ran = False
+    try:
+        def should_not_run(h, g, t):
+            nonlocal ran
+            ran = True
+            return True, [], {}, None
+
+        did_f, rec_f = poll_once_if_stale(
+            status_file=sf, lock_file=lf, host="gpu-host", interval_seconds=60.0,
+            force=True, timeout=0.2, probe_fn=should_not_run,
+        )
+        # Note timeout is clamped min 2.0s; test with short fake FileLock acquire returning False? Actually wait 2s is fine!
+        assert did_f is False and ran is False and rec_f is not None and rec_f["ok"] is False
+    finally:
+        holder.release()
+

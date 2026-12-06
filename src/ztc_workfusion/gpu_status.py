@@ -25,6 +25,7 @@ import os
 import random
 import shlex
 import subprocess
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -128,7 +129,6 @@ def build_remote_probe_script(gq_root: Optional[str]) -> str:
             "      esac",
             "    done < <(awk '",
             "      function emit(txt,    is_held, blk, d, deps) {",
-            "        if (txt == \"\") return",
             "        is_held = (txt ~ /\"(held|hold)\"[ \\t]*:[ \\t]*true([^a-zA-Z0-9_]|$)/) ? 1 : 0",
             "        if (is_held) { print \"H\"; return }",
             "        deps = \"\"",
@@ -143,9 +143,18 @@ def build_remote_probe_script(gq_root: Optional[str]) -> str:
             "        }",
             "        if (deps != \"\") print \"D|\" deps; else print \"R\"",
             "      }",
-            "      FNR == 1 { if (prev != \"\") emit(buf); prev = FILENAME; buf = \"\" }",
-            "      { if (length(buf) < 65536) { gsub(/\\r/, \"\"); buf = buf \" \" $0 } }",
-            "      END { if (prev != \"\") emit(buf) }",
+            "      BEGIN {",
+            "        for (i = 1; i < ARGC; i++) {",
+            "          f = ARGV[i]; buf = \"\"; opened = 0",
+            "          while ((rc = (getline ln < f)) > 0) {",
+            "            opened = 1",
+            "            if (length(buf) < 65536) { gsub(/\\r/, \"\", ln); buf = buf \" \" ln }",
+            "          }",
+            "          if (rc == 0) { close(f); emit(buf) }",
+            "          else if (opened) { close(f) }",
+            "        }",
+            "        exit 0",
+            "      }",
             "    ' \"${p[@]}\" 2>/dev/null)",
             "    printf 'GQ\\tready\\t%d\\nGQ\\tblocked\\t%d\\nGQ\\theld\\t%d\\n' \"$ready\" \"$blocked\" \"$held\"",
             "  else",
@@ -282,18 +291,19 @@ def is_gpu_idle(util: Any, mem_used: Any) -> bool:
         return False
 
 
-def apply_idle_since(
-    gpus: list[dict[str, Any]],
+def _extract_prev_idle(
     prev_record: Optional[dict[str, Any]],
     host: str,
-    probed_at: str,
-) -> tuple[list[dict[str, Any]], int]:
-    """Attach `idle_since` to each GPU, carrying over from `prev_record` while the GPU stays idle."""
+    *,
+    now_epoch: Optional[float] = None,
+    max_gap_seconds: Optional[float] = None,
+) -> dict[int, str]:
     prev_idle: dict[int, str] = {}
-    if (isinstance(prev_record, dict)
-            and prev_record.get("ok") is True
-            and str(prev_record.get("host") or "").lower() == host.lower()
-            and isinstance(prev_record.get("gpus"), list)):
+    if not isinstance(prev_record, dict):
+        return prev_idle
+    if str(prev_record.get("host") or "").lower() != host.lower():
+        return prev_idle
+    if prev_record.get("ok") is True and isinstance(prev_record.get("gpus"), list):
         for pg in prev_record["gpus"]:
             if not isinstance(pg, dict):
                 continue
@@ -301,6 +311,36 @@ def apply_idle_since(
             psince = pg.get("idle_since")
             if isinstance(pidx, int) and not isinstance(pidx, bool) and isinstance(psince, str) and psince.strip():
                 prev_idle[pidx] = psince.strip()
+        return prev_idle
+    # Preserve prior idle_since across brief transient probe errors within max_gap_seconds.
+    saved = prev_record.get("last_idle_since")
+    last_ok_at = parse_iso_epoch(prev_record.get("last_ok_at"))
+    if isinstance(saved, dict) and last_ok_at is not None:
+        if max_gap_seconds is None or now_epoch is None or (now_epoch - last_ok_at) <= max_gap_seconds:
+            for k, v in saved.items():
+                if isinstance(v, str) and v.strip():
+                    try:
+                        prev_idle[int(k)] = v.strip()
+                    except ValueError:
+                        continue
+    return prev_idle
+
+
+def apply_idle_since(
+    gpus: list[dict[str, Any]],
+    prev_record: Optional[dict[str, Any]],
+    host: str,
+    probed_at: str,
+    *,
+    max_error_gap_seconds: Optional[float] = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Attach `idle_since` to each GPU, carrying over from `prev_record` while the GPU stays idle."""
+    prev_idle = _extract_prev_idle(
+        prev_record,
+        host,
+        now_epoch=parse_iso_epoch(probed_at),
+        max_gap_seconds=max_error_gap_seconds,
+    )
 
     out: list[dict[str, Any]] = []
     idle_count = 0
@@ -330,8 +370,11 @@ def probe_ssh_gpu_status(
     timeout: float = DEFAULT_PROBE_TIMEOUT_S,
     *,
     connect_timeout: int = DEFAULT_CONNECT_TIMEOUT_S,
+    abort_event: Optional[threading.Event] = None,
 ) -> tuple[bool, list[dict[str, Any]], dict[str, Any], Optional[str]]:
     """Run one read-only SSH probe against `host`. Never raises; returns `(ok, gpus, gq, error)`."""
+    if not host or str(host).strip().startswith("-"):
+        return False, [], {}, f"invalid ssh host: {host!r}"
     script = build_remote_probe_script(gq_root)
     ct = max(1, int(min(connect_timeout, max(1.0, timeout))))
     cmd = [
@@ -340,6 +383,7 @@ def probe_ssh_gpu_status(
         "-o", f"ConnectTimeout={ct}",
         "-o", "ServerAliveInterval=5",
         "-o", "ServerAliveCountMax=2",
+        "--",
         host,
         "bash -s",
     ]
@@ -354,7 +398,30 @@ def probe_ssh_gpu_status(
     except OSError as exc:
         return False, [], {}, f"ssh launch failed: {exc}"
     try:
-        out_b, err_b = proc.communicate(script.encode("utf-8"), timeout=timeout)
+        payload = script.encode("utf-8")
+        if abort_event is None:
+            out_b, err_b = proc.communicate(payload, timeout=timeout)
+        else:
+            deadline = time.monotonic() + float(timeout)
+            sent = False
+            while True:
+                if abort_event.is_set():
+                    kill_process_tree(proc.pid)
+                    try:
+                        proc.communicate(timeout=1)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    return False, [], {}, "probe aborted (server shutting down)"
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+                slice_t = min(0.5, remaining)
+                try:
+                    out_b, err_b = proc.communicate(payload if not sent else None, timeout=slice_t)
+                    break
+                except subprocess.TimeoutExpired:
+                    sent = True
+                    continue
     except subprocess.TimeoutExpired:
         kill_process_tree(proc.pid)
         try:
@@ -412,37 +479,82 @@ def poll_once_if_stale(
     timeout: float = DEFAULT_PROBE_TIMEOUT_S,
     probe_fn: Optional[ProbeFn] = None,
     now_fn: Optional[Callable[[], float]] = None,
+    abort_event: Optional[threading.Event] = None,
+    write_file: bool = True,
 ) -> tuple[bool, Optional[dict[str, Any]]]:
     """Probe `host` and atomically write `status_file` unless a fresh result exists or another process holds `lock_file`.
 
+    When `write_file=False` (e.g. `ztc-wf gpu --host <non-default>`), probes directly without touching
+    the shared lock or status file so the default host's `idle_since` history stays intact.
     Returns `(did_probe, record_or_none)`. Never raises on probe errors (writes `ok: false`).
     """
     clock = now_fn or time.time
+    runner = probe_fn or (lambda h, gr, to: probe_ssh_gpu_status(h, gr, to, abort_event=abort_event))
+    if not write_file:
+        try:
+            ok, raw_gpus, gq, err = runner(host, gq_root, timeout)
+        except Exception as exc:  # noqa: BLE001
+            ok, raw_gpus, gq, err = False, [], {}, f"{type(exc).__name__}: {str(exc)[:200]}"
+        probed_at = utc_iso_now(clock())
+        if ok:
+            gpus, idle_count = apply_idle_since(raw_gpus, None, host, probed_at)
+            return True, {
+                "host": host, "probed_at": probed_at, "ok": True, "error": None,
+                "gpus": gpus, "gq": dict(gq) if isinstance(gq, dict) else {}, "idle_count": idle_count,
+            }
+        return True, {
+            "host": host, "probed_at": probed_at, "ok": False,
+            "error": str(err or "unknown probe error")[:300],
+            "gpus": [], "gq": dict(gq) if isinstance(gq, dict) else {}, "idle_count": 0,
+        }
+
     if not force:
         existing = read_gpu_status(status_file)
         if is_status_fresh(existing, host, interval_seconds, now_epoch=clock()):
             return False, existing
 
     lock = FileLock(lock_file)
-    if force:
-        acquired = lock.acquire(timeout=min(15.0, max(2.0, timeout)))
-    else:
-        acquired = lock.try_acquire()
-        if not acquired:
-            return False, read_gpu_status(status_file)
+    try:
+        if force:
+            acquired = lock.acquire(timeout=min(15.0, max(2.0, timeout)))
+        else:
+            acquired = lock.try_acquire()
+    except OSError as exc:
+        existing = read_gpu_status(status_file)
+        if not force:
+            return False, existing
+        return False, {
+            "host": host, "probed_at": utc_iso_now(clock()), "ok": False,
+            "error": f"could not acquire gpu status lock: {exc}",
+            "gpus": [], "gq": {}, "idle_count": 0,
+        }
+    if not acquired:
+        existing = read_gpu_status(status_file)
+        if not force:
+            return False, existing
+        return False, {
+            "host": host, "probed_at": utc_iso_now(clock()), "ok": False,
+            "error": "another GPU probe is still holding the lock; retry shortly",
+            "gpus": [], "gq": {}, "idle_count": 0,
+        }
 
     try:
         prev = read_gpu_status(status_file)
         if not force and is_status_fresh(prev, host, interval_seconds, now_epoch=clock()):
             return False, prev
-        runner = probe_fn or (lambda h, gr, to: probe_ssh_gpu_status(h, gr, to))
         try:
             ok, raw_gpus, gq, err = runner(host, gq_root, timeout)
         except Exception as exc:  # noqa: BLE001 - never crash caller/server
             ok, raw_gpus, gq, err = False, [], {}, f"{type(exc).__name__}: {str(exc)[:200]}"
-        probed_at = utc_iso_now(clock())
+        if abort_event is not None and abort_event.is_set():
+            return False, prev
+        now_ep = clock()
+        probed_at = utc_iso_now(now_ep)
+        max_gap = max(300.0, float(interval_seconds) * 3.0)
         if ok:
-            gpus, idle_count = apply_idle_since(raw_gpus, prev, host, probed_at)
+            gpus, idle_count = apply_idle_since(
+                raw_gpus, prev, host, probed_at, max_error_gap_seconds=max_gap,
+            )
             record: dict[str, Any] = {
                 "host": host,
                 "probed_at": probed_at,
@@ -462,14 +574,22 @@ def poll_once_if_stale(
                 "gq": dict(gq) if isinstance(gq, dict) else {},
                 "idle_count": 0,
             }
+            prior_idle = _extract_prev_idle(prev, host, now_epoch=now_ep, max_gap_seconds=max_gap)
+            if prior_idle:
+                last_ok = (
+                    prev.get("probed_at") if (isinstance(prev, dict) and prev.get("ok") is True)
+                    else (prev.get("last_ok_at") if isinstance(prev, dict) else None)
+                )
+                if isinstance(last_ok, str) and last_ok.strip():
+                    record["last_ok_at"] = last_ok.strip()
+                    record["last_idle_since"] = {str(k): v for k, v in prior_idle.items()}
         try:
             atomic_write_json(status_file, record)
         except OSError as exc:
             logger.debug("Could not write gpu_status.json (%s): %s", status_file, exc)
         return True, record
     finally:
-        if acquired:
-            lock.release()
+        lock.release()
 
 
 def gpu_status_summary(status_file: Path, *, now_epoch: Optional[float] = None) -> Optional[dict[str, Any]]:
@@ -571,6 +691,7 @@ async def gpu_poll_loop(
     timeout: float = DEFAULT_PROBE_TIMEOUT_S,
     probe_fn: Optional[ProbeFn] = None,
     stop_event: Optional[asyncio.Event] = None,
+    abort_event: Optional[threading.Event] = None,
     jitter: bool = True,
 ) -> None:
     """Background asyncio loop probing `host` at most once per `interval_seconds` across all processes."""
@@ -589,8 +710,11 @@ async def gpu_poll_loop(
                 force=False,
                 timeout=timeout,
                 probe_fn=probe_fn,
+                abort_event=abort_event,
             )
         except asyncio.CancelledError:
+            if abort_event is not None:
+                abort_event.set()
             raise
         except Exception as exc:  # noqa: BLE001 - never leak into the MCP server
             logger.debug("GPU poll tick error: %s", exc)

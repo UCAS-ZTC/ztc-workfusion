@@ -314,3 +314,43 @@ async def test_digest_cli_and_mcp_tool(tmp_path: Path) -> None:
         capture_output=True, text=True, env=env, cwd=str(REPO_ROOT),
     )
     assert r3.returncode == 0 and "unseen_finished=0" in r3.stdout
+
+
+def test_digest_watermark_long_legacy_flag_and_malformed_job(tmp_path: Path) -> None:
+    from ztc_workfusion.digest import is_job_seen, mark_digest_seen, read_digest_watermarks
+
+    # #10 Watermark keeps trimmed old jobs permanently seen
+    sf = tmp_path / "digest_seen.json"
+    lf = tmp_path / "digest_seen.lock"
+    ids = [f"wf_20261206_0000{i:02d}_00000{i}" for i in range(6)]
+    mark_digest_seen(sf, lf, ALL_SCOPE_KEY, ids, max_per_key=3)
+    seen = set(read_digest_seen(sf)[ALL_SCOPE_KEY])
+    wm = read_digest_watermarks(sf)[ALL_SCOPE_KEY]
+    assert len(seen) == 3 and wm == ids[2]
+    assert all(is_job_seen(j, seen, wm) for j in ids)
+    assert not is_job_seen("wf_20261206_999999_ffffff", seen, wm)
+
+    # #24 Legacy flag cut at 220-char cap without trailing `…` treated as truncated
+    # #25 Malformed non-numeric started_at/finished_at does not crash digest()
+    cfg = _config(tmp_path)
+    ws = Path(cfg.default_workspace)  # type: ignore[arg-type]
+    mgr = JobManager(cfg)
+    long_flag = "2 number(s) not found verbatim in this job's tool outputs: " + ("x" * 170)
+    assert len(long_flag) >= 215
+    _seed_finished(
+        mgr, ws, "wf_20261206_060000_100001", title="Long legacy",
+        numbers=[{"name": "later_metric", "value": "12.34", "source": "a.json"}],
+        verification={"ok": False, "flags": [long_flag[:220]]},
+    )
+    bad_dir = ws / ".workfusion" / "jobs" / "wf_20261206_060100_bad001"
+    bad_dir.mkdir(parents=True)
+    (bad_dir / "status.json").write_text(json.dumps({
+        "job_id": "wf_20261206_060100_bad001", "status": "SUCCESS", "title": "Corrupt ts",
+        "started_at": "not-a-number", "finished_at": "bad",
+    }), encoding="utf-8")
+    (bad_dir / "full_result.json").write_text("{}", encoding="utf-8")
+    mgr.store.register("wf_20261206_060100_bad001", bad_dir, "Corrupt ts")
+    out = mgr.digest(scope="all", mark_seen=False)
+    assert "later_metric=12.34 [check-audit]" in out
+    assert "[bad001]" in out and "?m" in out
+
