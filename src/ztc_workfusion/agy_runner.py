@@ -127,6 +127,9 @@ def build_prompt_document(
     write_scope: Optional[Iterable[str]] = None,
     park_policy: str = "auto",
     gq_enabled: bool = True,
+    brief_template: Optional[str] = None,
+    brief_template_override: bool = False,
+    task_body_override: Optional[str] = None,
 ) -> str:
     """UTF-8 task brief written to <job_dir>/prompt.md (avoids the Windows command-line limit).
 
@@ -311,6 +314,11 @@ def build_prompt_document(
     else:
         park_header = ""
         park_section = ""
+    tmpl_header = (
+        f"- Brief template: `{brief_template}`{' (workspace override)' if brief_template_override else ''}\n"
+        if brief_template else ""
+    )
+    task_body = task_body_override if task_body_override is not None else task_spec.strip()
     rules_md = "\n".join(f"{i}. {r}" for i, r in enumerate(rules, 1))
     return (
         f"# Engineering task: {task_title.strip()}\n\n"
@@ -319,6 +327,7 @@ def build_prompt_document(
         f"- Independent reviewer `{fuse_mcp_name}`: {mode.upper()}\n"
         f"- Artifact directory (local, for your notes, scripts and long outputs): `{jd}`\n"
         f"{scope_header}"
+        f"{tmpl_header}"
         f"{park_header}"
         f"{guard_line}\n"
         "## Hard rules (from the ztc-workfusion dispatcher; they override anything below)\n"
@@ -326,7 +335,7 @@ def build_prompt_document(
         f"{park_section}\n"
         "Project rules: follow the workspace GEMINI.md (loaded automatically).\n\n"
         "## Task\n\n"
-        f"{task_spec.strip()}\n"
+        f"{task_body}\n"
     )
 
 

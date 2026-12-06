@@ -142,6 +142,7 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
         stall_minutes: Optional[float] = None,
         park_policy: Literal["auto", "off"] = "auto",
         replace_parked: bool = False,
+        brief_template: Optional[str] = None,
     ) -> str:
         """Start an engineering job on Gemini 4 Neon (Antigravity CLI). Returns at once with job_id and wait_command.
 
@@ -183,6 +184,9 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
                 auto-resumes the same conversation; 'off' omits parking instructions and rejects parking.
             replace_parked: When session_key already has a PARKED job, submission is refused unless True,
                 in which case the parked job is cancelled first.
+            brief_template: Optional brief template name (`experiment`, `readout`, `code_change`, `survey`, or a
+                workspace override/custom file at `<workspace>/.workfusion/briefs/<name>.md`; same name wins).
+                Inserts `task_spec` verbatim into the template's `{{TASK}}` slot. Omit (None) for unchanged raw briefs.
         """
         try:
             res = await manager.submit_task(
@@ -190,7 +194,8 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
                 session_key=session_key, read_only=read_only, ssh_hosts=ssh_hosts,
                 fuse_review=fuse_review, fuse_review_focus=fuse_review_focus,
                 write_scope=write_scope, allow_scope_overlap=allow_scope_overlap,
-                stall_minutes=stall_minutes, park_policy=park_policy, replace_parked=replace_parked)
+                stall_minutes=stall_minutes, park_policy=park_policy, replace_parked=replace_parked,
+                brief_template=brief_template)
             return _dump(res)
         except (ValueError, OSError) as exc:
             return _dump({"error": str(exc)})

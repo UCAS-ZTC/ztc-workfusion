@@ -17,6 +17,7 @@ from typing import Any, Callable, Iterable, Optional
 
 from . import claude_origin
 from .agy_runner import build_prompt_document, normalize_fuse_mode, probe_agy_version
+from .brief_templates import expand_brief_template
 from .config import (FUSE_MIN_TIMEOUT_S, LOCAL_ENV_STATE, MAX_STALL_MINUTES, MIN_STALL_MINUTES,
                      PACKAGE_ROOT, WorkfusionConfig, clamp_stall_minutes, read_mcp_timeout)
 from .diagnostics import DEFAULT_DIAG_MAX_BYTES, bound_diagnostics
@@ -593,6 +594,7 @@ class JobManager:
         stall_minutes: Optional[float] = None,
         park_policy: str = "auto",
         replace_parked: bool = False,
+        brief_template: Optional[str] = None,
     ) -> dict[str, Any]:
         if not (task_title or "").strip() or not (task_spec or "").strip():
             raise ValueError("task_title and task_spec must be non-empty.")
@@ -601,6 +603,16 @@ class JobManager:
         policy = normalize_park_policy(park_policy, default="auto")
         hosts = self.config.validate_ssh_hosts(ssh_hosts)
         ws = self._resolve_workspace(workspace_dir)
+        resolved_tmpl = (
+            expand_brief_template(
+                brief_template,
+                task_spec,
+                workspace_dir=ws,
+                builtin_dir=self.config.briefs_dir,
+            )
+            if brief_template is not None else None
+        )
+        tmpl_name = resolved_tmpl.name if resolved_tmpl is not None else None
         key = session_key.strip() if session_key and session_key.strip() else None
         stall_clamp_warn: Optional[str] = None
         if stall_minutes is not None:
@@ -684,6 +696,9 @@ class JobManager:
                         write_scope=norm_scope,
                         park_policy=policy,
                         gq_enabled=bool(self.config.gq_root),
+                        brief_template=tmpl_name,
+                        brief_template_override=bool(resolved_tmpl and resolved_tmpl.is_override),
+                        task_body_override=resolved_tmpl.expanded if resolved_tmpl is not None else None,
                     ),
                     encoding="utf-8", newline="\n",
                 )
@@ -699,6 +714,7 @@ class JobManager:
                     "created_ns": created_ns, "claude_session": claude_session,
                     "write_scope": norm_scope, "stall_minutes": job_stall_minutes,
                     "park_policy": policy,
+                    "brief_template": tmpl_name,
                     "runtime": rt_dict,
                 }
                 atomic_write_json(jfiles.spec, jspec)
@@ -710,6 +726,8 @@ class JobManager:
                     "park_policy": policy,
                     "job_dir": str(jfiles.dir),
                 }
+                if tmpl_name is not None:
+                    st_init["brief_template"] = tmpl_name
                 if norm_scope is not None:
                     st_init["write_scope"] = list(norm_scope)
                 write_status(jfiles, st_init)
@@ -790,6 +808,8 @@ class JobManager:
         }
         if replaced_parked_ids:
             res["replaced_parked_jobs"] = replaced_parked_ids
+        if tmpl_name is not None:
+            res["brief_template"] = tmpl_name
         if norm_scope is not None:
             res["write_scope"] = list(norm_scope)
         if claude_session is not None:
@@ -865,6 +885,8 @@ class JobManager:
                 full["stall_minutes"] = st["stall_minutes"]
             if "stall_minutes_changed_at" not in full and st.get("stall_minutes_changed_at") is not None:
                 full["stall_minutes_changed_at"] = st["stall_minutes_changed_at"]
+            if "brief_template" not in full and st.get("brief_template"):
+                full["brief_template"] = st["brief_template"]
             for pk in ("park_count", "park_resumes", "parked_seconds_total", "park_rejection"):
                 if pk not in full and st.get(pk) is not None:
                     full[pk] = st[pk]
@@ -883,6 +905,7 @@ class JobManager:
             "status": disp_status,
             "title": st.get("title"),
             "model": st.get("model"),
+            "brief_template": st.get("brief_template"),
             "claude_session": self._claude_session_for(job_id, st),
             "elapsed_seconds": round(time.time() - float(st.get("started_at") or st.get("created_at") or time.time()), 1),
             "last_progress_at": st.get("last_progress_at"),
@@ -1380,6 +1403,8 @@ class JobManager:
             }
             if st.get("stall_minutes") is not None:
                 row["stall_minutes"] = st["stall_minutes"]
+            if st.get("brief_template"):
+                row["brief_template"] = st["brief_template"]
             if st.get("park_count"):
                 row["park_count"] = int(st["park_count"])
             if st.get("park_resumes"):

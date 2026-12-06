@@ -225,6 +225,7 @@ class WorkfusionConfig:
     agy_mcp_config: Path = DEFAULT_AGY_MCP_CONFIG
     schema_path: Path = field(default_factory=lambda: PACKAGE_ROOT / "schemas" / "cv_report_schema.json")
     agy_settings_path: Path = field(default_factory=lambda: PACKAGE_ROOT / "config" / "agy_worker_settings.json")
+    briefs_dir: Path = field(default_factory=lambda: PACKAGE_ROOT / "templates" / "briefs")
     state_dir: Path = field(default_factory=lambda: PACKAGE_ROOT / "state")
     default_workspace: Optional[str] = None
     max_return_bytes: int = 4096

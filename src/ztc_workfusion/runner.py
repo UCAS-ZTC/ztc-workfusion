@@ -3328,6 +3328,9 @@ def write_full_result(files: JobFiles, spec: dict[str, Any], status: dict[str, A
     }
     if isinstance(spec.get("write_scope"), list):
         payload["write_scope"] = list(spec["write_scope"])
+    bt = spec.get("brief_template") or status.get("brief_template")
+    if isinstance(bt, str) and bt.strip():
+        payload["brief_template"] = bt.strip()
     sm = status.get("stall_minutes") if status.get("stall_minutes") is not None else spec.get("stall_minutes")
     if isinstance(sm, (int, float)) and not isinstance(sm, bool) and math.isfinite(float(sm)):
         payload["stall_minutes"] = float(sm)
