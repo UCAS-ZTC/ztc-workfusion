@@ -513,6 +513,20 @@ def _acquire_session_lock(
     return session_lock, False, False
 
 
+def _slot_wait_message(cap: int, reserved: int, priority: str, *, suffix: str = "") -> str:
+    """Format human-readable `waiting_for` text for additive normal + reserved high-priority slots."""
+    if reserved > 0:
+        total = cap + reserved
+        elig = len(allowed_slot_indices(cap, reserved, priority))
+        base = (
+            f"a free {priority} slot ({elig}/{total} eligible; "
+            f"{cap} normal + {reserved} extra reserved for high)"
+        )
+    else:
+        base = f"a free slot (max {cap} concurrent agy jobs)"
+    return f"{base} {suffix}" if suffix else base
+
+
 def _acquire_slot_lock(
     spec: dict[str, Any],
     files: JobFiles,
@@ -532,17 +546,14 @@ def _acquire_slot_lock(
     locks_dir = Path(rt["locks_dir"])
     jobs_index_dir = _jobs_index_dir_from_rt(rt)
     cap = max(1, min(int(rt.get("max_concurrent_jobs") or MAX_CONCURRENT_CAP), MAX_CONCURRENT_CAP))
-    # Specs written by v0.9.0 or earlier omit `reserved_slots` (default 0) and `priority` (default 'normal').
-    reserved = effective_reserved_slots(rt.get("reserved_slots", 0), cap)
+    # `reserved_slots` is additive on top of `cap` (v1.0.1+). Back-compat: every spec written before
+    # v1.0.1 has `reserved_slots` absent or 0, which means the same (0 extra slots) under both semantics;
+    # keep defaulting an omitted key to 0 so legacy specs (even priority='high') cannot use slot_4.
+    reserved = effective_reserved_slots(rt.get("reserved_slots", 0))
     priority = normalize_priority_safe(spec.get("priority"))
     slot_indices = allowed_slot_indices(cap, reserved, priority)
     slots = [FileLock(locks_dir / f"slot_{i}.lock") for i in slot_indices]
-    if wait_label:
-        msg = wait_label
-    elif reserved > 0:
-        msg = f"a free {priority} slot ({len(slot_indices)}/{cap} eligible; {reserved} reserved for high)"
-    else:
-        msg = f"a free slot (max {cap} concurrent agy jobs)"
+    msg = wait_label or _slot_wait_message(cap, reserved, priority)
     last_title_refresh = time.monotonic()
     last_hb = 0.0
     announced_wait = False
@@ -2650,16 +2661,9 @@ def _execute(
             pass
 
         cap = max(1, min(int(rt.get("max_concurrent_jobs") or MAX_CONCURRENT_CAP), MAX_CONCURRENT_CAP))
-        reserved = effective_reserved_slots(rt.get("reserved_slots", 0), cap)
+        reserved = effective_reserved_slots(rt.get("reserved_slots", 0))
         priority = normalize_priority_safe(spec.get("priority"))
-        if reserved > 0:
-            elig = len(allowed_slot_indices(cap, reserved, priority))
-            wait_msg = (
-                f"a free {priority} slot ({elig}/{cap} eligible; {reserved} reserved for high) "
-                f"to resume from park ({wake_reason})"
-            )
-        else:
-            wait_msg = f"a free slot (max {cap} concurrent agy jobs) to resume from park ({wake_reason})"
+        wait_msg = _slot_wait_message(cap, reserved, priority, suffix=f"to resume from park ({wake_reason})")
         _safe_sw_update(
             sw, force=True, status=JobStatus.PARKED.value,
             parked=_build_status_parked(pstate), waiting_for=wait_msg,

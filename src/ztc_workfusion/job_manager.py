@@ -549,6 +549,9 @@ class JobManager:
             "max_tool_calls": c.max_tool_calls,
             "max_consecutive_failures": c.max_consecutive_failures,
             "max_concurrent_jobs": c.max_concurrent_jobs,
+            # Additive extra slots for priority='high' on top of max_concurrent_jobs (v1.0.1+).
+            # Back-compat: all specs written prior to v1.0.1 had reserved_slots absent or 0,
+            # which has identical meaning (no extra slots) under both semantics.
             "reserved_slots": c.reserved_slots,
             "disable_slash_commands": c.disable_slash_commands,
             "skip_permissions": c.skip_permissions,
@@ -1954,8 +1957,9 @@ class JobManager:
             "python_exe": self.config.python_exe,
             "state_dir": str(self.config.state_dir),
             "max_concurrent_jobs": self.config.max_concurrent_jobs,
+            "normal_slots": self.config.max_concurrent_jobs,
             "reserved_slots": self.config.reserved_slots,
-            "normal_slots": self.config.max_concurrent_jobs - self.config.reserved_slots,
+            "total_slots": self.config.max_concurrent_jobs + self.config.reserved_slots,
             "stall_seconds": self.config.stall_seconds,
             "stall_minutes": round(self.config.stall_seconds / 60.0, 2) if self.config.stall_seconds >= 60.0 else round(self.config.stall_seconds / 60.0, 4),
             "unattended_seconds": self.config.unattended_seconds,

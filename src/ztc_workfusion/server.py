@@ -16,6 +16,7 @@ from mcp.server.mcpserver import MCPServer
 from .config import (
     DEFAULT_STALL_MINUTES,
     MAX_CONCURRENT_CAP,
+    MAX_RESERVED_SLOTS,
     MAX_STALL_MINUTES,
     MIN_STALL_MINUTES,
     WorkfusionConfig,
@@ -34,6 +35,19 @@ def build_instructions(cfg: WorkfusionConfig) -> str:
         host_part = f"gq job submission on the configured SSH host(s): {', '.join(cfg.allowed_ssh_hosts)}"
     else:
         host_part = "no SSH host configured (local-only until ZTC_WF_ALLOWED_SSH_HOSTS is set)"
+    j_noun = "job" if cfg.max_concurrent_jobs == 1 else "jobs"
+    if cfg.reserved_slots > 0:
+        s_noun = "slot" if cfg.reserved_slots == 1 else "slots"
+        slot_part = (
+            f"at most {cfg.max_concurrent_jobs} normal Gemini {j_noun} plus {cfg.reserved_slots} extra "
+            f"{s_noun} reserved for priority='high' (total {cfg.max_concurrent_jobs + cfg.reserved_slots}; "
+            f"normal hard cap {MAX_CONCURRENT_CAP}, extra hard cap {MAX_RESERVED_SLOTS})"
+        )
+    else:
+        slot_part = (
+            f"at most {cfg.max_concurrent_jobs} normal Gemini {j_noun} "
+            f"(hard cap {MAX_CONCURRENT_CAP}; extra reserved high-priority slot disabled)"
+        )
     return (
         f"ztc-workfusion runs engineering work (code edits, scripts, smoke tests, {host_part}, "
         "log/metric collection) on Gemini 4 Neon through the unmodified Antigravity CLI, so it does not use the "
@@ -42,14 +56,8 @@ def build_instructions(cfg: WorkfusionConfig) -> str:
         f"`stall_minutes` ({MIN_STALL_MINUTES}-{MAX_STALL_MINUTES} min, or env ZTC_WF_STALL_MIN) or live via "
         "`set_stall` — where you decide wait/set_stall/nudge/cancel), and "
         "'gemini-4-neon-high' for small mechanical edits. "
-        f"Concurrency cap: at most {cfg.max_concurrent_jobs} Gemini job(s) at once (hard cap {MAX_CONCURRENT_CAP}"
-        + (
-            f"; {cfg.reserved_slots} slot(s) reserved for priority='high', "
-            f"{cfg.max_concurrent_jobs - cfg.reserved_slots} normal slot(s)"
-            if cfg.reserved_slots > 0 else ""
-        )
-        + "); extra jobs queue "
-        "for a slot. If you need more parallel work, use your own subagents instead of queueing more Gemini jobs. "
+        f"Concurrency cap: {slot_part}; extra jobs queue "
+        "for an eligible slot. If you need more parallel work, use your own subagents instead of queueing more Gemini jobs. "
         "Protocol: (1) wf_submit_task with a self-contained brief (goal, exact paths, acceptance checks, what not "
         "to touch) and a session_key per workstream (pass ssh_hosts=[] for a local-only job with no SSH); "
         "(2) run the returned wait_command with Bash "
@@ -158,9 +166,10 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
         per job via `stall_minutes` in 3-720 min or live via `wf_supervise_task(action="set_stall")`; active MCP
         calls get their timeoutSeconds + 120 s on top), the runner raises an OPEN stall alert with zero-token diagnostics
         instead of stopping agy automatically (`wait` returns exit code 4; decide via `wf_supervise_task` or
-        `ztc-wf supervise`). Concurrency is capped at ZTC_WF_MAX_CONCURRENT (default/hard cap 4), with
-        ZTC_WF_RESERVED_SLOTS (default 0 = off; opt-in, clamped < cap) reserved for `priority="high"` jobs; extra jobs queue
-        for an eligible slot (use your own subagents for more parallel work).
+        `ztc-wf supervise`). Concurrency allows at most ZTC_WF_MAX_CONCURRENT normal Gemini jobs
+        (default/hard cap 4) plus ZTC_WF_RESERVED_SLOTS extra slot reserved for `priority="high"`
+        (default 1, hard cap 1, 0 = off; total <= cap + reserved <= 5); extra jobs queue for an eligible
+        slot (use your own subagents for more parallel work).
 
         Args:
             task_title: Short title, e.g. "Stage-2 runner + smoke test".
@@ -196,8 +205,9 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
             brief_template: Optional brief template name (`experiment`, `readout`, `code_change`, `survey`, or a
                 workspace override/custom file at `<workspace>/.workfusion/briefs/<name>.md`; same name wins).
                 Inserts `task_spec` verbatim into the template's `{{TASK}}` slot. Omit (None) for unchanged raw briefs.
-            priority: 'normal' (default; uses slots 0..cap-reserved-1) or 'high' (may use any slot, probing
-                reserved slots first). Parked jobs re-acquire a slot using their original priority.
+            priority: 'normal' (default; uses normal slots 0..cap-1) or 'high' (probes extra reserved
+                slots cap..cap+reserved-1 first, then normal slots 0..cap-1). Parked jobs re-acquire a
+                slot using their original priority.
             park_resume_model: Optional allowed model id to use for turns resumed after a `PARKED` wait
                 (e.g. 'gemini-4-neon-high' for pure post-run readouts). Omit (None) to keep `model`.
                 Each resume's requested and actual model is recorded in `park_resume_models`; if `agy`
@@ -410,7 +420,8 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
 
     @mcp.tool()
     async def wf_health_check(deep: bool = False) -> str:
-        """Local self-check (no Gemini tokens): agy version, settings, schema, ztc-fuse registration, active jobs.
+        """Local self-check (no Gemini tokens): agy version, settings, schema, ztc-fuse registration,
+        concurrency slots (`normal_slots`, `reserved_slots`, `total_slots`), active jobs.
 
         Args:
             deep: Also run `agy models` (sign-in check) and `ssh <host> hostname` for the default hosts.

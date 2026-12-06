@@ -75,7 +75,8 @@ MIN_STALL_MINUTES: int = 3
 MAX_STALL_MINUTES: int = 720
 DEFAULT_STALL_SECONDS: int = DEFAULT_STALL_MINUTES * 60
 MAX_CONCURRENT_CAP: int = 4
-DEFAULT_RESERVED_SLOTS: int = 0  # opt-in: a reserved slot lowers normal concurrency (4 -> 3)
+MAX_RESERVED_SLOTS: int = 1
+DEFAULT_RESERVED_SLOTS: int = 1  # additive extra slot(s) on top of max_concurrent_jobs (4 normal + 1 high <= 5)
 VALID_PRIORITIES: tuple[str, ...] = ("normal", "high")
 DEFAULT_PRIORITY: str = "normal"
 DEFAULT_UNATTENDED_MINUTES: int = 120
@@ -172,35 +173,37 @@ def normalize_priority_safe(value: object) -> str:
     return "high" if isinstance(value, str) and value.strip().lower() == "high" else DEFAULT_PRIORITY
 
 
-def effective_reserved_slots(reserved: object, cap: int) -> int:
-    """Clamp reserved high-priority slot count strictly below `cap` (`0 <= reserved <= cap - 1`).
+def effective_reserved_slots(reserved: object) -> int:
+    """Clamp additive extra high-priority slot count to `0 .. MAX_RESERVED_SLOTS`.
 
-    Guarantees normal jobs always have at least 1 eligible slot (`cap - reserved >= 1`), preventing
-    starvation or deadlock even when `cap == 1` or `ZTC_WF_RESERVED_SLOTS >= cap`.
+    Reserved slots are added on top of `max_concurrent_jobs` (not carved out of it), so normal
+    jobs always retain slots `0 .. cap - 1` and clamping does not depend on `cap`.
+    Back-compat: every spec written before v1.0.1 has `reserved_slots` absent or `0`, which maps
+    to `0` (no extra slot) under both the old carved-out and new additive semantics.
     """
-    c = max(1, min(int(cap), MAX_CONCURRENT_CAP))
     if reserved is None or isinstance(reserved, bool):
         return 0
     try:
         val = int(reserved)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
-    return max(0, min(val, c - 1))
+    return max(0, min(val, MAX_RESERVED_SLOTS))
 
 
 def allowed_slot_indices(cap: int, reserved: object, priority: object) -> list[int]:
     """Ordered slot indices a job with `priority` may acquire under `(cap, reserved)`.
 
-    - `'normal'`: `0 .. cap - reserved - 1` (at least `[0]`).
-    - `'high'`: all `0 .. cap - 1`, probing reserved slots `cap - reserved .. cap - 1` first so a
-      single high-priority job avoids consuming a normal slot while a reserved slot is idle.
+    `reserved` is additive on top of `cap` (total agy processes <= `cap + r` <=
+    `MAX_CONCURRENT_CAP + MAX_RESERVED_SLOTS`):
+    - `'normal'`: `0 .. cap - 1`.
+    - `'high'`: extra reserved slots `cap .. cap + r - 1` first, then normal slots `0 .. cap - 1`,
+      so a single high-priority job avoids consuming a normal slot while an extra reserved slot is idle.
     """
     c = max(1, min(int(cap), MAX_CONCURRENT_CAP))
-    r = effective_reserved_slots(reserved, c)
-    normal_cap = c - r
+    r = effective_reserved_slots(reserved)
     if normalize_priority_safe(priority) == "high":
-        return list(range(normal_cap, c)) + list(range(0, normal_cap))
-    return list(range(0, normal_cap))
+        return list(range(c, c + r)) + list(range(0, c))
+    return list(range(0, c))
 
 
 def _env_str(name: str, default: str) -> str:
@@ -309,9 +312,9 @@ class WorkfusionConfig:
             raise ValueError(f"reserved_slots must be a non-negative integer, got {self.reserved_slots!r}.")
         try:
             raw_res = int(self.reserved_slots)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError(f"reserved_slots must be a non-negative integer, got {self.reserved_slots!r}.") from exc
-        object.__setattr__(self, "reserved_slots", max(0, min(raw_res, clamped - 1)))
+        object.__setattr__(self, "reserved_slots", max(0, min(raw_res, MAX_RESERVED_SLOTS)))
         stall = float(self.stall_seconds)
         if not math.isfinite(stall) or stall <= 0:
             raise ValueError(f"stall_seconds must be a finite positive number, got {self.stall_seconds!r}.")
@@ -437,7 +440,7 @@ class WorkfusionConfig:
             default_poll_wait_seconds=_env_int("ZTC_WF_POLL_DEFAULT_SEC", 0, 0, 600),
             max_poll_wait_seconds=_env_int("ZTC_WF_POLL_MAX_SEC", 600, 5, 3000),
             max_concurrent_jobs=_env_int("ZTC_WF_MAX_CONCURRENT", MAX_CONCURRENT_CAP, 1, MAX_CONCURRENT_CAP),
-            reserved_slots=_env_int("ZTC_WF_RESERVED_SLOTS", DEFAULT_RESERVED_SLOTS, 0, MAX_CONCURRENT_CAP),
+            reserved_slots=_env_int("ZTC_WF_RESERVED_SLOTS", DEFAULT_RESERVED_SLOTS, 0, MAX_RESERVED_SLOTS),
             disable_slash_commands=_env_bool("ZTC_WF_DISABLE_SLASH_COMMANDS", True),
             skip_permissions=_env_bool("ZTC_WF_SKIP_PERMISSIONS", False),
             gq_root=_gq_root_from_env(),
