@@ -15,6 +15,7 @@
   python -m ztc_workfusion.cli notes     [--workspace DIR] [--accept ID... --to FILE | --reject ID... | --clear-ids ID...]
   python -m ztc_workfusion.cli workstreams [KEY] [--since-days N] [--max-bytes 4000] [--rebuild] [--json]
   python -m ztc_workfusion.cli origins   [--backfill] [--state-dir DIR]  # list/backfill submitting Claude session
+  python -m ztc_workfusion.cli servers   [--all] [--json] [--state-dir DIR]  # list live MCP servers & version status
 
 `wait` is meant to run as a background Bash task: Claude Code re-invokes the coordinator when it
 exits, so waiting for a Gemini job costs no coordinator turns at all.
@@ -42,6 +43,7 @@ from .models import JobStatus
 from .notes_inbox import format_notes_list
 from .park import MAX_PARK_HOURS
 from .process_utils import truncate_json_payload
+from .server_registry import format_servers_table
 from .verify import format_audit
 
 
@@ -129,9 +131,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_ws.add_argument("--rebuild", action="store_true",
                       help="regenerate all workstream files from existing indexed job dirs")
     p_ws.add_argument("--json", dest="as_json", action="store_true")
+    p_servers = sub.add_parser("servers", help="list live MCP servers and compare versions against on-disk code")
+    p_servers.add_argument("--all", dest="include_dead", action="store_true",
+                           help="also include dead unpruned heartbeat files")
+    p_servers.add_argument("--json", dest="as_json", action="store_true")
     # also accept --state-dir after the subcommand
     for p in (p_wait, p_supervise, p_status, p_list, p_cancel, p_resolve, p_audit, p_origins,
-              p_flag_fp, p_flag_stats, p_gpu, p_digest, p_recover, p_notes, p_ws):
+              p_flag_fp, p_flag_stats, p_gpu, p_digest, p_recover, p_notes, p_ws, p_servers):
         p.add_argument("--state-dir", dest="state_dir_sub", default=None)
     args = parser.parse_args(argv)
 
@@ -348,6 +354,14 @@ def main(argv: Optional[list[str]] = None) -> int:
             _print(data if data is not None else {"text": text})
         else:
             sys.stdout.write(text)
+            sys.stdout.flush()
+        return 0
+    if args.cmd == "servers":
+        info = mgr.list_servers(include_dead=args.include_dead)
+        if args.as_json:
+            _print(info)
+        else:
+            sys.stdout.write(format_servers_table(info))
             sys.stdout.flush()
         return 0
     return 1

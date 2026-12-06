@@ -456,8 +456,9 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
 
     @mcp.tool()
     async def wf_health_check(deep: bool = False) -> str:
-        """Local self-check (no Gemini tokens): agy version, settings, schema, ztc-fuse registration,
-        concurrency slots (`normal_slots`, `reserved_slots`, `total_slots`), active jobs.
+        """Local self-check (no Gemini tokens): server/on-disk version, live MCP servers (with stale & outdated
+        reconnect hints), agy version, settings, schema, ztc-fuse registration, concurrency slots
+        (`normal_slots`, `reserved_slots`, `total_slots`), active jobs.
 
         Args:
             deep: Also run `agy models` (sign-in check) and `ssh <host> hostname` for the default hosts.

@@ -43,6 +43,8 @@ from .park import (MAX_RECOVER_ATTEMPTS, RECOVER_THROTTLE_S, compact_parked_row,
                    count_park_progress, normalize_park_policy, summarize_wait_for)
 from .process_utils import kill_if_same, kill_process_tree, truncate_json_payload, utf8_size
 from .runner import _build_status_parked, _remove_park_state, _valid_park_state_snapshot, write_full_result
+from .server_registry import (OUTDATED_SERVER_HINT, is_version_older,
+                              list_servers as list_server_heartbeats)
 from .session_store import SessionStore
 from .verify import (FLAG_SEVERITIES, KNOWN_FLAG_CODES, extract_flag_details, load_evidence,
                      number_evidence, verify_report)
@@ -1902,6 +1904,14 @@ class JobManager:
                     "removed": self.sessions.reset(session_key.strip())}
         return {"error": f"Unsupported action '{action}'. Use 'list' or 'reset'."}
 
+    def list_servers(self, *, include_dead: bool = False) -> dict[str, Any]:
+        """List MCP server heartbeat records under `<state_dir>/servers/` and compare to on-disk version."""
+        return list_server_heartbeats(
+            self.config.servers_dir,
+            state_dir=self.config.state_dir,
+            include_dead=include_dead,
+        )
+
     def probe_gpu_now(self, host: Optional[str] = None, timeout: float = 15.0) -> tuple[bool, dict[str, Any]]:
         """Probe remote GPU/gq status immediately and atomically update `<state_dir>/gpu_status.json`."""
         chosen = (host or "").strip()
@@ -1981,8 +1991,11 @@ class JobManager:
         argv = self.config.agy_argv()
         agy_ok, agy_ver, agy_err = await asyncio.to_thread(probe_agy_version, argv, 15.0)
         fuse_limit = self._fuse_timeout()
+        srv_info = await asyncio.to_thread(self.list_servers)
         res: dict[str, Any] = {
             "server": "ztc-workfusion",
+            "version": ztc_workfusion.__version__,
+            "on_disk_version": srv_info["on_disk_version"],
             "agy_executable": argv[0] if not self.config.agy_command_prefix else " ".join(argv),
             "agy_available": agy_ok,
             "agy_version": agy_ver if agy_ok else None,
@@ -2039,6 +2052,9 @@ class JobManager:
         res["gpu_poll_seconds"] = self.config.gpu_poll_seconds
         res["gpu_status"] = gpu_status_summary(self.config.gpu_status_file)
         res["claude_session"] = await asyncio.to_thread(_probe_claude_session_health)
+        res["servers"] = srv_info["servers"]
+        res["live_servers"] = srv_info["live_count"]
+        res["outdated_servers"] = srv_info["outdated_count"]
         if deep and agy_ok:
             rc, out, err = await self._run(argv + ["models"], 90)
             listed = [m for m in self.config.allowed_models if m in out]
@@ -2064,6 +2080,17 @@ class JobManager:
             ver_warn = agy_version_warning(self.config.known_good_file, agy_ver)
             if ver_warn:
                 warnings.append(ver_warn)
+        on_disk_ver = srv_info.get("on_disk_version")
+        if srv_info["outdated_count"] > 0 and on_disk_ver:
+            warnings.append(
+                f"{srv_info['outdated_count']} live MCP server(s) older than on-disk version {on_disk_ver}: "
+                f"{OUTDATED_SERVER_HINT}."
+            )
+        elif on_disk_ver and is_version_older(ztc_workfusion.__version__, on_disk_ver) is True:
+            warnings.append(
+                f"This MCP server is running version {ztc_workfusion.__version__} "
+                f"(on-disk version is {on_disk_ver}): {OUTDATED_SERVER_HINT}."
+            )
         if warnings:
             res["warnings"] = warnings
         return res
