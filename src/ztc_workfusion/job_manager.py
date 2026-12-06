@@ -34,6 +34,8 @@ from .jobstore import (RUNNER_START_GRACE_S, SUPERVISOR_ACTIONS, JobFiles, JobSt
                        runner_alive, session_queue_entry, utc_timestamp, write_resolution,
                        write_status)
 from .models import JobStatus, is_terminal_value
+from .notes_inbox import (accept_inbox_notes, count_inbox_notes, inbox_path, list_inbox_notes,
+                          reject_inbox_notes)
 from .park import (MAX_RECOVER_ATTEMPTS, RECOVER_THROTTLE_S, compact_parked_row,
                    count_park_progress, normalize_park_policy, summarize_wait_for)
 from .process_utils import kill_if_same, kill_process_tree, truncate_json_payload, utf8_size
@@ -1616,6 +1618,9 @@ class JobManager:
         finished: list[dict[str, Any]] = []
         active: list[dict[str, Any]] = []
         parked: list[dict[str, Any]] = []
+        ws_candidates: list[Path] = []
+        if self.config.default_workspace:
+            ws_candidates.append(Path(self.config.default_workspace))
         now = time.time()
 
         for jid in reversed(self.store.all_ids()):
@@ -1632,6 +1637,8 @@ class JobManager:
                     job_sid = cs.get("session_id") if isinstance(cs, dict) else None
                     if job_sid != filter_sid:
                         continue
+                if files.dir.parent.name == "jobs" and files.dir.parent.parent.name == ".workfusion":
+                    ws_candidates.append(files.dir.parent.parent.parent)
                 status_val = st.get("status")
                 if is_terminal_value(status_val):
                     if is_job_seen(jid, seen_ids, watermark):
@@ -1657,6 +1664,7 @@ class JobManager:
             except Exception:  # noqa: BLE001 - one corrupt job must never break the digest
                 continue
 
+        notes_count = count_inbox_notes(ws_candidates)
         finished.sort(key=lambda it: (float(it.get("finished_at") or 0.0), str(it["job_id"])), reverse=True)
         text, shown_ids = render_digest(
             scope_label=scope_label,
@@ -1667,6 +1675,7 @@ class JobManager:
             max_bytes=int(max_bytes),
             note=note,
             parked=parked,
+            notes_inbox_count=notes_count,
         )
         if mark_seen and shown_ids:
             try:
@@ -1674,6 +1683,50 @@ class JobManager:
             except (OSError, TimeoutError):
                 pass
         return text
+
+    def notes_action(
+        self,
+        action: str = "list",
+        ids: Optional[list[str]] = None,
+        workspace_dir: Optional[str] = None,
+        target: Optional[str] = None,
+    ) -> tuple[bool, dict[str, Any]]:
+        """List, accept (append under `## Learned facts` in target), or reject workspace inbox notes."""
+        act = str(action or "list").strip().lower()
+        if act not in ("list", "accept", "reject"):
+            return False, {"error": f"Unsupported action '{action}'. Use 'list', 'accept', or 'reject'."}
+        try:
+            ws = self._resolve_workspace(workspace_dir)
+        except ValueError as exc:
+            return False, {"error": str(exc)}
+        if act == "list":
+            p = inbox_path(ws)
+            entries = list_inbox_notes(ws)
+            return True, {
+                "action": "list",
+                "workspace_dir": str(ws),
+                "inbox_file": str(p),
+                "count": len(entries),
+                "notes": entries,
+            }
+        id_list = list(ids) if ids is not None else []
+        if not id_list:
+            return False, {"error": f"ids must be a non-empty list for action='{act}'."}
+        try:
+            if act == "accept":
+                tf = Path(target) if (target and str(target).strip()) else None
+                res = accept_inbox_notes(ws, id_list, target_file=tf, locks_dir=self.config.locks_dir)
+                ok = bool(res["accepted_ids"]) or not res["not_found"]
+                if not ok:
+                    res["error"] = f"No matching note id(s) found: {', '.join(res['not_found'])}."
+                return ok, res
+            res = reject_inbox_notes(ws, id_list)
+            ok = bool(res["rejected_ids"]) or not res["not_found"]
+            if not ok:
+                res["error"] = f"No matching note id(s) found: {', '.join(res['not_found'])}."
+            return ok, res
+        except (ValueError, OSError, TimeoutError) as exc:
+            return False, {"error": str(exc)}
 
     def manage_sessions(self, action: str = "list", session_key: Optional[str] = None) -> dict[str, Any]:
         act = (action or "").strip().lower()

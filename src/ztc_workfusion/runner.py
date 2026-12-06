@@ -45,6 +45,7 @@ from .jobstore import (SUCCEEDED_REPORT_OUTCOMES, SUPERVISOR_ACTIONS, JobFiles, 
                        read_supervisor_decisions, session_queue_entry, session_slug, utc_timestamp,
                        write_resolution, write_status)
 from .models import JobStatus, is_terminal_value
+from .notes_inbox import append_notes_suggestions
 from .park import (MIN_POLL_SECONDS, build_park_resume_document, build_park_resume_pointer_prompt,
                    poll_wait_for, probe_host_conditions, summarize_wait_for, validate_park_request)
 from .process_utils import (CREATE_SUSPENDED, KillOnCloseJob, kill_process_tree, process_identity,
@@ -2933,6 +2934,15 @@ def _execute(
 
                 # Release ONLY the concurrency slot; KEEP session_lock, queue_entry, and runner.lock.
                 locks.release_slot()
+                if cand_report.get("notes_suggestions"):
+                    try:
+                        added_notes = append_notes_suggestions(
+                            workspace, cand_report.get("notes_suggestions"), job_id=str(spec["job_id"]),
+                        )
+                        if added_notes:
+                            _append_runner_log(files, f"appended {len(added_notes)} note suggestion(s) to notes_inbox.md")
+                    except Exception as exc:  # noqa: BLE001
+                        _append_runner_log(files, f"notes_inbox append failed (park turn): {exc}")
                 _append_runner_log(
                     files,
                     f"entered PARKED #{park_count} (until={until_ep}, poll={norm_park['poll_seconds']}s, "
@@ -3109,6 +3119,15 @@ def _execute(
     _remove_park_state(files)
     _clear_recover_stamp(files)
     committed = sw.commit(spec, tracker, report, full_stderr, verification=verification, **commit_fields)
+    if committed and isinstance(report, dict) and report.get("notes_suggestions"):
+        try:
+            added_notes = append_notes_suggestions(
+                workspace, report.get("notes_suggestions"), job_id=str(spec["job_id"]),
+            )
+            if added_notes:
+                _append_runner_log(files, f"appended {len(added_notes)} note suggestion(s) to notes_inbox.md")
+        except Exception as exc:  # noqa: BLE001
+            _append_runner_log(files, f"notes_inbox append failed: {exc}")
     # Run best-effort sessions.upsert AFTER commit (while session_lock is still held) so a transient
     # sessions.lock timeout can never drop a finished SUCCESS report, and externally terminated jobs
     # do not write a mismatched SUCCESS last_status.

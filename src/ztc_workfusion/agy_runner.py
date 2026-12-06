@@ -262,7 +262,11 @@ def build_prompt_document(
         "Research decisions (what to run, arms, thresholds, test-set use) belong to the coordinator. If the "
         "task is ambiguous or blocked, do the safe part and list the open question under `needs_decision`.",
         f"Final answer: JSON matching the enforced schema. `summary` at most 300 characters. Put long "
-        f"material in files inside `{jd}` and list them under `artifacts`.",
+        f"material in files inside `{jd}` and list them under `artifacts`. If you discovered a durable, "
+        "reusable project fact the next engineer would otherwise have to rediscover (a path, a script's "
+        "purpose, a tool quirk, an environment trap) — not experiment results or opinions — add an optional "
+        "`notes_suggestions` item (`{\"topic\", \"text\", \"evidence\"}`, max 10, each `text` <= 400 chars); "
+        "the runner appends them to `.workfusion/notes_inbox.md` (never edits `GEMINI.md` automatically).",
         fuse_rule,
     ]
     guard_line = (

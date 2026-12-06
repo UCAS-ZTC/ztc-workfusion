@@ -316,6 +316,37 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
             return _dump({"error": str(exc)})
 
     @mcp.tool()
+    async def wf_notes(
+        action: Literal["list", "accept", "reject"] = "list",
+        ids: Optional[list[str]] = None,
+        workspace_dir: Optional[str] = None,
+        target: Optional[str] = None,
+    ) -> str:
+        """Manage the workspace notes inbox (`<workspace>/.workfusion/notes_inbox.md`).
+
+        Worker turns may propose durable, reusable project facts via `notes_suggestions`; the runner appends
+        deduplicated entries to `notes_inbox.md` and never edits `GEMINI.md` automatically.
+        - `list`: list pending suggestions with short ids.
+        - `accept`: append accepted ids as bullets under `## Learned facts` in `target` (default
+          `<workspace>/GEMINI.md`) and remove them from the inbox.
+        - `reject`: remove rejected ids from the inbox without editing `target`.
+
+        Args:
+            action: 'list', 'accept', or 'reject'.
+            ids: Short note ids to accept or reject (default empty for 'list').
+            workspace_dir: Local workspace directory (default: ZTC_WF_DEFAULT_WORKSPACE).
+            target: Optional destination file for action='accept' (default: `<workspace>/GEMINI.md`).
+        """
+        _, payload = await asyncio.to_thread(
+            manager.notes_action,
+            action=action,
+            ids=ids or [],
+            workspace_dir=workspace_dir,
+            target=target,
+        )
+        return _dump(payload)
+
+    @mcp.tool()
     async def wf_manage_sessions(action: Literal["list", "reset"] = "list",
                                  session_key: Optional[str] = None) -> str:
         """List workstream sessions (session_key -> agy conversation) or reset one to start fresh.

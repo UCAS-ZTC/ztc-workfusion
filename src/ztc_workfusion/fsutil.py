@@ -19,6 +19,27 @@ else:  # pragma: no cover - exercised only on POSIX
     import fcntl
 
 
+def atomic_write_text(path: Path, text: str, *, newline: str = "\n") -> None:
+    """Write UTF-8 text to a temp file and os.replace it in (retrying Windows sharing violations)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    with open(tmp, "w", encoding="utf-8", newline=newline) as fh:
+        fh.write(text)
+    last_exc: Optional[BaseException] = None
+    for _ in range(60):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError as exc:  # reader holds the file open on Windows
+            last_exc = exc
+            time.sleep(0.05)
+    try:
+        os.remove(tmp)
+    except OSError:
+        pass
+    raise last_exc  # type: ignore[misc]
+
+
 def atomic_write_json(path: Path, data: Any) -> None:
     """Write JSON to a temp file and os.replace it in (retrying Windows sharing violations)."""
     path.parent.mkdir(parents=True, exist_ok=True)

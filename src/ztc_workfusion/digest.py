@@ -646,6 +646,7 @@ def render_digest(
     max_bytes: int = DEFAULT_DIGEST_MAX_BYTES,
     note: Optional[str] = None,
     parked: Optional[list[dict[str, Any]]] = None,
+    notes_inbox_count: int = 0,
 ) -> tuple[str, list[str]]:
     """Render a compact UTF-8 digest strictly within `max_bytes`.
 
@@ -662,6 +663,9 @@ def render_digest(
         hdr_parts.append(f"active={total_active}")
         if parked_list:
             hdr_parts.append(f"parked={len(parked_list)}")
+    notes_n = int(notes_inbox_count) if isinstance(notes_inbox_count, int) and not isinstance(notes_inbox_count, bool) else 0
+    if notes_n > 0:
+        hdr_parts.append(f"{notes_n} new notes in inbox")
     header = " | ".join(hdr_parts)
     if note:
         header += f" | {note}"

@@ -278,6 +278,32 @@
         "wait_for",
         "resume_prompt"
       ]
+    },
+    "notes_suggestions": {
+      "type": "array",
+      "description": "Optional (max 10 items). Durable, reusable project facts discovered in this job that the next engineer would otherwise have to rediscover (a path, a script's purpose, a tool quirk, an environment trap) — not experiment results, metrics, or opinions.",
+      "items": {
+        "type": "object",
+        "properties": {
+          "topic": {
+            "type": "string",
+            "description": "Short topic tag, e.g. 'paths', 'scripts', 'env', 'gq', 'data'."
+          },
+          "text": {
+            "type": "string",
+            "description": "Concise, reusable factual note (at most 400 characters)."
+          },
+          "evidence": {
+            "type": "string",
+            "description": "Where this fact was observed (file path, command, or log line)."
+          }
+        },
+        "required": [
+          "topic",
+          "text",
+          "evidence"
+        ]
+      }
     }
   },
   "required": [

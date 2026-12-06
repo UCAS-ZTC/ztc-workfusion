@@ -12,6 +12,7 @@
   python -m ztc_workfusion.cli flag-stats [--json]                      # per-code flag counts and FP rates
   python -m ztc_workfusion.cli gpu       [--host HOST] [--json]         # probe default SSH host GPU & gq status now
   python -m ztc_workfusion.cli digest    [--all] [--no-mark]            # compact digest of unseen finished + active jobs
+  python -m ztc_workfusion.cli notes     [--workspace DIR] [--accept ID... --to FILE | --reject ID... | --clear-ids ID...]
   python -m ztc_workfusion.cli origins   [--backfill] [--state-dir DIR]  # list/backfill submitting Claude session
 
 `wait` is meant to run as a background Bash task: Claude Code re-invokes the coordinator when it
@@ -37,6 +38,7 @@ from .config import WorkfusionConfig
 from .gpu_status import format_gpu_table
 from .job_manager import JobManager
 from .models import JobStatus
+from .notes_inbox import format_notes_list
 from .park import MAX_PARK_HOURS
 from .process_utils import truncate_json_payload
 from .verify import format_audit
@@ -106,9 +108,21 @@ def main(argv: Optional[list[str]] = None) -> int:
                           help="omit active QUEUED/RUNNING/PARKED jobs")
     p_digest.add_argument("--max-bytes", type=int, default=4000)
     p_recover = sub.add_parser("recover", help="respawn dead runners for PARKED jobs")
+    p_notes = sub.add_parser("notes", help="list, accept, or reject workspace notes inbox suggestions")
+    p_notes.add_argument("--workspace", default=None, help="workspace directory (default: ZTC_WF_DEFAULT_WORKSPACE or cwd)")
+    p_notes_grp = p_notes.add_mutually_exclusive_group()
+    p_notes_grp.add_argument("--accept", nargs="+", metavar="ID", default=None,
+                             help="append accepted note id(s) under '## Learned facts' and remove from inbox")
+    p_notes_grp.add_argument("--reject", nargs="+", metavar="ID", default=None,
+                             help="remove rejected note id(s) from inbox")
+    p_notes_grp.add_argument("--clear-ids", nargs="+", metavar="ID", default=None,
+                             help="remove note id(s) from inbox (alias for --reject)")
+    p_notes.add_argument("--to", dest="target", default=None,
+                         help="target file for --accept (default: <workspace>/GEMINI.md)")
+    p_notes.add_argument("--json", dest="as_json", action="store_true")
     # also accept --state-dir after the subcommand
     for p in (p_wait, p_supervise, p_status, p_list, p_cancel, p_resolve, p_audit, p_origins,
-              p_flag_fp, p_flag_stats, p_gpu, p_digest, p_recover):
+              p_flag_fp, p_flag_stats, p_gpu, p_digest, p_recover, p_notes):
         p.add_argument("--state-dir", dest="state_dir_sub", default=None)
     args = parser.parse_args(argv)
 
@@ -273,6 +287,32 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args.cmd == "recover":
         _print(mgr.recover_parked_jobs())
         return 0
+    if args.cmd == "notes":
+        ws_arg = args.workspace or config.default_workspace or str(Path.cwd())
+        if args.target and not args.accept:
+            err_msg = "--to is only valid together with --accept."
+            sys.stderr.write(err_msg + "\n")
+            if args.as_json:
+                _print({"error": err_msg})
+            return 2
+        if args.accept:
+            ok, payload = mgr.notes_action(action="accept", ids=args.accept, workspace_dir=ws_arg, target=args.target)
+        elif args.reject or args.clear_ids:
+            ok, payload = mgr.notes_action(
+                action="reject", ids=args.reject or args.clear_ids, workspace_dir=ws_arg,
+            )
+        else:
+            ok, payload = mgr.notes_action(action="list", workspace_dir=ws_arg)
+            if ok and not args.as_json:
+                sys.stdout.write(format_notes_list(payload["notes"], Path(payload["inbox_file"])))
+                sys.stdout.flush()
+                return 0
+        if ok:
+            _print(payload)
+            return 0
+        sys.stderr.write(str(payload.get("error") or "Notes command failed.") + "\n")
+        _print(payload)
+        return 2
     return 1
 
 
