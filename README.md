@@ -88,7 +88,7 @@ ztc-workfusion 是一个本地 stdio MCP 服务器。Claude Code（协调人）�
 | 异步任务 | `wf_submit_task` 立即返回 `job_id` 和 `wait_command`。任务在独立的 runner 进程里运行，MCP 服务器重启不影响任务 |
 | 零轮次等待 | 协调人用后台 Bash 运行 `wait_command`，任务结束时被自动唤醒。结果压缩到 4 KB 以内，完整结果写在 `full_result.json` |
 | 会话续接 | 同一个 `session_key` 的任务会接着 Gemini 上一轮的对话，保留上下文；同一个 key 的任务按提交顺序一个一个执行 |
-| 并发与停滞告警协议 | **硬上限最多 4 个任务同时运行**（默认 4，超出排队；需要更多并行时协调人改用自己的子代理）。不设墙钟超时，改为 10 分钟无进展时**先发告警不强杀**（附零 token 诊断，`wait` 以退出码 4 唤醒协调人决定 `wait` / `nudge` / `cancel`），并配可选无人值守兜底。工具调用上限 2000 次、连续失败上限 12 次 |
+| 并发与停滞告警协议 | **硬上限最多 4 个任务同时运行**（默认 4，超出排队；需要更多并行时协调人改用自己的子代理）。不设墙钟超时，改为默认 30 分钟无进展时**先发告警不强杀**（支持提交时 `stall_minutes` 3–720 分钟覆盖，或运行中用 `set_stall` 实时调整；附零 token 诊断，`wait` 以退出码 4 唤醒协调人决定 `wait` / `set_stall` / `nudge` / `cancel`），并配可选无人值守兜底。工具调用上限 2000 次、连续失败上限 12 次 |
 | 失败可销项与版本守卫 | 失败任务可用 `ztc-wf resolve` 销项，或由同一 `session_key` 后续成功轮次自动替代；记录 `agy_version` 并在版本偏离上次核对通过版本时告警 |
 | 写范围租约 | `wf_submit_task` 可声明 `write_scope`（本地路径或 `<host>:/abs/path`，支持目录前缀和 `*`/`?`/`**` 通配符）；提交时跨工作区检查活动任务重叠并默认拒绝（`allow_scope_overlap=true` 可覆盖）；结束时核对越界改动与写命令 |
 | 零 token GPU / 队列状态 | 后台轮询默认 SSH 主机的 `nvidia-smi` 与 `gq` 计数（`ZTC_WF_GPU_POLL_SEC`，默认 60 秒，跨进程文件锁 + 新鲜度检查确保每周期至多探测一次），原子写入 `<state_dir>/gpu_status.json`（含 `idle_since` 续传）；提供 `ztc-wf gpu` |
@@ -110,7 +110,7 @@ Claude Code ──MCP stdio──> ztc-workfusion server（无状态，只读写
                  ├─ 会话队列（同一 session_key 按提交顺序执行）+ 并发槽（默认 3 个，硬上限 3）
                  ├─ agy.exe -p … --output-format stream-json --json-schema … --settings …
                  │     └─ pwsh.exe ─> ssh.exe <服务器>   （全部放进一个 Windows Job 对象：runner 退出，它们一起退出）
-                 ├─ 解析事件流 + 增量 tail agy_cli.log：停滞告警与零 token 诊断（不自动强杀）、轮询 supervisor.json（wait/nudge/cancel）、无人值守兜底、熔断、状态更新
+                 ├─ 解析事件流 + 增量 tail agy_cli.log：停滞告警与零 token 诊断（不自动强杀）、轮询 supervisor.json（wait/set_stall/nudge/cancel）、无人值守兜底、熔断、状态更新
                  └─ 结束时：核对回执（verify.py）→ 更新 agy_known_good.json / 自动销项同会话旧失败 → 写 full_result.json → 写 status.json
 
 协调人后台：python -m ztc_workfusion.cli wait <job_id>   → 结束时打印 ≤4 KB 结果（退出 0）；停滞告警时打印诊断与决策命令（退出 4）
@@ -124,7 +124,7 @@ Claude Code ──MCP stdio──> ztc-workfusion server（无状态，只读写
 | `spec.json` / `status.json` | 任务参数 / 实时状态 |
 | `stream.ndjson` | agy 的完整事件流（核对和抽查的证据来源） |
 | `full_result.json` | 完整结果：`verification`、`report`、启动命令、用量、`resumes`、`last_stall`、`supervisor_log`、`agy_version` 等 |
-| `supervisor.json` | 协调人或无人值守兜底写入的监督决策队列（`wait` / `nudge` / `cancel`，每条带唯一递增 `id`，严格只执行一次） |
+| `supervisor.json` | 协调人或无人值守兜底写入的监督决策队列（`wait` / `set_stall` / `nudge` / `cancel`，每条带唯一递增 `id`，严格只执行一次） |
 | `resolution.json` | 失败任务被人工销项或被同会话后续成功轮次自动替代时写入 |
 | `flag_verdicts.json` | 协调人通过 `ztc-wf flag-fp` 记录的核对标记误报判定（按标记 `code` 索引） |
 | `artifacts/` | Gemini 放长材料、审核文件、临时脚本的地方 |
@@ -139,6 +139,7 @@ Claude Code ──MCP stdio──> ztc-workfusion server（无状态，只读写
 | `status` | 见下文「结果和回执」 |
 | `created_at` / `started_at` / `finished_at` / `heartbeat_at` | Unix 时间（秒）。`RUNNING` 状态下心跳超过约 90 秒没有更新，说明 runner 可能已退出 |
 | `last_progress_at` | 最近一次有效进展的 Unix 时间（秒）；心跳不会刷新该字段 |
+| `stall_minutes` / `stall_minutes_changed_at` | 本任务当前生效的停滞告警阈值（分钟，默认 30 或按任务覆盖值）；经 `set_stall` 在排队/运行中修改后记录最近一次变更的 Unix 时间（秒） |
 | `resumes` / `last_stall` | 本任务因 `nudge`（协调人或兜底）触发的续接次数；最近一次停滞告警的紧凑摘要 `{id, state, at, idle_seconds, activity}` |
 | `stall_alert` | 最近一次停滞告警详情 `{id, state, last_progress_at, raised_at, idle_seconds, activity, diagnostics}`（`state` 为 `open` / `acked` / `cleared` / `nudged` / `cancelled` / `stalled`；`diagnostics` 控制在 ~3 KB 内，进展恢复后保留供展示） |
 | `supervisor_log` | 最近 10 条已执行的监督决策 `[{id, action, by, note, at}]` |
@@ -301,13 +302,13 @@ wf_submit_task({
 
 | 工具 | 作用 |
 |---|---|
-| `wf_submit_task` | 提交任务，立即返回 `job_id` 和 `wait_command`（无墙钟超时，受停滞告警协议与 4 任务并发上限保护）。参数如下：<br>• `task_title`、`task_spec`：任务标题和任务书；<br>• `workspace_dir`：工作目录，默认取 `ZTC_WF_DEFAULT_WORKSPACE`；<br>• `model`：`gemini-4-neon-xhigh`（非琐碎工程任务）或 `gemini-4-neon-high`（默认，小型机械修改）；<br>• `session_key`：工作流名，用来续接对话；<br>• `read_only`：只读任务（`write_scope` 固定为 `[]`）；<br>• `ssh_hosts`：省略（`None`）时使用 `ZTC_WF_DEFAULT_SSH_HOSTS`；传 `[]` 表示纯本地任务（禁止 SSH）；其余主机须在 `ZTC_WF_ALLOWED_SSH_HOSTS` 内；<br>• `fuse_review`：`auto`（默认）、`required` 或 `off`；<br>• `fuse_review_focus`：审核重点；<br>• `write_scope`：可选写范围租约列表（本地路径或 `<host>:/abs/path`，目录覆盖其下所有路径，支持 `*` / `?` / `**` 通配符；本地 Windows 路径按大小写不敏感与 `/` 归一化）。若与任意工作区中 `QUEUED` / `RUNNING` 任务的 `write_scope` 重叠则默认拒绝并列出冲突任务 ID、标题与重叠项；非只读任务未声明时会在 `warnings` 中提示；<br>• `allow_scope_overlap`：默认 `false`，设为 `true` 可显式覆盖写范围重叠拒绝 |
-| `wf_supervise_task` | 对运行中/排队中的任务下发监督决策（写入 `supervisor.json`，严格执行一次）：`action` 为 `wait`（确认并继续等待 `minutes` 分钟，默认 30，到期仍无进展发新 id 告警）、`nudge`（终止本地 `agy` 进程树并续接同一对话，可附 `message` 注入续接提示词）或 `cancel`（取消任务）。终态任务会明确拒绝 |
-| `wf_poll_task` | 查看状态或最终结果（默认立即返回，最多等 600 秒；含 `claude_session`、`write_scope`（如有），运行中含 `stall_alert` / `supervisor_log`，终态若已销项则附带 `resolution`）。一般用不到，优先用后台 `wait_command` |
+| `wf_submit_task` | 提交任务，立即返回 `job_id` 和 `wait_command`（无墙钟超时，受停滞告警协议与 4 任务并发上限保护）。参数如下：<br>• `task_title`、`task_spec`：任务标题和任务书；<br>• `workspace_dir`：工作目录，默认取 `ZTC_WF_DEFAULT_WORKSPACE`；<br>• `model`：`gemini-4-neon-xhigh`（非琐碎工程任务）或 `gemini-4-neon-high`（默认，小型机械修改）；<br>• `session_key`：工作流名，用来续接对话；<br>• `read_only`：只读任务（`write_scope` 固定为 `[]`）；<br>• `ssh_hosts`：省略（`None`）时使用 `ZTC_WF_DEFAULT_SSH_HOSTS`；传 `[]` 表示纯本地任务（禁止 SSH）；其余主机须在 `ZTC_WF_ALLOWED_SSH_HOSTS` 内；<br>• `fuse_review`：`auto`（默认）、`required` 或 `off`；<br>• `fuse_review_focus`：审核重点；<br>• `write_scope`：可选写范围租约列表（本地路径或 `<host>:/abs/path`，目录覆盖其下所有路径，支持 `*` / `?` / `**` 通配符；本地 Windows 路径按大小写不敏感与 `/` 归一化）。若与任意工作区中 `QUEUED` / `RUNNING` 任务的 `write_scope` 重叠则默认拒绝并列出冲突任务 ID、标题与重叠项；非只读任务未声明时会在 `warnings` 中提示；<br>• `allow_scope_overlap`：默认 `false`，设为 `true` 可显式覆盖写范围重叠拒绝；<br>• `stall_minutes`：可选单任务停滞告警阈值（分钟），省略时取 `ZTC_WF_STALL_MIN`（默认 **30**），自动截断到 **3–720**（发生截断时在 `warnings` 中提示），写入 `spec.json` / `status.json` 并在 `wf_poll_task` / `wf_list_jobs` / `wf_digest` 返回；MCP 活动调用宽限（`timeoutSeconds + 120` 秒）仍叠加在其上 |
+| `wf_supervise_task` | 对运行中/排队中的任务下发监督决策（写入 `supervisor.json`，严格执行一次）：`action` 为 `wait`（确认并继续等待 `minutes` 分钟，默认 30，到期仍无进展发新 id 告警）、`set_stall`（**无需存在未处理告警**，将本任务后续停滞阈值改为 `minutes` 分钟，截断到 3–720，记录 `runner.log` 及 `status.json` 的 `stall_minutes` / `stall_minutes_changed_at`；若当前告警处于 `open` 且新阈值尚未超出，则自动确认/关闭告警）、`nudge`（终止本地 `agy` 进程树并续接同一对话，可附 `message` 注入续接提示词）或 `cancel`（取消任务）。终态任务会明确拒绝 |
+| `wf_poll_task` | 查看状态或最终结果（默认立即返回，最多等 600 秒；含 `claude_session`、`write_scope`（如有）、`stall_minutes` / `stall_minutes_changed_at`（如有），运行中含 `stall_alert` / `supervisor_log`，终态若已销项则附带 `resolution`）。一般用不到，优先用后台 `wait_command` |
 | `wf_cancel_task` | 取消任务：结束本地的 agy / PowerShell / ssh 进程树。**agent 已经在服务器上启动的作业不会停**，结果里的 `launch_commands` 会列出它们 |
 | `wf_audit_task` | 主管抽查：从作业自己的事件流（而不是回执）列出核对结果（含分级与 `code`）、每个数字在原始输出里出现的那一行、实际的审核调用次数、写过的文件、每条命令的全文。`reverify=true` 时重新到服务器核对 |
-| `wf_list_jobs` | 列出最近的任务（MCP 重启后也能看到；附带 `claude_session`、`write_scope`（如有），若已销项则附带 `resolution`） |
-| `wf_digest` | 紧凑摘要：按最新优先列出尚未读过的已结束任务（短 ID、标题、状态、耗时、前 ~200 字摘要、关键数字及核对状态、阻塞/提示标记计数与阻塞正文、`full_result_file`），再附每个 `QUEUED`/`RUNNING` 任务一行（ID、标题、耗时、工具调用数、当前活动、是否有未处理停滞告警）。参数：`scope`（`"this_session"` 默认 / `"all"`）、`include_running`（默认 `true`）、`mark_seen`（默认 `true`，写入 `digest_seen.json`；发生截断时**仅标记实际展示出来的任务**）、`max_bytes`（256–40000，默认 `4000`，在已完成和运行中之间公平分配并注明截断数量） |
+| `wf_list_jobs` | 列出最近的任务（MCP 重启后也能看到；附带 `claude_session`、`write_scope`（如有）、`stall_minutes`（如有），若已销项则附带 `resolution`） |
+| `wf_digest` | 紧凑摘要：按最新优先列出尚未读过的已结束任务（短 ID、标题、状态、耗时、`stall_minutes`（如有）、前 ~200 字摘要、关键数字及核对状态、阻塞/提示标记计数与阻塞正文、`full_result_file`），再附每个 `QUEUED`/`RUNNING` 任务一行（ID、标题、耗时、`stall_minutes`（如有）、工具调用数、当前活动、是否有未处理停滞告警）。参数：`scope`（`"this_session"` 默认 / `"all"`）、`include_running`（默认 `true`）、`mark_seen`（默认 `true`，写入 `digest_seen.json`；发生截断时**仅标记实际展示出来的任务**）、`max_bytes`（256–40000，默认 `4000`，在已完成和运行中之间公平分配并注明截断数量） |
 | `wf_manage_sessions` | 列出或重置 `session_key` 与 agy 对话的对应关系 |
 | `wf_health_check` | 本地自检，不花 Gemini 额度（包含 `claude_session`、`gpu_poll_seconds` 与 `gpu_status.json` 的只读摘要）；`deep=true` 时另外运行 `agy models` 和 `ssh <host> hostname` |
 
@@ -316,7 +317,7 @@ wf_submit_task({
 协调人的 shell 里可以直接用命令行，不经过 MCP：
 ```bash
 python -m ztc_workfusion.cli wait      <job_id> [--timeout-min 720] [--seen-alert 0]  # 阻塞到任务结束(0)或新停滞告警(4)
-python -m ztc_workfusion.cli supervise <job_id> --action wait|nudge|cancel [--alert N] [--minutes 30] [--note TEXT] [--message TEXT]
+python -m ztc_workfusion.cli supervise <job_id> --action wait|set_stall|nudge|cancel [--alert N] [--minutes 30] [--note TEXT] [--message TEXT]
 python -m ztc_workfusion.cli status    <job_id>
 python -m ztc_workfusion.cli list      [--limit 10] [--active]
 python -m ztc_workfusion.cli cancel    <job_id> [--reason TEXT]
@@ -344,31 +345,32 @@ python -m ztc_workfusion.cli origins    [--backfill] [--state-dir DIR]     # 列
 | `QUOTA_EXCEEDED` | Gemini 额度或频率限制 |
 | `FAILED` | 其他失败（runner 崩溃、agy 异常退出等） |
 
-### 停滞告警协议（告警 → 协调人分析 → wait / nudge / cancel）
+### 停滞告警协议（告警 → 协调人分析 → wait / set_stall / nudge / cancel）
 
-长任务（尤其是 `gemini-4-neon-xhigh`）可以运行数小时，因此不再有 `timeout_minutes` 墙钟限制；**达到停滞阈值（默认 10 分钟）后也不会自动强杀 `agy`**，避免打断正在正常等待长操作的任务。流程如下：
+长任务（尤其是 `gemini-4-neon-xhigh`）可以运行数小时，因此不再有 `timeout_minutes` 墙钟限制；**达到停滞阈值（默认 30 分钟，可按任务通过 `stall_minutes` 或运行中 `set_stall` 覆盖）后也不会自动强杀 `agy`**，避免打断正在正常等待长操作的任务。流程如下：
 
 1. **进展信号与 MCP 宽限**（基于 **agy 1.5.25 真实任务日志实测**）：
-   - **有效进展**：（1）agy stdout 事件流上的任意非空新行；（2）增量 tail `agy_cli.log` 捕获到的新 `:streamGenerateContent` 行（排除 `W`/`E`/`F` 告警错误行；单次 xhigh 思考实测最长间隔 **131 秒**；`fetchAvailableModels`、`loadCodeAssist`、`token refreshed` 等后台轮询**不算进展**；stdout 连续静默超过 `3 × 停滞阈值`（默认 30 分钟）时不再仅凭日志行续命，防止 429/503 重试死循环）。
-   - **MCP 宽限**：任意 MCP 工具处于 `ACTIVE` 时，停滞截止时间为 `max(last_progress + stall_seconds, call_start + timeoutSeconds + 120 秒)`（快照读取 `ZTC_WF_AGY_MCP_CONFIG`，`ztc-fuse` 为 **960 秒**，agy 默认 **180 秒**）。
+   - **有效进展**：（1）agy stdout 事件流上的任意非空新行；（2）增量 tail `agy_cli.log` 捕获到的新 `:streamGenerateContent` 行（排除 `W`/`E`/`F` 告警错误行；单次 xhigh 思考实测最长间隔 **131 秒**；`fetchAvailableModels`、`loadCodeAssist`、`token refreshed` 等后台轮询**不算进展**；stdout 连续静默超过 `3 × 停滞阈值`（默认 90 分钟）时不再仅凭日志行续命，防止 429/503 重试死循环）。
+   - **MCP 宽限**：任意 MCP 工具处于 `ACTIVE` 时，停滞截止时间为 `max(last_progress + stall_seconds, call_start + timeoutSeconds + 120 秒)`（快照读取 `ZTC_WF_AGY_MCP_CONFIG`，`ztc-fuse` 为 **960 秒**，agy 默认 **180 秒**；单任务 `stall_minutes` 覆盖时同样生效）。
 2. **发出告警（不强杀）与零 token 诊断**：
-   - 无进展达到阈值（`ZTC_WF_STALL_MIN`，默认 **10 分钟**，允许 3–120 分钟）时，runner **保持 `agy` 继续运行**，在 `status.json` 写入 `stall_alert`（`id` 按任务单调递增、`state: "open"`、`last_progress_at`、`raised_at`、`idle_seconds`、`activity`、`diagnostics`）并记入 `runner.log`。之后一旦出现任何有效进展，`state` 自动变为 `"cleared"`（保留最近一条告警供展示）并重启 10 分钟计时。
+   - 无进展达到阈值（默认 `ZTC_WF_STALL_MIN` = **30 分钟**，允许 **3–720 分钟**；提交时可传 `wf_submit_task(stall_minutes=N)` 覆盖，排队或运行中可用 `set_stall` 实时修改）时，runner **保持 `agy` 继续运行**，在 `status.json` 写入 `stall_alert`（`id` 按任务单调递增、`state: "open"`、`last_progress_at`、`raised_at`、`idle_seconds`、`activity`、`diagnostics`）并记入 `runner.log`。之后一旦出现任何有效进展，`state` 自动变为 `"cleared"`（保留最近一条告警供展示）并重启当前停滞阈值计时。
    - `diagnostics` 不消耗任何模型 token，控制在 **~3 KB** 以内，在告警打开时采集并在 `open` / `acked` 期间每 60 秒刷新：
      - 当前活动工具名、事件流里的完整命令行、已持续秒数；
      - `KillOnCloseJob` 内的进程列表（Windows `ctypes` 调用 `QueryInformationJobObject` `JobObjectBasicProcessIdList` / `JobObjectBasicAccountingInformation`、`IsProcessInJob` 与 `GetProcessIoCounters`，零额外依赖）：`pid`、映像名、是否 `agy` 本身（`is_agy`）、累计 CPU 秒、近 60 秒 / 近 10 分钟 CPU 增量与 I/O 字节增量，以及近 30 分钟所有非 `agy` 进程（含两次采样间已退出的短命子进程）CPU 增量 `non_agy_cpu_30m`（非 Windows 或无权限时优雅降级）；
      - `agy_cli.log` 最后 5 行（可一眼看出 429/503 重试）；
      - 若活动命令是 `ssh` / `scp` / `rsync`，自动解析出目标主机 `host` 与远程命令字符串 `remote_command`。
-3. **唤醒协调人与三种决策**：
-   - 后台运行的 `ztc-wf wait <job_id>` 在检测到 `state == "open"` 且 `id > --seen-alert` 的告警时，打印紧凑 JSON（`job_id`、`title`、`event: "stall_alert"`、`alert`、`decide_with` 三条精确 `supervise` 命令、`then_wait` 带 `--seen-alert <id>` 的续等命令）并以 **退出码 4** 返回。
+3. **唤醒协调人与四种决策**：
+   - 后台运行的 `ztc-wf wait <job_id>` 在检测到 `state == "open"` 且 `id > --seen-alert` 的告警时，打印紧凑 JSON（`job_id`、`title`、`event: "stall_alert"`、`alert`（含 `stall_minutes`）、`decide_with` 四条精确 `supervise` 命令、`then_wait` 带 `--seen-alert <id>` 的续等命令）并以 **退出码 4** 返回。
    - 协调人读诊断信息；若命令跑在远程服务器上，**由协调人自己去查服务器侧的进程、日志或队列作业**，然后通过 `ztc-wf supervise` 或 MCP 工具 `wf_supervise_task` 写入 `<job_dir>/supervisor.json`（每条带唯一 `id`，严格只执行一次；最近 10 条记入 `status.json` 的 `supervisor_log`）：
      - **`wait`**：确认告警，**完全不碰 `agy`**；`stall_alert.state` 变为 `"acked"` 并记录 `until = now + minutes`。若到 `until` 仍无进展，发出**新 `id` 的 `open` 告警**；期间有进展则自动 `cleared`。
+     - **`set_stall`**：**无需当前存在 `open` 告警**（排队或运行中随时可调），将本任务此后的停滞阈值改为 `--minutes N`（截断至 3–720 分钟），写入 `runner.log` 与 `status.json` 的 `stall_minutes` / `stall_minutes_changed_at`；若当前告警处于 `open` 且新阈值尚未超出，则自动将其确认为 `acked` 关闭（后续按新阈值继续计时）。
      - **`nudge`**：终止本地 `agy` 进程树并续接同一对话（`--conversation`），续接提示词说明主管在无进展 N 分钟后中断了上轮、原样引用 `--message`（如有）、要求先检查文件和进程现状再继续。计入 `resumes`，跨次续接继续累加 `tool_calls`、`tool_errors`、`tokens`、`trace`、`launches` 并追加写入 `stream.ndjson`。
      - **`cancel`**：与 `wf_cancel_task` 效果相同（终止本地进程树，远程已启动作业不受影响）。
-   - 下发 `wait` 或 `nudge` 后，协调人把 `then_wait` 重新放进后台等待。
+   - 下发 `wait`、`set_stall` 或 `nudge` 后，协调人把 `then_wait` 重新放进后台等待。
 4. **无人值守兜底（`ZTC_WF_UNATTENDED_MIN`）**：
-   - 默认 **120 分钟**（设为 **`0`** 表示永不擅自行动）。仅当某条告警保持 **`open`**（未被 `wait` 确认）且无任何人工/协调人决策超过该时长，**并且** Job 对象内除 `agy` 外的子进程近 30 分钟累计 CPU **低于 1 秒**（进程采样不可用时同样不行动）时，runner 才会自动执行一次 `nudge`（`by="backstop"`）。
+   - 默认 **120 分钟**（设为 **`0`** 表示永不擅自行动），每个任务实际生效时长为 **`max(ZTC_WF_UNATTENDED_MIN, 2 × stall_minutes)`**，确保绝不早于任务自身停滞阈值（及其 2 倍）触发。仅当某条告警保持 **`open`**（未被 `wait` 或 `set_stall` 确认）且无任何人工/协调人决策超过该时长，**并且** Job 对象内除 `agy` 外的子进程近 30 分钟累计 CPU **低于 1 秒**（进程采样不可用时同样不行动）时，runner 才会自动执行一次 `nudge`（`by="backstop"`）。
    - 连续 **2 次** 兜底 `nudge` 之间没有任何实质进展（未持续产生超过一个停滞阈值的进展、未出现告警清除、无人工/协调人决策），第 3 次触发时将任务标为 `STALLED`。**只要非 `agy` 子进程还在消耗 CPU，绝不擅自中断。**
-   - `wait` / `nudge` 决策默认绑定当前 `open`/`acked` 告警的 `alert_id`（也可通过 `--alert N` 显式指定）；若决策送达时该告警已被进展清除或已进入下一轮尝试，runner 会将其记为 `[ignored: stale ...]` 而不误杀已恢复的 `agy`（`cancel` 始终生效）。
+   - `wait` / `nudge` 决策默认绑定当前 `open`/`acked` 告警的 `alert_id`（也可通过 `--alert N` 显式指定）；若决策送达时该告警已被进展清除或已进入下一轮尝试，runner 会将其记为 `[ignored: stale ...]` 而不误杀已恢复的 `agy`（`set_stall` 与 `cancel` 不绑定 `alert_id`，无告警时也始终生效）。
 
 ### 失败销项（`resolution.json`）
 
@@ -524,8 +526,8 @@ python -m ztc_workfusion.cli origins    [--backfill] [--state-dir DIR]     # 列
 | `ZTC_WF_ALLOWED_SSH_HOSTS` | 空（仅本地） | SSH 主机白名单（逗号分隔，例如 `<GPU_HOST>,<BOARD_HOST>`）；未设置时不允许 SSH，仅可跑本地任务 |
 | `ZTC_WF_DEFAULT_SSH_HOSTS` | 空（有白名单时取首项） | 任务没有指定主机时使用的主机（须在白名单内，例如 `<GPU_HOST>`） |
 | `ZTC_WF_MAX_CONCURRENT` | 4 | 最多同时运行的任务数（**硬限制在 1–4**；超出排队，需要更多并行时协调人使用自己的子代理） |
-| `ZTC_WF_STALL_MIN` | 10 | 停滞告警阈值（分钟，允许 3–120；无进展达阈值时发 `open` 告警，不自动停止 `agy`） |
-| `ZTC_WF_UNATTENDED_MIN` | 120 | 无人值守兜底时长（分钟，允许 0–10080；`0` 表示永不擅自行动；告警保持 `open` 超时且非 `agy` 进程近 30 分钟 CPU < 1 秒时自动 `nudge`，2 次无进展后标 `STALLED`） |
+| `ZTC_WF_STALL_MIN` | 30 | 默认停滞告警阈值（分钟，允许 3–720；无进展达阈值时发 `open` 告警，不自动停止 `agy`；单任务可在 `wf_submit_task(stall_minutes=...)` 或运行中 `set_stall` 覆盖） |
+| `ZTC_WF_UNATTENDED_MIN` | 120 | 无人值守兜底时长（分钟，允许 0–10080；`0` 表示永不擅自行动；单任务实际生效值为 `max(ZTC_WF_UNATTENDED_MIN, 2 × stall_minutes)`；告警保持 `open` 超时且非 `agy` 进程近 30 分钟 CPU < 1 秒时自动 `nudge`，2 次无进展后标 `STALLED`） |
 | `ZTC_WF_MAX_TOOL_CALLS` | 2000 | 每个任务的工具调用上限（10–5000，熔断） |
 | `ZTC_WF_MAX_CONSECUTIVE_FAILURES` | 12 | 连续失败的上限（2–50，熔断） |
 | `ZTC_WF_MAX_RETURN_BYTES` | 4096 | 返回给协调人的结果大小上限 |
@@ -608,7 +610,7 @@ python -m ztc_workfusion.cli origins    [--backfill] [--state-dir DIR]     # 列
 ```
 src/ztc_workfusion/
   server.py        MCP 服务器（9 个工具）与后台 GPU 状态轮询生命周期
-  job_manager.py   提交、查询、摘要、监督（wait/nudge/cancel）、取消、抽查、标记统计、会话、健康检查
+  job_manager.py   提交、查询、摘要、监督（wait/set_stall/nudge/cancel）、取消、抽查、标记统计、会话、健康检查
   runner.py        独立的 runner 进程：排队、启动 agy、事件流解析、停滞告警、决策执行、兜底、核对、写结果
   scope.py         写范围租约解析、路径归一化、通配符/前缀重叠判定与包含校验
   gpu_status.py    零 token 远程 GPU / gq 探测、idle_since 续传与跨进程加锁轮询

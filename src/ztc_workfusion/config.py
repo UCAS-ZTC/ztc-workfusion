@@ -70,9 +70,9 @@ DEFAULT_AGY_MCP_CONFIG: Path = Path.home() / ".gemini" / "config" / "mcp_config.
 AGY_DEFAULT_MCP_TIMEOUT_S: int = 180
 FUSE_MIN_TIMEOUT_S: int = 900
 MCP_STALL_GRACE_S: int = 120
-DEFAULT_STALL_MINUTES: int = 10
+DEFAULT_STALL_MINUTES: int = 30
 MIN_STALL_MINUTES: int = 3
-MAX_STALL_MINUTES: int = 120
+MAX_STALL_MINUTES: int = 720
 DEFAULT_STALL_SECONDS: int = DEFAULT_STALL_MINUTES * 60
 MAX_CONCURRENT_CAP: int = 4
 DEFAULT_UNATTENDED_MINUTES: int = 120
@@ -123,6 +123,29 @@ def read_mcp_timeout(mcp_config: Path, server_name: str) -> Optional[int]:
     """Return `timeoutSeconds` for `server_name` in agy's MCP registry, or AGY_DEFAULT_MCP_TIMEOUT_S when the
     entry exists without a valid positive key. None if the registry is unreadable or has no such entry."""
     return mcp_timeout_from_servers(read_mcp_servers(mcp_config), server_name)
+
+
+def clamp_stall_minutes(minutes: float) -> float:
+    """Validate finite non-bool `minutes` and clamp to `[MIN_STALL_MINUTES, MAX_STALL_MINUTES]`."""
+    if isinstance(minutes, bool):
+        raise ValueError(f"stall_minutes must be a number, got {minutes!r}.")
+    try:
+        val = float(minutes)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid stall_minutes value: {minutes!r}.") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"stall_minutes must be finite, got {minutes!r}.")
+    clamped = max(float(MIN_STALL_MINUTES), min(val, float(MAX_STALL_MINUTES)))
+    return round(clamped, 2)
+
+
+def effective_unattended_seconds(unattended_seconds: float, stall_seconds: float) -> float:
+    """Per-job unattended backstop window: `0` stays disabled; otherwise `max(unattended, 2 * stall_seconds)`."""
+    u = float(unattended_seconds)
+    if u <= 0.0:
+        return 0.0
+    s = max(0.0, float(stall_seconds))
+    return max(u, 2.0 * s)
 
 
 def _env_str(name: str, default: str) -> str:

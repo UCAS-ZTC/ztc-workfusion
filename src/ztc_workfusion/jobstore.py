@@ -9,7 +9,7 @@
   runner.log        runner diagnostics
   runner.lock       held by the live runner (OS lock; free = runner gone)
   cancel.request    created by wf_cancel_task; the runner kills agy and exits CANCELLED
-  supervisor.json   ordered supervisor decisions (wait|nudge|cancel), each applied once by the runner
+  supervisor.json   ordered supervisor decisions (wait|set_stall|nudge|cancel), each applied once by the runner
   full_result.json  final payload (report or error), never truncated
   resolution.json   written when a failed terminal job is resolved or superseded
   flag_verdicts.json coordinator false-positive verdicts keyed by verification flag code
@@ -34,7 +34,7 @@ from .models import JobStatus, is_terminal_value
 
 JOB_ID_RE = re.compile(r"^wf_\d{8}_\d{6}_[0-9a-f]{6}$")
 RESOLUTION_ACTORS = frozenset({"coordinator", "user", "auto"})
-SUPERVISOR_ACTIONS = frozenset({"wait", "nudge", "cancel"})
+SUPERVISOR_ACTIONS = frozenset({"wait", "set_stall", "nudge", "cancel"})
 SUPERVISOR_ACTORS = frozenset({"coordinator", "user", "backstop"})
 FAILED_REPORT_OUTCOMES = frozenset({"failed", "blocked"})
 SUCCEEDED_REPORT_OUTCOMES = frozenset({"success", "partial"})
@@ -231,7 +231,7 @@ def append_supervisor_decision(
             record["alert_id"] = int(alert_id)
         if attempt_resumes is not None and not isinstance(attempt_resumes, bool):
             record["attempt_resumes"] = int(attempt_resumes)
-        if act == "wait":
+        if act in ("wait", "set_stall"):
             record["minutes"] = float(30.0 if minutes is None else minutes)
         if message is not None and str(message).strip():
             record["message"] = _trim_utf8(str(message).strip(), _MAX_SUPERVISOR_MESSAGE_BYTES)

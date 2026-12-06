@@ -7,7 +7,7 @@ session, reconnect) and its result stays readable from disk. Steps:
   3. resolve the conversation to resume *now* (so a queued follow-up resumes its predecessor);
   4. run agy, parse stream-json, enforce cancel / tool-call / failure limits, raise zero-token stall
      alerts (no automatic stop at the stall limit), apply supervisor decisions from supervisor.json
-     (wait / nudge / cancel), and enforce the optional unattended backstop;
+     (wait / set_stall / nudge / cancel), and enforce the optional unattended backstop;
   5. verify the final report once, update known-good version / supersede earlier session failures,
      write full_result.json and the terminal status, and update the session map.
 """
@@ -32,8 +32,9 @@ from .agy_runner import (StreamTracker, build_agy_command, build_clean_worker_en
                          probe_agy_version)
 from .config import (AGY_DEFAULT_MCP_TIMEOUT_S, BACKSTOP_CPU_THRESHOLD_S, BACKSTOP_CPU_WINDOW_S,
                      BACKSTOP_MAX_NUDGES, DEFAULT_AGY_MCP_CONFIG, DEFAULT_STALL_SECONDS,
-                     DEFAULT_UNATTENDED_SECONDS, MAX_CONCURRENT_CAP, MCP_STALL_GRACE_S,
-                     mcp_timeout_from_servers, read_mcp_servers)
+                     DEFAULT_UNATTENDED_SECONDS, MAX_CONCURRENT_CAP, MAX_STALL_MINUTES,
+                     MCP_STALL_GRACE_S, effective_unattended_seconds, mcp_timeout_from_servers,
+                     read_mcp_servers)
 from .diagnostics import ProcessActivityTracker, collect_diagnostics
 from .fsutil import FileLock, atomic_write_json, read_json
 from .jobstore import (SUCCEEDED_REPORT_OUTCOMES, SUPERVISOR_ACTIONS, JobFiles, JobStore,
@@ -49,7 +50,7 @@ from .verify import load_evidence, script_launches, verify_report
 _VERSION_CACHE: dict[tuple[str, ...], Optional[str]] = {}
 _VERSION_LOCK = threading.Lock()
 # Cap how long agy_cli.log `:streamGenerateContent` lines alone (with zero stdout) can extend progress,
-# preventing an infinite HTTP 429/503 retry loop from masking a hang forever (3 * 10 min = 30 min default).
+# preventing an infinite HTTP 429/503 retry loop from masking a hang forever (3 * 30 min = 90 min default).
 _LOG_ONLY_PROGRESS_MULT: float = 3.0
 # Seconds to wait after agy exits if an escaped descendant keeps stdout open.
 _ORPHAN_PIPE_GRACE_S: float = 30.0
@@ -432,15 +433,19 @@ def _record_supervisor_log(
     by: str,
     note: str,
     at: float,
+    minutes: Optional[float] = None,
 ) -> list[dict[str, Any]]:
     log: list[dict[str, Any]] = sup_state["supervisor_log"]
-    log.append({
+    entry: dict[str, Any] = {
         "id": decision_id,
         "action": action,
         "by": by,
         "note": note,
         "at": at,
-    })
+    }
+    if minutes is not None:
+        entry["minutes"] = minutes
+    log.append(entry)
     if len(log) > _SUPERVISOR_LOG_LIMIT:
         del log[:-_SUPERVISOR_LOG_LIMIT]
     return list(log)
@@ -543,6 +548,62 @@ def _parse_wait_minutes(raw: Any) -> float:
     return min(val, 1440.0)
 
 
+def _seconds_to_stall_minutes(seconds: float) -> float:
+    mins = float(seconds) / 60.0
+    return round(mins, 2) if mins >= 1.0 else round(mins, 4)
+
+
+def _parse_stall_minutes(raw: Any) -> Optional[float]:
+    """Parse a positive finite `minutes` value for `set_stall` (capped at MAX_STALL_MINUTES; returns None if invalid)."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val) or val <= 0:
+        return None
+    return min(val, float(MAX_STALL_MINUTES))
+
+
+def _apply_queued_set_stall(files: JobFiles, sup_state: dict[str, Any]) -> None:
+    """Apply any `set_stall` decisions recorded while the job was QUEUED before attempt #0 begins."""
+    applied: set[str] = sup_state["applied_ids"]
+    for d in read_supervisor_decisions(files):
+        did = d.get("id")
+        if did is None or isinstance(did, bool):
+            continue
+        key = str(did)
+        if key in applied:
+            continue
+        if str(d.get("action") or "").strip().lower() != "set_stall":
+            continue
+        applied.add(key)
+        by = str(d.get("by") or "coordinator")
+        note = str(d.get("note") or "").strip()
+        now_ep = _now()
+        new_mins = _parse_stall_minutes(d.get("minutes"))
+        if new_mins is None:
+            tagged = f"{note} [ignored: invalid minutes]".strip()
+            _record_supervisor_log(sup_state, decision_id=did, action="set_stall", by=by, note=tagged, at=now_ep)
+            _append_runner_log(files, f"supervisor decision #{did} action=set_stall by={by} ignored (invalid minutes)")
+            continue
+        old_mins = float(sup_state["stall_minutes"])
+        new_secs = new_mins * 60.0
+        disp_mins = _seconds_to_stall_minutes(new_secs)
+        sup_state["stall_seconds"] = new_secs
+        sup_state["stall_minutes"] = disp_mins
+        sup_state["stall_minutes_changed_at"] = now_ep
+        _record_supervisor_log(
+            sup_state, decision_id=did, action="set_stall", by=by, note=note, at=now_ep, minutes=disp_mins,
+        )
+        suffix = f" note={note!r}" if note else ""
+        _append_runner_log(
+            files,
+            f"supervisor decision #{did} action=set_stall stall_minutes={old_mins:g}->{disp_mins:g} by={by}{suffix}",
+        )
+
+
 def _build_no_conv_nudge_prompt(
     prompt_file: Path,
     *,
@@ -607,7 +668,11 @@ def _run_attempt(
         job_cpu_sampler=(lambda j: j.total_cpu_seconds()) if use_job_acct else None,
     )
     mcp_servers = read_mcp_servers(agy_mcp_config)
-    log_only_cap = stall_seconds * _LOG_ONLY_PROGRESS_MULT
+    if "stall_seconds" not in sup_state:
+        sup_state["stall_seconds"] = float(stall_seconds)
+    if "stall_minutes" not in sup_state:
+        sup_state["stall_minutes"] = _seconds_to_stall_minutes(float(sup_state["stall_seconds"]))
+    sup_state.setdefault("stall_minutes_changed_at", None)
 
     try:
         with open(files.stderr, "ab") as stderr_fh:
@@ -650,7 +715,10 @@ def _run_attempt(
                 "last_progress_at": start_epoch,
                 "resumes": attempt_index,
                 "agy_version": agy_version,
+                "stall_minutes": sup_state["stall_minutes"],
             }
+            if sup_state.get("stall_minutes_changed_at") is not None:
+                start_fields["stall_minutes_changed_at"] = sup_state["stall_minutes_changed_at"]
             if sup_state["stall_alert"] is not None:
                 start_fields["stall_alert"] = dict(sup_state["stall_alert"])
             if sup_state["last_stall"] is not None:
@@ -692,6 +760,9 @@ def _run_attempt(
                         return
                     with state_lock:
                         fields: dict[str, Any] = dict(extra)
+                        fields["stall_minutes"] = sup_state["stall_minutes"]
+                        if sup_state.get("stall_minutes_changed_at") is not None:
+                            fields["stall_minutes_changed_at"] = sup_state["stall_minutes_changed_at"]
                         if sup_state["stall_alert"] is not None:
                             fields["stall_alert"] = dict(sup_state["stall_alert"])
                         if sup_state["last_stall"] is not None:
@@ -704,9 +775,12 @@ def _run_attempt(
                         except OSError:
                             pass
 
-            base_interval = min(stall_seconds, unattended_seconds) if unattended_seconds > 0 else stall_seconds
-            tick = min(1.0, max(0.05, base_interval / 4.0))
-            bs_check_interval = min(_PROC_SAMPLE_S, max(tick, unattended_seconds)) if unattended_seconds > 0 else _PROC_SAMPLE_S
+            def _compute_tick(cur_stall_s: float) -> tuple[float, float]:
+                eff_u = effective_unattended_seconds(unattended_seconds, cur_stall_s)
+                base_iv = min(cur_stall_s, eff_u) if eff_u > 0 else cur_stall_s
+                t_val = min(1.0, max(0.05, base_iv / 4.0))
+                bs_iv = min(_PROC_SAMPLE_S, max(t_val, eff_u)) if eff_u > 0 else _PROC_SAMPLE_S
+                return t_val, bs_iv
 
             def _apply_supervisor_batch(decisions: list[dict[str, Any]]) -> tuple[bool, bool, list[str]]:
                 """Apply any unapplied supervisor decisions under `state_lock`.
@@ -748,6 +822,70 @@ def _run_attempt(
                                 cancel_note = note
                             suffix = f" note={note!r}" if note else ""
                             log_lines.append(f"supervisor decision #{did} action=cancel by={by}{suffix}")
+                            continue
+
+                        if act == "set_stall":
+                            if saw_cancel:
+                                tagged_note = f"{note} [ignored: superseded by cancel]".strip()
+                                _record_supervisor_log(
+                                    sup_state, decision_id=did, action=act, by=by, note=tagged_note, at=now_ep,
+                                )
+                                log_lines.append(
+                                    f"supervisor decision #{did} action=set_stall by={by} ignored (superseded by cancel)"
+                                )
+                                continue
+                            new_mins = _parse_stall_minutes(d.get("minutes"))
+                            if new_mins is None:
+                                tagged_note = f"{note} [ignored: invalid minutes]".strip()
+                                _record_supervisor_log(
+                                    sup_state, decision_id=did, action=act, by=by, note=tagged_note, at=now_ep,
+                                )
+                                log_lines.append(
+                                    f"supervisor decision #{did} action=set_stall by={by} ignored (invalid minutes)"
+                                )
+                                continue
+                            old_mins = float(sup_state["stall_minutes"])
+                            new_secs = new_mins * 60.0
+                            disp_mins = _seconds_to_stall_minutes(new_secs)
+                            sup_state["stall_seconds"] = new_secs
+                            sup_state["stall_minutes"] = disp_mins
+                            sup_state["stall_minutes_changed_at"] = now_ep
+                            if by != "backstop":
+                                sup_state["backstop_nudges"] = 0
+                            closed_msg = ""
+                            cur_al = sup_state["stall_alert"]
+                            if isinstance(cur_al, dict) and cur_al.get("state") in ("open", "acked"):
+                                new_dl = stall_deadline(
+                                    prog["mono"], new_secs,
+                                    (entry[2] for entry in mcp_starts.values()),
+                                )
+                                if cur_al.get("state") == "open" and now_m < new_dl:
+                                    new_al = dict(cur_al)
+                                    new_al["state"] = "acked"
+                                    new_al["until"] = round(now_ep + max(0.0, new_dl - now_m), 2)
+                                    new_al["acked_at"] = now_ep
+                                    new_al["acked_by"] = by
+                                    new_al["ack_note"] = note or f"stall_minutes set to {disp_mins:g}"
+                                    sup_state["stall_alert"] = new_al
+                                    sup_state["last_stall"] = _compact_last_stall(new_al)
+                                    sup_state["alert_opened_mono"] = None
+                                    sup_state["wait_until_mono"] = None
+                                    closed_msg = f" (acknowledged open alert #{new_al.get('id')})"
+                                elif cur_al.get("state") == "acked":
+                                    wu = sup_state["wait_until_mono"]
+                                    if wu is None or new_dl > wu:
+                                        new_al = dict(cur_al)
+                                        new_al["until"] = round(now_ep + max(0.0, new_dl - now_m), 2)
+                                        sup_state["stall_alert"] = new_al
+                                        sup_state["wait_until_mono"] = None
+                            _record_supervisor_log(
+                                sup_state, decision_id=did, action=act, by=by, note=note, at=now_ep, minutes=disp_mins,
+                            )
+                            suffix = f" note={note!r}" if note else ""
+                            log_lines.append(
+                                f"supervisor decision #{did} action=set_stall "
+                                f"stall_minutes={old_mins:g}->{disp_mins:g} by={by}{closed_msg}{suffix}"
+                            )
                             continue
 
                         # Guard against late wait/nudge decisions targeting a cleared/nudged alert or prior attempt.
@@ -870,7 +1008,11 @@ def _run_attempt(
                 last_title_refresh = float(sup_state.get("last_title_refresh_mono") or start_mono)
                 last_bs_check = 0.0
                 last_bs_log = 0.0
-                while not done.wait(tick):
+                while True:
+                    with state_lock:
+                        cur_tick, bs_check_interval = _compute_tick(float(sup_state["stall_seconds"]))
+                    if done.wait(cur_tick):
+                        break
                     try:
                         now = time.monotonic()
                         with state_lock:
@@ -932,6 +1074,9 @@ def _run_attempt(
 
                             with state_lock:
                                 if stop["kind"] is None:
+                                    cur_stall_s = float(sup_state["stall_seconds"])
+                                    eff_unatt_s = effective_unattended_seconds(unattended_seconds, cur_stall_s)
+                                    log_only_cap = cur_stall_s * _LOG_ONLY_PROGRESS_MULT
                                     honored_log = (
                                         log_prog and (now_after - prog["stdout_mono"]) < log_only_cap
                                     )
@@ -944,7 +1089,7 @@ def _run_attempt(
                                                 "model call (:streamGenerateContent) with no tool events yet"
                                             )
                                         log_epoch = prog["epoch"]
-                                        if sup_state["backstop_nudges"] > 0 and (now_after - start_mono) >= stall_seconds:
+                                        if sup_state["backstop_nudges"] > 0 and (now_after - start_mono) >= cur_stall_s:
                                             sup_state["backstop_nudges"] = 0
                                         cur_al = sup_state["stall_alert"]
                                         if isinstance(cur_al, dict) and cur_al.get("state") in ("open", "acked"):
@@ -969,7 +1114,7 @@ def _run_attempt(
                                                 should_raise = now_after >= wait_until
                                             else:
                                                 deadline = stall_deadline(
-                                                    prog["mono"], stall_seconds,
+                                                    prog["mono"], cur_stall_s,
                                                     (entry[2] for entry in mcp_starts.values()),
                                                 )
                                                 if wait_until is not None and wait_until > deadline:
@@ -995,9 +1140,9 @@ def _run_attempt(
                                                 )
                                                 refresh_snap = (cur_al.get("id"), tool_meta)
                                             opened_m = sup_state["alert_opened_mono"]
-                                            if (unattended_seconds > 0
+                                            if (eff_unatt_s > 0
                                                     and opened_m is not None
-                                                    and (now_after - opened_m) >= unattended_seconds
+                                                    and (now_after - opened_m) >= eff_unatt_s
                                                     and (last_bs_check == 0.0 or (now_after - last_bs_check) >= bs_check_interval)):
                                                 check_backstop_id = cur_al.get("id")
 
@@ -1343,7 +1488,7 @@ def _run_attempt(
                             prog["mono"] = now_mono
                             prog["stdout_mono"] = now_mono
                             prog["epoch"] = now_epoch
-                            if sup_state["backstop_nudges"] > 0 and (now_mono - start_mono) >= stall_seconds:
+                            if sup_state["backstop_nudges"] > 0 and (now_mono - start_mono) >= float(sup_state["stall_seconds"]):
                                 sup_state["backstop_nudges"] = 0
                             cur_al = sup_state["stall_alert"]
                             if isinstance(cur_al, dict) and cur_al.get("state") in ("open", "acked"):
@@ -1464,11 +1609,23 @@ def _execute(spec: dict[str, Any], files: JobFiles, sw: StatusWriter, rt: dict[s
     agy_version = _cached_agy_version(agy_argv)
     agy_mcp_config = Path(rt["agy_mcp_config"]) if rt.get("agy_mcp_config") else DEFAULT_AGY_MCP_CONFIG
     raw_stall = rt.get("stall_seconds")
+    rt_stall: Optional[float] = None
     try:
-        stall_seconds = float(raw_stall) if raw_stall is not None else float(DEFAULT_STALL_SECONDS)
+        if raw_stall is not None and not isinstance(raw_stall, bool):
+            cand = float(raw_stall)
+            if math.isfinite(cand) and cand > 0:
+                rt_stall = cand
     except (TypeError, ValueError):
-        stall_seconds = float(DEFAULT_STALL_SECONDS)
-    if not math.isfinite(stall_seconds) or stall_seconds <= 0:
+        rt_stall = None
+    spec_stall_min = _parse_stall_minutes(spec.get("stall_minutes"))
+    if rt_stall is not None:
+        if spec_stall_min is not None and abs(spec_stall_min * 60.0 - rt_stall) > 0.5:
+            stall_seconds = spec_stall_min * 60.0
+        else:
+            stall_seconds = rt_stall
+    elif spec_stall_min is not None:
+        stall_seconds = spec_stall_min * 60.0
+    else:
         stall_seconds = float(DEFAULT_STALL_SECONDS)
     raw_unatt = rt.get("unattended_seconds")
     try:
@@ -1499,7 +1656,11 @@ def _execute(spec: dict[str, Any], files: JobFiles, sw: StatusWriter, rt: dict[s
         "wait_until_mono": None,
         "alert_opened_mono": None,
         "last_title_refresh_mono": time.monotonic(),
+        "stall_seconds": stall_seconds,
+        "stall_minutes": _seconds_to_stall_minutes(stall_seconds),
+        "stall_minutes_changed_at": None,
     }
+    _apply_queued_set_stall(files, sup_state)
     resumes = 0
     prompt_override: Optional[str] = None
     stop: dict[str, Any] = {"kind": None, "reason": None, "nudge": None}
@@ -1557,7 +1718,7 @@ def _execute(spec: dict[str, Any], files: JobFiles, sw: StatusWriter, rt: dict[s
         nudge_info = stop.get("nudge") or {}
         nudge_by = str(nudge_info.get("by") or "coordinator")
         raw_idle = nudge_info.get("idle_seconds")
-        nudge_idle = float(raw_idle) if raw_idle is not None else stall_seconds
+        nudge_idle = float(raw_idle) if raw_idle is not None else float(sup_state["stall_seconds"])
         nudge_act = str(nudge_info.get("activity") or tracker.last_activity())
         nudge_msg = nudge_info.get("message")
         resumes += 1
@@ -1675,7 +1836,10 @@ def _execute(spec: dict[str, Any], files: JobFiles, sw: StatusWriter, rt: dict[s
         "brief": result_brief(report, verification),
         "resumes": resumes,
         "agy_version": agy_version,
+        "stall_minutes": sup_state["stall_minutes"],
     }
+    if sup_state.get("stall_minutes_changed_at") is not None:
+        commit_fields["stall_minutes_changed_at"] = sup_state["stall_minutes_changed_at"]
     if sup_state["stall_alert"] is not None:
         commit_fields["stall_alert"] = dict(sup_state["stall_alert"])
     if sup_state["last_stall"] is not None:
@@ -1867,6 +2031,11 @@ def write_full_result(files: JobFiles, spec: dict[str, Any], status: dict[str, A
     }
     if isinstance(spec.get("write_scope"), list):
         payload["write_scope"] = list(spec["write_scope"])
+    sm = status.get("stall_minutes") if status.get("stall_minutes") is not None else spec.get("stall_minutes")
+    if isinstance(sm, (int, float)) and not isinstance(sm, bool) and math.isfinite(float(sm)):
+        payload["stall_minutes"] = float(sm)
+    if status.get("stall_minutes_changed_at") is not None:
+        payload["stall_minutes_changed_at"] = status["stall_minutes_changed_at"]
     cs = status.get("claude_session")
     if not (isinstance(cs, dict) and cs.get("session_id")):
         cs = spec.get("claude_session")

@@ -246,6 +246,13 @@ def _flag_counts_and_blocking(ver: Optional[dict[str, Any]]) -> tuple[int, int, 
     return b_cnt, i_cnt, blocking_texts
 
 
+def _fmt_stall_minutes(val: Any) -> Optional[str]:
+    f = _safe_float(val)
+    if f is None or f <= 0:
+        return None
+    return f"{f:g}"
+
+
 def format_finished_block(
     item: dict[str, Any],
     *,
@@ -266,7 +273,9 @@ def format_finished_block(
         st_label += " [resolved]"
     mins = item.get("minutes")
     min_s = f"{mins:.1f}m" if isinstance(mins, (int, float)) else "?m"
-    lines = [f'[{sid}] "{title}" | {st_label} | {min_s}']
+    sm_s = _fmt_stall_minutes(item.get("stall_minutes"))
+    sm_part = f" | stall_minutes={sm_s}" if sm_s is not None else ""
+    lines = [f'[{sid}] "{title}" | {st_label} | {min_s}{sm_part}']
 
     summary = item.get("summary")
     error = item.get("error")
@@ -337,7 +346,9 @@ def format_active_line(item: dict[str, Any], *, title_cap: int = 44, act_cap: in
     act = _one_line(item.get("activity") or "act=starting", act_cap)
     stall_id = item.get("open_stall_id")
     stall_s = f"yes (#{stall_id})" if stall_id is not None else ("yes" if item.get("open_stall") else "no")
-    return f'- {jid} "{title}" | {status} | {min_s} | tools={tools} | {act} | stall={stall_s}'
+    sm_s = _fmt_stall_minutes(item.get("stall_minutes"))
+    sm_part = f" | stall_minutes={sm_s}" if sm_s is not None else ""
+    return f'- {jid} "{title}" | {status} | {min_s}{sm_part} | tools={tools} | {act} | stall={stall_s}'
 
 
 def build_finished_item(
@@ -386,6 +397,9 @@ def build_finished_item(
         "status": st.get("status") or (full.get("status") if isinstance(full, dict) else "?"),
         "outcome": outcome,
         "minutes": minutes,
+        "stall_minutes": _safe_float(st.get("stall_minutes")) or (
+            _safe_float(full.get("stall_minutes")) if isinstance(full, dict) else None
+        ),
         "finished_at": end if end is not None else 0.0,
         "summary": summary,
         "error": error,
@@ -411,6 +425,7 @@ def build_active_item(job_id: str, st: dict[str, Any], *, now_epoch: Optional[fl
         "title": st.get("title") or "",
         "status": st.get("status") or "?",
         "minutes": minutes,
+        "stall_minutes": _safe_float(st.get("stall_minutes")),
         "tool_calls": tc,
         "activity": _activity_summary(st),
         "open_stall": is_open,

@@ -612,7 +612,7 @@ async def test_no_timeout_parameter_and_legacy_timeout_status(tmp_path: Path) ->
     assert "timeout_minutes" not in (schema.get("properties") or {})
     assert "gemini-4-neon-xhigh" in (submit_tool.description or "")
     assert "gemini-4-neon-high" in (submit_tool.description or "")
-    assert "10-minute stall" in (submit_tool.description or "")
+    assert "30-minute stall" in (submit_tool.description or "")
 
     # Legacy TIMEOUT and new STALLED statuses are both terminal
     assert JobStatus.TIMEOUT.value in TERMINAL_VALUES and is_terminal_value("TIMEOUT")
@@ -639,7 +639,7 @@ def test_concurrency_cap_circuit_breakers_and_stall_env(tmp_path: Path, monkeypa
         monkeypatch.delenv(var, raising=False)
     cfg = WorkfusionConfig.from_env()
     assert cfg.max_concurrent_jobs == 4
-    assert cfg.stall_seconds == 600.0
+    assert cfg.stall_seconds == 1800.0
     assert cfg.max_tool_calls == 2000
     assert cfg.max_consecutive_failures == 12
 
@@ -653,7 +653,7 @@ def test_concurrency_cap_circuit_breakers_and_stall_env(tmp_path: Path, monkeypa
     monkeypatch.setenv("ZTC_WF_STALL_MIN", "1")
     assert WorkfusionConfig.from_env().stall_seconds == 180.0
     monkeypatch.setenv("ZTC_WF_STALL_MIN", "999")
-    assert WorkfusionConfig.from_env().stall_seconds == 7200.0
+    assert WorkfusionConfig.from_env().stall_seconds == 43200.0
     monkeypatch.setenv("ZTC_WF_STALL_MIN", "15")
     assert WorkfusionConfig.from_env().stall_seconds == 900.0
 
@@ -809,8 +809,9 @@ async def test_stall_alert_nudge_resumes_and_accumulates(tmp_path: Path, monkeyp
     assert "stuck_step" in alert_ev["alert"]["activity"]
     assert f"--seen-alert 1" in alert_ev["then_wait"]
     decide = alert_ev["decide_with"]
-    assert len(decide) == 3
+    assert len(decide) == 4
     assert any("--action wait" in c for c in decide)
+    assert any("--action set_stall" in c for c in decide)
     assert any("--action nudge" in c for c in decide)
     assert any("--action cancel" in c for c in decide)
 

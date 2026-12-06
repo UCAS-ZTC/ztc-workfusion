@@ -13,7 +13,13 @@ from typing import Literal, Optional
 
 from mcp.server.mcpserver import MCPServer
 
-from .config import MAX_CONCURRENT_CAP, WorkfusionConfig
+from .config import (
+    DEFAULT_STALL_MINUTES,
+    MAX_CONCURRENT_CAP,
+    MAX_STALL_MINUTES,
+    MIN_STALL_MINUTES,
+    WorkfusionConfig,
+)
 from .gpu_status import gpu_poll_loop
 from .job_manager import JobManager
 from .verify import format_audit
@@ -32,7 +38,9 @@ def build_instructions(cfg: WorkfusionConfig) -> str:
         f"ztc-workfusion runs engineering work (code edits, scripts, smoke tests, {host_part}, "
         "log/metric collection) on Gemini 4 Neon through the unmodified Antigravity CLI, so it does not use the "
         "Claude quota. Models: use 'gemini-4-neon-xhigh' for any non-trivial engineering task (may run for hours; "
-        "there is no time limit, only a 10-minute stall alert where you decide wait/nudge/cancel), and "
+        f"there is no time limit, only a {DEFAULT_STALL_MINUTES}-minute default stall alert — override per job via "
+        f"`stall_minutes` ({MIN_STALL_MINUTES}-{MAX_STALL_MINUTES} min, or env ZTC_WF_STALL_MIN) or live via "
+        "`set_stall` — where you decide wait/set_stall/nudge/cancel), and "
         "'gemini-4-neon-high' for small mechanical edits. "
         f"Concurrency cap: at most {cfg.max_concurrent_jobs} Gemini job(s) at once (hard cap {MAX_CONCURRENT_CAP}); extra jobs queue "
         "for a slot. If you need more parallel work, use your own subagents instead of queueing more Gemini jobs. "
@@ -44,9 +52,11 @@ def build_instructions(cfg: WorkfusionConfig) -> str:
         "(3) on exit code 4 (event='stall_alert'), agy is NOT stopped automatically — read alert.diagnostics "
         "(active tool/command/seconds, local Windows Job processes & CPU/IO deltas, agy_cli.log tail, remote "
         "ssh/scp host and command). If the active command runs on a remote server, inspect that server yourself "
-        "(process, log, or queue job) before deciding. Then apply wait / nudge / cancel using one of the returned "
-        "decide_with commands (or wf_supervise_task), and re-run then_wait (which includes --seen-alert <id>) in "
-        "the background. An unattended backstop (ZTC_WF_UNATTENDED_MIN, default 120 min, 0 = off) nudges only if "
+        "(process, log, or queue job) before deciding. Then apply wait / set_stall / nudge / cancel using one of the returned "
+        "decide_with commands (or wf_supervise_task; `set_stall` also works anytime on a queued/running job without "
+        "an open alert and closes an open alert when the new threshold is not yet exceeded), and re-run then_wait "
+        "(which includes --seen-alert <id>) in the background. An unattended backstop (ZTC_WF_UNATTENDED_MIN, "
+        "default 120 min, effective per job = max(unattended, 2 * stall_minutes), 0 = off) nudges only if "
         "an alert stays open with no decision AND non-agy child processes used < 1 CPU-second in the last 30 min "
         "(2 backstop nudges with no progress -> STALLED; never acts while a child process is working); "
         "(4) to continue the same line of work, submit again with the same "
@@ -112,11 +122,13 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
         fuse_review_focus: Optional[str] = None,
         write_scope: Optional[list[str]] = None,
         allow_scope_overlap: bool = False,
+        stall_minutes: Optional[float] = None,
     ) -> str:
         """Start an engineering job on Gemini 4 Neon (Antigravity CLI). Returns at once with job_id and wait_command.
 
-        There is no wall-clock time limit. After no progress for the stall limit (default 10 minutes; active MCP
-        calls get their timeoutSeconds + 120 s), the runner raises an OPEN stall alert with zero-token diagnostics
+        There is no wall-clock time limit. After no progress for the stall limit (default 30 minutes, overridable
+        per job via `stall_minutes` in 3-720 min or live via `wf_supervise_task(action="set_stall")`; active MCP
+        calls get their timeoutSeconds + 120 s on top), the runner raises an OPEN stall alert with zero-token diagnostics
         instead of stopping agy automatically (`wait` returns exit code 4; decide via `wf_supervise_task` or
         `ztc-wf supervise`). At most 3 Gemini jobs run concurrently (extra jobs queue for a slot; use your own
         subagents for more parallel work).
@@ -128,7 +140,7 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
                 (except the workspace GEMINI.md and, with session_key, its own earlier turns).
             workspace_dir: Local working directory (agy cwd). Default: ZTC_WF_DEFAULT_WORKSPACE.
             model: 'gemini-4-neon-xhigh' for any non-trivial engineering task (may run for hours; there is no time
-                limit, only the 10-minute stall alert), 'gemini-4-neon-high' for small mechanical edits.
+                limit, only the 30-minute stall alert by default), 'gemini-4-neon-high' for small mechanical edits.
             session_key: Workstream name (e.g. "exp-a"). Same key = the agent resumes its previous conversation;
                 turns of one key run one at a time.
             read_only: True for inspection only. Enforced by the brief (prompt rule), not by a sandbox.
@@ -143,13 +155,18 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
                 (across all workspaces) overlaps unless `allow_scope_overlap=True`. Read-only jobs always have an
                 empty scope; write jobs without `write_scope` receive a warning.
             allow_scope_overlap: Set True to override refusal when `write_scope` overlaps an active job.
+            stall_minutes: Optional per-job stall alert threshold in minutes. Omit (None) for ZTC_WF_STALL_MIN
+                (default 30). Clamped to 3-720 (with a warning if clamped); stored in spec/status and shown in
+                poll/list/digest. Active MCP call grace (timeoutSeconds + 120 s) still applies on top, and the
+                unattended backstop uses max(unattended, 2 * stall_minutes) per job (0 = off).
         """
         try:
             res = await manager.submit_task(
                 task_title=task_title, task_spec=task_spec, workspace_dir=workspace_dir, model=model,
                 session_key=session_key, read_only=read_only, ssh_hosts=ssh_hosts,
                 fuse_review=fuse_review, fuse_review_focus=fuse_review_focus,
-                write_scope=write_scope, allow_scope_overlap=allow_scope_overlap)
+                write_scope=write_scope, allow_scope_overlap=allow_scope_overlap,
+                stall_minutes=stall_minutes)
             return _dump(res)
         except (ValueError, OSError) as exc:
             return _dump({"error": str(exc)})
@@ -181,17 +198,22 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
     @mcp.tool()
     async def wf_supervise_task(
         job_id: str,
-        action: Literal["wait", "nudge", "cancel"],
+        action: Literal["wait", "set_stall", "nudge", "cancel"],
         minutes: float = 30,
         note: Optional[str] = None,
         message: Optional[str] = None,
         alert_id: Optional[int] = None,
     ) -> str:
-        """Apply a supervisor decision to an active job (typically after `wait` exits with code 4 on a stall alert).
+        """Apply a supervisor decision to an active job (after `wait` exits with code 4 on a stall alert, or
+        anytime while queued/running for `set_stall` / `cancel`).
 
         Writes a uniquely numbered decision to `<job_dir>/supervisor.json` (applied once by the runner):
         - `wait`: acknowledge the alert and keep agy running untouched for `minutes` (re-alerts with a new id if
           still no progress when the window expires; any progress clears the alert).
+        - `set_stall`: change the job's stall threshold to `minutes` (clamped to 3-720) from then on. Does NOT
+          require an open alert; records `stall_minutes` and `stall_minutes_changed_at` in `status.json` and logs
+          the change in `runner.log`. If an alert is currently `open` and the new threshold is not yet exceeded,
+          acknowledges/closes it automatically.
         - `nudge`: stop the agy process tree and resume the same conversation with a continuation prompt quoting
           `message` when provided (counts toward `resumes`).
         - `cancel`: cancel the job (same effect as `wf_cancel_task`).
@@ -200,11 +222,13 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
 
         Args:
             job_id: Active job id.
-            action: 'wait', 'nudge', or 'cancel'.
+            action: 'wait', 'set_stall', 'nudge', or 'cancel'.
             minutes: For action='wait', minutes to suppress re-alerting (0 < minutes <= 1440, default 30).
+                For action='set_stall', new stall threshold in minutes (clamped to 3-720, default 30).
             note: Optional short rationale logged in `status.json` `supervisor_log`.
             message: Optional instruction appended to the worker's continuation prompt on `nudge`.
-            alert_id: Optional stall alert id this decision responds to (guards against acting on a cleared alert).
+            alert_id: Optional stall alert id this decision responds to (guards against acting on a cleared alert;
+                unused for `set_stall` and `cancel`).
         """
         _, payload = await manager.supervise_task(
             job_id=job_id, action=action, minutes=minutes, note=note, message=message,

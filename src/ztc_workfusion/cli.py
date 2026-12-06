@@ -1,7 +1,7 @@
 """Command line for the coordinator's shell (no MCP round-trips needed).
 
   python -m ztc_workfusion.cli wait      <job_id> [--timeout-min 720] [--seen-alert 0]  # blocks; prints result or alert
-  python -m ztc_workfusion.cli supervise <job_id> --action wait|nudge|cancel [--minutes 30] [--note TEXT] [--message TEXT]
+  python -m ztc_workfusion.cli supervise <job_id> --action wait|set_stall|nudge|cancel [--minutes 30] [--note TEXT] [--message TEXT]
   python -m ztc_workfusion.cli status    <job_id>
   python -m ztc_workfusion.cli list      [--limit 10] [--active]
   python -m ztc_workfusion.cli cancel    <job_id> [--reason TEXT]
@@ -57,7 +57,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_wait.add_argument("--seen-alert", type=int, default=0)
     p_supervise = sub.add_parser("supervise")
     p_supervise.add_argument("job_id")
-    p_supervise.add_argument("--action", required=True, choices=("wait", "nudge", "cancel"))
+    p_supervise.add_argument("--action", required=True, choices=("wait", "set_stall", "nudge", "cancel"))
     p_supervise.add_argument("--minutes", type=float, default=30.0)
     p_supervise.add_argument("--note", default=None)
     p_supervise.add_argument("--message", default=None)

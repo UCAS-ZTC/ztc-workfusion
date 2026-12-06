@@ -17,7 +17,8 @@ from typing import Any, Optional
 
 from . import claude_origin
 from .agy_runner import build_prompt_document, normalize_fuse_mode, probe_agy_version
-from .config import FUSE_MIN_TIMEOUT_S, LOCAL_ENV_STATE, PACKAGE_ROOT, WorkfusionConfig, read_mcp_timeout
+from .config import (FUSE_MIN_TIMEOUT_S, LOCAL_ENV_STATE, MAX_STALL_MINUTES, MIN_STALL_MINUTES,
+                     PACKAGE_ROOT, WorkfusionConfig, clamp_stall_minutes, read_mcp_timeout)
 from .diagnostics import DEFAULT_DIAG_MAX_BYTES, bound_diagnostics
 from .digest import (ALL_SCOPE_KEY, DEFAULT_DIGEST_MAX_BYTES, build_active_item,
                      build_finished_item, is_job_seen, mark_digest_seen, read_digest_seen,
@@ -207,6 +208,7 @@ class JobManager:
         a_flag = f" --alert {int(alert_id)}" if alert_id is not None and alert_id > 0 else ""
         return [
             f"{prefix} supervise {job_id} --action wait{a_flag} --minutes 30 --note '<reason>' --state-dir \"{sd}\"",
+            f"{prefix} supervise {job_id} --action set_stall --minutes 60 --note '<reason>' --state-dir \"{sd}\"",
             f"{prefix} supervise {job_id} --action nudge{a_flag} --message '<hint>' --note '<reason>' --state-dir \"{sd}\"",
             f"{prefix} supervise {job_id} --action cancel --note '<reason>' --state-dir \"{sd}\"",
         ]
@@ -250,6 +252,9 @@ class JobManager:
             "decide_with": decide_with,
             "then_wait": then_wait,
         }
+        raw_sm = st.get("stall_minutes")
+        if isinstance(raw_sm, (int, float)) and not isinstance(raw_sm, bool) and math.isfinite(float(raw_sm)):
+            payload["alert"]["stall_minutes"] = float(raw_sm)
         budget = self.config.max_return_bytes
         diag_budget = budget - utf8_size(payload) - 32
         if diag_budget >= 64 and raw_diag:
@@ -342,6 +347,7 @@ class JobManager:
         fuse_review_focus: Optional[str] = None,
         write_scope: Optional[list[str]] = None,
         allow_scope_overlap: bool = False,
+        stall_minutes: Optional[float] = None,
     ) -> dict[str, Any]:
         if not (task_title or "").strip() or not (task_spec or "").strip():
             raise ValueError("task_title and task_spec must be non-empty.")
@@ -350,6 +356,20 @@ class JobManager:
         hosts = self.config.validate_ssh_hosts(ssh_hosts)
         ws = self._resolve_workspace(workspace_dir)
         key = session_key.strip() if session_key and session_key.strip() else None
+        stall_clamp_warn: Optional[str] = None
+        if stall_minutes is not None:
+            job_stall_minutes = clamp_stall_minutes(stall_minutes)
+            raw_sm = float(stall_minutes)
+            if raw_sm < float(MIN_STALL_MINUTES) or raw_sm > float(MAX_STALL_MINUTES):
+                stall_clamp_warn = (
+                    f"stall_minutes={raw_sm:g} clamped to {job_stall_minutes:g} "
+                    f"(allowed range: {MIN_STALL_MINUTES}-{MAX_STALL_MINUTES} min)."
+                )
+            job_stall_seconds = round(job_stall_minutes * 60.0, 3)
+        else:
+            job_stall_seconds = float(self.config.stall_seconds)
+            raw_m = job_stall_seconds / 60.0
+            job_stall_minutes = round(raw_m, 2) if raw_m >= 1.0 else round(raw_m, 4)
         norm_scope = normalize_write_scope(
             write_scope,
             read_only=bool(read_only),
@@ -400,20 +420,23 @@ class JobManager:
                 )
                 created_ns = time.time_ns()
                 now = round(created_ns / 1e9, 2)
+                rt_dict = self._runtime()
+                rt_dict["stall_seconds"] = job_stall_seconds
                 jspec: dict[str, Any] = {
                     "job_id": jid, "task_title": task_title.strip(), "model": chosen_model,
                     "workspace_dir": str(ws), "session_key": key, "read_only": bool(read_only),
                     "ssh_hosts": list(hosts), "fuse_review": fuse_mode,
                     "fuse_review_focus": fuse_review_focus, "created_at": now,
                     "created_ns": created_ns, "claude_session": claude_session,
-                    "write_scope": norm_scope,
-                    "runtime": self._runtime(),
+                    "write_scope": norm_scope, "stall_minutes": job_stall_minutes,
+                    "runtime": rt_dict,
                 }
                 atomic_write_json(jfiles.spec, jspec)
                 st_init: dict[str, Any] = {
                     "job_id": jid, "status": JobStatus.QUEUED.value, "title": jspec["task_title"],
                     "model": chosen_model, "session_key": key, "read_only": bool(read_only),
                     "created_at": now, "resumes": 0, "claude_session": claude_session,
+                    "stall_minutes": job_stall_minutes,
                     "job_dir": str(jfiles.dir),
                 }
                 if norm_scope is not None:
@@ -432,6 +455,8 @@ class JobManager:
         detached = self._spawn_runner(files.dir)
 
         warnings: list[str] = []
+        if stall_clamp_warn:
+            warnings.append(stall_clamp_warn)
         if not read_only and norm_scope is None:
             warnings.append(
                 "No write_scope declared for this write job; concurrent overlap checks and scope verification are skipped."
@@ -466,6 +491,7 @@ class JobManager:
             "read_only": bool(read_only),
             "ssh_hosts": list(hosts),
             "session_key": key,
+            "stall_minutes": job_stall_minutes,
             "resumes_previous_turn": bool(key) and (self.sessions.get_conversation_id(key) is not None
                                                     or pending_predecessor(entry) is not None),
             "job_dir": str(files.dir),
@@ -512,6 +538,10 @@ class JobManager:
             ws_scope = self._write_scope_for(job_id, st)
             if ws_scope is not None:
                 full["write_scope"] = ws_scope
+            if "stall_minutes" not in full and st.get("stall_minutes") is not None:
+                full["stall_minutes"] = st["stall_minutes"]
+            if "stall_minutes_changed_at" not in full and st.get("stall_minutes_changed_at") is not None:
+                full["stall_minutes_changed_at"] = st["stall_minutes_changed_at"]
             cs = self._claude_session_for(job_id, st)
             if cs is not None:
                 full["claude_session"] = cs
@@ -527,6 +557,8 @@ class JobManager:
             "claude_session": self._claude_session_for(job_id, st),
             "elapsed_seconds": round(time.time() - float(st.get("started_at") or st.get("created_at") or time.time()), 1),
             "last_progress_at": st.get("last_progress_at"),
+            "stall_minutes": st.get("stall_minutes"),
+            "stall_minutes_changed_at": st.get("stall_minutes_changed_at"),
             "resumes": st.get("resumes"),
             "last_stall": st.get("last_stall"),
             "waiting_for": st.get("waiting_for"),
@@ -602,14 +634,15 @@ class JobManager:
         by: str = "coordinator",
         alert_id: Optional[int] = None,
     ) -> tuple[bool, dict[str, Any]]:
-        """Append a supervisor decision (`wait` / `nudge` / `cancel`) for an active job. Returns (ok, payload)."""
+        """Append a supervisor decision (`wait` / `set_stall` / `nudge` / `cancel`) for an active job. Returns (ok, payload)."""
         act = (action or "").strip().lower()
         if act not in SUPERVISOR_ACTIONS:
             return False, {
                 "job_id": job_id,
-                "error": f"Invalid action {action!r}; expected one of: wait, nudge, cancel.",
+                "error": f"Invalid action {action!r}; expected one of: wait, set_stall, nudge, cancel.",
             }
         wait_minutes: Optional[float] = None
+        clamp_warning: Optional[str] = None
         if act == "wait":
             if isinstance(minutes, bool):
                 return False, {"job_id": job_id, "error": "minutes must be a positive number (<= 1440)."}
@@ -622,6 +655,27 @@ class JobManager:
                     "job_id": job_id,
                     "error": f"minutes must be finite and in (0, 1440], got {minutes!r}.",
                 }
+        elif act == "set_stall":
+            if isinstance(minutes, bool):
+                return False, {
+                    "job_id": job_id,
+                    "error": f"minutes must be a positive number ({MIN_STALL_MINUTES}-{MAX_STALL_MINUTES}).",
+                }
+            try:
+                raw_sm = float(minutes)
+            except (TypeError, ValueError):
+                return False, {"job_id": job_id, "error": f"Invalid minutes value: {minutes!r}."}
+            if not math.isfinite(raw_sm) or raw_sm <= 0:
+                return False, {
+                    "job_id": job_id,
+                    "error": f"minutes must be finite and positive ({MIN_STALL_MINUTES}-{MAX_STALL_MINUTES}), got {minutes!r}.",
+                }
+            wait_minutes = clamp_stall_minutes(raw_sm)
+            if raw_sm < float(MIN_STALL_MINUTES) or raw_sm > float(MAX_STALL_MINUTES):
+                clamp_warning = (
+                    f"minutes={raw_sm:g} clamped to {wait_minutes:g} "
+                    f"(allowed range: {MIN_STALL_MINUTES}-{MAX_STALL_MINUTES} min)."
+                )
         explicit_alert: Optional[int] = None
         if alert_id is not None:
             if isinstance(alert_id, bool):
@@ -657,7 +711,7 @@ class JobManager:
         cur_alert_id = cur_alert.get("id") if (cur_alert and isinstance(cur_alert.get("id"), int)
                                                and not isinstance(cur_alert.get("id"), bool)) else None
         target_alert_id: Optional[int] = None
-        warning: Optional[str] = None
+        warning: Optional[str] = clamp_warning
         if act in ("wait", "nudge"):
             if explicit_alert is not None:
                 target_alert_id = explicit_alert
@@ -778,6 +832,8 @@ class JobManager:
                 "minutes": round((end - start) / 60, 1) if start else None,
                 "tool_calls": st.get("tool_calls", 0),
             }
+            if st.get("stall_minutes") is not None:
+                row["stall_minutes"] = st["stall_minutes"]
             ws_scope = self._write_scope_for(jid, st)
             if ws_scope is not None:
                 row["write_scope"] = ws_scope
@@ -1161,6 +1217,7 @@ class JobManager:
             "state_dir": str(self.config.state_dir),
             "max_concurrent_jobs": self.config.max_concurrent_jobs,
             "stall_seconds": self.config.stall_seconds,
+            "stall_minutes": round(self.config.stall_seconds / 60.0, 2) if self.config.stall_seconds >= 60.0 else round(self.config.stall_seconds / 60.0, 4),
             "unattended_seconds": self.config.unattended_seconds,
         }
         ws = self.config.default_workspace
