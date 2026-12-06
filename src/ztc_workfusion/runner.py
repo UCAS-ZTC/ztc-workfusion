@@ -32,12 +32,12 @@ from . import claude_origin
 from .agy_runner import (StreamTracker, build_agy_command, build_clean_worker_env,
                          build_stall_resume_prompt, classify_failure, extract_report,
                          probe_agy_version)
-from .config import (AGY_DEFAULT_MCP_TIMEOUT_S, BACKSTOP_CPU_THRESHOLD_S, BACKSTOP_CPU_WINDOW_S,
-                     BACKSTOP_MAX_NUDGES, DEFAULT_AGY_MCP_CONFIG, DEFAULT_STALL_SECONDS,
-                     DEFAULT_UNATTENDED_SECONDS, MAX_CONCURRENT_CAP, MAX_STALL_MINUTES,
-                     MCP_STALL_GRACE_S, allowed_slot_indices, effective_reserved_slots,
-                     effective_unattended_seconds, mcp_timeout_from_servers,
-                     normalize_priority_safe, read_mcp_servers)
+from .config import (AGY_DEFAULT_MCP_TIMEOUT_S, ALLOWED_MODELS, BACKSTOP_CPU_THRESHOLD_S,
+                     BACKSTOP_CPU_WINDOW_S, BACKSTOP_MAX_NUDGES, DEFAULT_AGY_MCP_CONFIG,
+                     DEFAULT_STALL_SECONDS, DEFAULT_UNATTENDED_SECONDS, MAX_CONCURRENT_CAP,
+                     MAX_STALL_MINUTES, MCP_STALL_GRACE_S, allowed_slot_indices,
+                     effective_reserved_slots, effective_unattended_seconds,
+                     mcp_timeout_from_servers, normalize_priority_safe, read_mcp_servers)
 from .diagnostics import ProcessActivityTracker, collect_diagnostics
 from .fsutil import FileLock, atomic_write_json, read_json
 from .jobstore import (SUCCEEDED_REPORT_OUTCOMES, SUPERVISOR_ACTIONS, JobFiles, JobStore,
@@ -77,6 +77,14 @@ _PARK_MAX_ERROR_WINDOW_S: float = 300.0
 _CONV_LOST_RE = re.compile(
     r"conversation\s+(?:not\s+found|missing|expired|does\s+not\s+exist)|"
     r"(?:unknown|invalid|no\s+such)\s+conversation",
+    re.IGNORECASE,
+)
+_MODEL_SWITCH_ERR_RE = re.compile(
+    r"(?:cannot|can't|unable\s+to|unsupported|not\s+allowed|refus\w*|disallowed).{0,50}"
+    r"(?:switch|chang\w*|overrid\w*|different).{0,25}model"
+    r"|model.{0,40}(?:cannot\s+be\s+changed|must\s+match|incompatible\s+with|locked\s+to|fixed\s+for).{0,40}"
+    r"(?:conversation|session|resume)"
+    r"|(?:cannot|unable\s+to)\s+resume.{0,40}different\s+model",
     re.IGNORECASE,
 )
 
@@ -634,6 +642,8 @@ def _commit_cancelled_park_without_run(
             extra["park_count"] = int(pstate["park_count"])
         if pstate.get("park_resumes"):
             extra["park_resumes"] = int(pstate["park_resumes"])
+        if isinstance(pstate.get("park_resume_models"), list) and pstate["park_resume_models"]:
+            extra["park_resume_models"] = [dict(x) for x in pstate["park_resume_models"] if isinstance(x, dict)]
         total_ps = float(pstate.get("parked_seconds_total") or 0.0)
         raw_since = pstate.get("since")
         if isinstance(raw_since, (int, float)) and not isinstance(raw_since, bool) and math.isfinite(float(raw_since)):
@@ -1017,6 +1027,7 @@ def _run_attempt(
     park_count: int = 0,
     park_resumes: int = 0,
     parked_seconds_total: float = 0.0,
+    active_model: Optional[str] = None,
 ) -> tuple[dict[str, Any], Optional[int], Optional[str]]:
     """Run one agy process invocation inside its own Windows Job object with stall alerting,
     supervisor decision polling, and optional unattended backstop.
@@ -1099,6 +1110,8 @@ def _run_attempt(
                 start_fields["park_resumes"] = park_resumes
             if parked_seconds_total > 0:
                 start_fields["parked_seconds_total"] = round(parked_seconds_total, 1)
+            if active_model:
+                start_fields["current_model"] = active_model
             if sup_state.get("stall_minutes_changed_at") is not None:
                 start_fields["stall_minutes_changed_at"] = sup_state["stall_minutes_changed_at"]
             if sup_state["stall_alert"] is not None:
@@ -2531,6 +2544,24 @@ def _execute(
     raw_policy = spec.get("park_policy")
     park_policy = str(raw_policy).strip().lower() if isinstance(raw_policy, str) and raw_policy.strip() else "off"
 
+    raw_allowed = rt.get("allowed_models")
+    allowed_model_set = (
+        {str(m).strip() for m in raw_allowed if isinstance(m, str) and m.strip()}
+        if isinstance(raw_allowed, list) and raw_allowed
+        else set(ALLOWED_MODELS)
+    )
+    raw_prm = spec.get("park_resume_model")
+    configured_park_resume_model: Optional[str] = None
+    if isinstance(raw_prm, str) and raw_prm.strip():
+        cand_prm = raw_prm.strip()
+        if cand_prm in allowed_model_set:
+            configured_park_resume_model = cand_prm
+        else:
+            _append_runner_log(
+                files,
+                f"ignoring unsupported park_resume_model={cand_prm!r} in spec.json; keeping {spec['model']!r}",
+            )
+
     tracker = StreamTracker(
         int(rt["max_tool_calls"]),
         int(rt["max_consecutive_failures"]),
@@ -2552,6 +2583,11 @@ def _execute(
         park_count = int(pending_park.get("park_count") or 0)
         park_resumes = int(pending_park.get("park_resumes") or 0)
         parked_seconds_total = float(pending_park.get("parked_seconds_total") or 0.0)
+        raw_prms = pending_park.get("park_resume_models")
+        park_resume_models: list[dict[str, Any]] = (
+            [dict(x) for x in raw_prms if isinstance(x, dict)] if isinstance(raw_prms, list) else []
+        )
+        model_switch_disabled = bool(pending_park.get("model_switch_disabled"))
     else:
         initial_resume_id = sessions.get_conversation_id(spec.get("session_key"))
         expected_conv = initial_resume_id
@@ -2562,6 +2598,11 @@ def _execute(
         park_count = 0
         park_resumes = 0
         parked_seconds_total = 0.0
+        park_resume_models = []
+        model_switch_disabled = False
+
+    pending_park_resume_record = False
+    last_fallback_reason: Optional[str] = None
 
     prompt_override: Optional[str] = None
     stop: dict[str, Any] = {"kind": None, "reason": None, "nudge": None}
@@ -2580,7 +2621,7 @@ def _execute(
         Returns True to proceed to the resumed `_run_attempt`, or False to break to terminal commit/exit.
         """
         nonlocal park_resumes, parked_seconds_total, prompt_override, stop, last_park_context
-        nonlocal park_abort_error, externally_terminated
+        nonlocal park_abort_error, externally_terminated, pending_park_resume_record, last_fallback_reason
 
         outcome_kind, detail = _poll_while_parked(
             spec=spec,
@@ -2710,10 +2751,17 @@ def _execute(
             "resume_prompt": str(pstate["resume_prompt"])[:1000],
             "summary": str(pstate.get("summary") or "")[:240],
         }
+        pending_park_resume_record = True
+        last_fallback_reason = None
+        next_resume_model = (
+            configured_park_resume_model
+            if (configured_park_resume_model and not model_switch_disabled)
+            else spec["model"]
+        )
         _append_runner_log(
             files,
             f"resuming conversation={tracker.conversation_id} from park #{park_count} "
-            f"(park_resume #{park_resumes}, reason={wake_reason}, brief={resume_file.name})",
+            f"(park_resume #{park_resumes}, reason={wake_reason}, model={next_resume_model}, brief={resume_file.name})",
         )
         # Commit point for at-most-once resume: MUST verify park_state.json is cleared BEFORE writing RUNNING / spawning agy.
         if not _remove_park_state(files):
@@ -2732,6 +2780,7 @@ def _execute(
             park_count=park_count,
             park_resumes=park_resumes,
             parked_seconds_total=parked_seconds_total,
+            current_model=next_resume_model,
             active_tool=None,
             waiting_for=f"starting resumed agy after park #{park_count} ({wake_reason})",
             supervisor_log=list(sup_state["supervisor_log"]) if sup_state["supervisor_log"] else [],
@@ -2750,10 +2799,17 @@ def _execute(
                 break
 
         conv_to_resume = tracker.conversation_id or initial_resume_id
+        attempt_model = (
+            configured_park_resume_model
+            if (park_resumes > 0 and configured_park_resume_model and not model_switch_disabled)
+            else spec["model"]
+        )
+        pre_attempt_tool_calls = tracker.tool_calls
+        pre_attempt_step_err_n = len(tracker.step_errors)
         cmd = build_agy_command(
             agy_argv=agy_argv,
             prompt_file=files.prompt,
-            model=spec["model"],
+            model=attempt_model,
             workspace_dir=workspace,
             job_dir=files.dir,
             schema_path=Path(rt["schema_path"]) if rt.get("schema_path") else None,
@@ -2782,6 +2838,7 @@ def _execute(
             park_count=park_count,
             park_resumes=park_resumes,
             parked_seconds_total=parked_seconds_total,
+            active_model=attempt_model,
         )
         if sw.externally_terminated:
             externally_terminated = True
@@ -2791,6 +2848,78 @@ def _execute(
 
         res_status = str((tracker.result or {}).get("status", "")).upper()
         stop_kind = stop.get("kind")
+
+        # If agy explicitly refuses switching models when resuming a parked conversation (and ran no tools),
+        # fall back to the job's original model and disable further switches for this job.
+        if (
+            park_resumes > 0
+            and attempt_model != spec["model"]
+            and res_status != "SUCCESS"
+            and stop_kind is None
+            and tracker.tool_calls == pre_attempt_tool_calls
+        ):
+            _, part_err = _read_stderr_slice(files.stderr, stderr_offset)
+            new_step_errs = " ".join(tracker.step_errors[pre_attempt_step_err_n:])
+            err_blob = " ".join(
+                str(x) for x in ((tracker.result or {}).get("error"), part_err, new_step_errs) if x
+            )
+            if _MODEL_SWITCH_ERR_RE.search(err_blob):
+                model_switch_disabled = True
+                last_fallback_reason = " ".join(err_blob.split())[:240]
+                del tracker.step_errors[pre_attempt_step_err_n:]
+                _append_runner_log(
+                    files,
+                    f"agy rejected model switch to '{attempt_model}' on park_resume #{park_resumes}; "
+                    f"retrying with original model '{spec['model']}' ({last_fallback_reason})",
+                )
+                _safe_sw_update(
+                    sw, force=True, current_model=spec["model"],
+                    waiting_for=f"retrying park resume #{park_resumes} with original model '{spec['model']}'",
+                )
+                continue
+
+        if park_resumes > 0 and pending_park_resume_record:
+            requested_m = configured_park_resume_model or spec["model"]
+            observed_m = tracker.init_model
+            actual_m = observed_m or attempt_model
+            silent_kept = (
+                attempt_model != spec["model"]
+                and observed_m is not None
+                and observed_m != attempt_model
+            )
+            if silent_kept:
+                model_switch_disabled = True
+                _append_runner_log(
+                    files,
+                    f"agy init reported model '{observed_m}' instead of requested '{attempt_model}' "
+                    f"on park_resume #{park_resumes}; keeping original model for subsequent resumes",
+                )
+            rec_m: dict[str, Any] = {
+                "park_resume": park_resumes,
+                "park_count": park_count,
+                "requested_model": requested_m,
+                "actual_model": actual_m,
+                "switched": actual_m != spec["model"],
+            }
+            if last_fallback_reason:
+                rec_m["fallback"] = True
+                rec_m["fallback_reason"] = last_fallback_reason
+            elif silent_kept:
+                rec_m["fallback"] = True
+                rec_m["fallback_reason"] = (
+                    f"agy init reported model '{observed_m}' instead of requested '{attempt_model}'"
+                )
+            elif (
+                model_switch_disabled
+                and configured_park_resume_model
+                and configured_park_resume_model != spec["model"]
+            ):
+                rec_m["fallback"] = True
+                rec_m["fallback_reason"] = "model switch disabled after earlier resume fallback"
+            park_resume_models.append(rec_m)
+            pending_park_resume_record = False
+            last_fallback_reason = None
+            _safe_sw_update(sw, force=True, park_resume_models=list(park_resume_models), current_model=actual_m)
 
         # Check for `outcome: "parked"` on any SUCCESS turn (before treating as terminal or nudge).
         if res_status == "SUCCESS" and stop_kind not in ("breaker", "config"):
@@ -2886,6 +3015,8 @@ def _execute(
                     "park_count": next_park_count,
                     "park_resumes": park_resumes,
                     "parked_seconds_total": parked_seconds_total,
+                    "park_resume_models": list(park_resume_models),
+                    "model_switch_disabled": bool(model_switch_disabled),
                     "resumes": resumes,
                     "last_check": None,
                     "states": {},
@@ -2969,6 +3100,8 @@ def _execute(
                     "parked": _build_status_parked(pstate_obj),
                     "stall_minutes": sup_state["stall_minutes"],
                 }
+                if park_resume_models:
+                    park_status_fields["park_resume_models"] = list(park_resume_models)
                 if sup_state["stall_alert"] is not None:
                     park_status_fields["stall_alert"] = dict(sup_state["stall_alert"])
                 if sup_state["last_stall"] is not None:
@@ -3160,6 +3293,8 @@ def _execute(
         commit_fields["park_count"] = park_count
     if park_resumes > 0:
         commit_fields["park_resumes"] = park_resumes
+    if park_resume_models:
+        commit_fields["park_resume_models"] = list(park_resume_models)
     if parked_seconds_total > 0:
         commit_fields["parked_seconds_total"] = round(parked_seconds_total, 1)
     if park_rejection is not None:
@@ -3421,6 +3556,11 @@ def write_full_result(files: JobFiles, spec: dict[str, Any], status: dict[str, A
         payload["park_count"] = int(status["park_count"])
     if status.get("park_resumes"):
         payload["park_resumes"] = int(status["park_resumes"])
+    prm = spec.get("park_resume_model") or status.get("park_resume_model")
+    if isinstance(prm, str) and prm.strip():
+        payload["park_resume_model"] = prm.strip()
+    if isinstance(status.get("park_resume_models"), list) and status["park_resume_models"]:
+        payload["park_resume_models"] = [dict(x) for x in status["park_resume_models"] if isinstance(x, dict)]
     if status.get("parked_seconds_total"):
         payload["parked_seconds_total"] = round(float(status["parked_seconds_total"]), 1)
     if isinstance(status.get("park_rejection"), dict):

@@ -535,6 +535,7 @@ class JobManager:
         c = self.config
         return {
             "agy_argv": c.agy_argv(),
+            "allowed_models": list(c.allowed_models),
             "schema_path": str(c.schema_path) if c.schema_path else None,
             "settings_path": str(c.agy_settings_path) if c.agy_settings_path else None,
             "sessions_file": str(c.sessions_file),
@@ -602,10 +603,19 @@ class JobManager:
         replace_parked: bool = False,
         brief_template: Optional[str] = None,
         priority: str = DEFAULT_PRIORITY,
+        park_resume_model: Optional[str] = None,
     ) -> dict[str, Any]:
         if not (task_title or "").strip() or not (task_spec or "").strip():
             raise ValueError("task_title and task_spec must be non-empty.")
         chosen_model = self.config.validate_model(model)
+        chosen_park_resume_model: Optional[str] = None
+        if park_resume_model is not None:
+            if isinstance(park_resume_model, bool) or not isinstance(park_resume_model, str) or not park_resume_model.strip():
+                raise ValueError(
+                    f"Unsupported park_resume_model {park_resume_model!r}. ztc-workfusion strictly allows only: "
+                    f"{', '.join(self.config.allowed_models)}."
+                )
+            chosen_park_resume_model = self.config.validate_model(park_resume_model)
         chosen_priority = normalize_priority(priority, default=DEFAULT_PRIORITY)
         fuse_mode = normalize_fuse_mode(fuse_review)
         policy = normalize_park_policy(park_policy, default="auto")
@@ -723,6 +733,7 @@ class JobManager:
                     "created_ns": created_ns, "claude_session": claude_session,
                     "write_scope": norm_scope, "stall_minutes": job_stall_minutes,
                     "park_policy": policy,
+                    "park_resume_model": chosen_park_resume_model,
                     "brief_template": tmpl_name,
                     "runtime": rt_dict,
                 }
@@ -738,6 +749,8 @@ class JobManager:
                 }
                 if tmpl_name is not None:
                     st_init["brief_template"] = tmpl_name
+                if chosen_park_resume_model is not None:
+                    st_init["park_resume_model"] = chosen_park_resume_model
                 if norm_scope is not None:
                     st_init["write_scope"] = list(norm_scope)
                 write_status(jfiles, st_init)
@@ -821,6 +834,8 @@ class JobManager:
             res["replaced_parked_jobs"] = replaced_parked_ids
         if tmpl_name is not None:
             res["brief_template"] = tmpl_name
+        if chosen_park_resume_model is not None:
+            res["park_resume_model"] = chosen_park_resume_model
         if norm_scope is not None:
             res["write_scope"] = list(norm_scope)
         if claude_session is not None:
@@ -900,7 +915,8 @@ class JobManager:
                 full["brief_template"] = st["brief_template"]
             if "priority" not in full:
                 full["priority"] = normalize_priority_safe(st.get("priority"))
-            for pk in ("park_count", "park_resumes", "parked_seconds_total", "park_rejection"):
+            for pk in ("park_count", "park_resumes", "parked_seconds_total", "park_rejection",
+                       "park_resume_model", "park_resume_models"):
                 if pk not in full and st.get(pk) is not None:
                     full[pk] = st[pk]
             cs = self._claude_session_for(job_id, st)
@@ -918,6 +934,9 @@ class JobManager:
             "status": disp_status,
             "title": st.get("title"),
             "model": st.get("model"),
+            "current_model": st.get("current_model") if st.get("current_model") and st.get("current_model") != st.get("model") else None,
+            "park_resume_model": st.get("park_resume_model"),
+            "park_resume_models": st.get("park_resume_models") or None,
             "priority": normalize_priority_safe(st.get("priority")),
             "brief_template": st.get("brief_template"),
             "claude_session": self._claude_session_for(job_id, st),
@@ -1437,6 +1456,8 @@ class JobManager:
                 row["park_count"] = int(st["park_count"])
             if st.get("park_resumes"):
                 row["park_resumes"] = int(st["park_resumes"])
+            if st.get("park_resume_model"):
+                row["park_resume_model"] = st["park_resume_model"]
             if eff_parked:
                 parked_obj = self._parked_dict_for(files, st)
                 crow = compact_parked_row(parked_obj, runner_is_alive=runner_alive(files))

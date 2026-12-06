@@ -150,6 +150,7 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
         replace_parked: bool = False,
         brief_template: Optional[str] = None,
         priority: Literal["normal", "high"] = "normal",
+        park_resume_model: Optional[Literal["gemini-4-neon-high", "gemini-4-neon-xhigh"]] = None,
     ) -> str:
         """Start an engineering job on Gemini 4 Neon (Antigravity CLI). Returns at once with job_id and wait_command.
 
@@ -197,6 +198,11 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
                 Inserts `task_spec` verbatim into the template's `{{TASK}}` slot. Omit (None) for unchanged raw briefs.
             priority: 'normal' (default; uses slots 0..cap-reserved-1) or 'high' (may use any slot, probing
                 reserved slots first). Parked jobs re-acquire a slot using their original priority.
+            park_resume_model: Optional allowed model id to use for turns resumed after a `PARKED` wait
+                (e.g. 'gemini-4-neon-high' for pure post-run readouts). Omit (None) to keep `model`.
+                Each resume's requested and actual model is recorded in `park_resume_models`; if `agy`
+                cannot switch models when resuming a conversation, the runner detects it and falls back
+                to the job's original `model`.
         """
         try:
             res = await manager.submit_task(
@@ -205,7 +211,7 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
                 fuse_review=fuse_review, fuse_review_focus=fuse_review_focus,
                 write_scope=write_scope, allow_scope_overlap=allow_scope_overlap,
                 stall_minutes=stall_minutes, park_policy=park_policy, replace_parked=replace_parked,
-                brief_template=brief_template, priority=priority)
+                brief_template=brief_template, priority=priority, park_resume_model=park_resume_model)
             return _dump(res)
         except (ValueError, OSError) as exc:
             return _dump({"error": str(exc)})

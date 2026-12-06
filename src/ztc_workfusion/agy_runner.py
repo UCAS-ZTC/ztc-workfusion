@@ -519,6 +519,7 @@ class StreamTracker:
         self.last_text = ""
         self.tokens = 0  # model tokens processed so far (input + output + cache reads, summed per response step)
         self.result: Optional[dict[str, Any]] = None
+        self.init_model: Optional[str] = None
         self.permission_mode: Optional[str] = None
         self.config_problem: Optional[str] = None
         self.history: list[str] = []  # every finished tool call (kept in full_result.json)
@@ -540,6 +541,7 @@ class StreamTracker:
         self._active_mcp.clear()
         self.active_tool = None
         self.result = None
+        self.init_model = None
         self.config_problem = None
 
     def to_snapshot(self) -> dict[str, Any]:
@@ -632,6 +634,9 @@ class StreamTracker:
             if ev.get("conversation_id"):
                 self.conversation_id = str(ev["conversation_id"])
             init = ev.get("init") or {}
+            raw_model = init.get("model")
+            if isinstance(raw_model, str) and raw_model.strip():
+                self.init_model = raw_model.strip()
             self.permission_mode = init.get("permission_mode")
             if self.permission_mode and self.permission_mode != "always-proceed":
                 self.config_problem = (f"agy started with permission_mode '{self.permission_mode}'; headless jobs "
