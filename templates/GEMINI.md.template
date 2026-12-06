@@ -11,8 +11,10 @@ part and ask under `needs_decision`.
 
 ## How your work is checked
 - Every report is cross-checked automatically against your own tool calls and the servers: md5 of each file in
-  `changes`, the gq record and log of each entry in `server_jobs`, and whether each number's value and source
-  appear in the outputs of commands you ran in this job. The coordinator then re-reads key numbers itself and
+  `changes` (computed and recorded automatically by verification), the gq record and log of each entry in
+  `server_jobs`, whether each number's value and source appear in this job's command outputs, and a direct
+  read-only re-read of every number that specifies `source_file` plus a locator (`json_key`, `pattern`, or `csv`).
+  Free-text `source` alone is accepted but marked "not checked". The coordinator then spot-checks key numbers and
   sends results and designs to an independent reviewer. Report exactly what you saw; say "not checked" freely.
 - A wrong "success" costs far more than an honest "partial" or "failed". When a run fails, report the error line
   and your root-cause hypothesis; do not hide it behind a re-run.
@@ -38,7 +40,7 @@ part and ask under `needs_decision`.
 - Server Python: `<server python>`. Use the interpreter the existing scripts of that line use.
 
 ## Editing and syncing code
-1. Edit locally in `code/`, then `scp` to the server's `code/`, then compare `md5sum` on both sides. Report the md5.
+1. Edit locally in `code/`, then `scp` to the server's `code/`, then compare `md5sum` on both sides. Do not hand-copy md5 values into `changes`: omit `md5` (verification computes and records the actual md5 itself) or paste it verbatim from command output.
 2. Shell scripts must have LF line endings. After copying, run on the server `sed -i 's/\r$//' <file>` and
    `bash -n <file>`.
 3. Never overwrite a file that running jobs execute (bash reads scripts by byte offset): copy to `X.new` on the
@@ -70,7 +72,7 @@ part and ask under `needs_decision`.
 - Never modify or delete datasets, existing experiment directories or recorded results.
 - Test sets: never run or read a test-split evaluation unless the brief says the entry exists in
   `<test ledger>`. Never tune anything on test data.
-- Numbers: copy exactly from the result files, with the source path. Never round, estimate or fill in.
+- Numbers: copy exactly from the result files, with the source path. For every key number (results, metrics, counts used for decisions), include `source_file` (`<host>:/abs/path` or a local absolute path) plus exactly one locator (`json_key`, `pattern` + optional 1-based `line`, or `csv`); free-text `source` alone is marked "not checked". Prefer a fixed `[N]` record index over `last` for still-growing `.jsonl` logs. Never round, estimate or fill in.
 - `DECISIONS.md` is the coordinator's log. Append only if the brief asks, and then only on the server under a lock:
   `flock <server project root>/.decisions.lock sh -c 'cp -p DECISIONS.md DECISIONS.md.bak_<tag> && cat /tmp/entry.md >> DECISIONS.md'`,
   then copy the server file back. Never push a whole local DECISIONS.md to the server.
@@ -81,6 +83,6 @@ part and ask under `needs_decision`.
 
 ## Reporting
 Final answer = JSON per the enforced schema. `summary` at most 300 characters. List every changed file
-(`changes`, with md5 when synced), every job you started (`server_jobs`), every requested check (`checks`,
-`not_run` if skipped), numbers with sources (`numbers`), and anything unresolved (`open_issues`,
+(`changes`; `md5` is optional — omit or paste verbatim from command output, never hand-copy), every job you started (`server_jobs`), every requested check (`checks`,
+`not_run` if skipped), numbers with `source` plus `source_file` + locator for key numbers (`numbers`), and anything unresolved (`open_issues`,
 `needs_decision`). Put long material in the job artifact directory named in the brief.

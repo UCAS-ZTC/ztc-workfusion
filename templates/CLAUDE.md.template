@@ -9,14 +9,13 @@
 
 ## 不完全相信 Gemini：三层检查
 1. 自动核对：每个回执都带 `verification`。它不信回执，只看这次作业真实跑过的工具调用和服务器上的现状：
-   - 改动文件的 md5；
+   - 改动文件的 md5（`changes[].md5` 可选，核对始终自动计算并记录到 `verification.changes_md5`；仅差 1–3 个十六进制字符且 `mtime` 不晚于任务结束时降级为 `info` 的 `md5_transcription`）；
    - 作业在 gq 里的记录和日志；
-   - 每个数字的数值和出处是否出现在 Gemini 自己读到的输出里；
+   - 每个数字的数值和出处是否出现在 Gemini 自己读到的输出里，以及附带 `source_file` + 定位器（`json_key` / `pattern` / `csv`）的数字直接只读回读源文件的结果（`verification.numbers_on_source`；`wf_digest` 标记：`✓` 已验证 / `✗` 源不符 / `~scale` 百分数-小数偏差 / `?` 不可读 / `–` 未结构化核对）；
    - 实际调用 ztc-fuse 的次数和回执声称的次数是否一致；
    - 是否越权：只读作业里写文件、超出 `write_scope` 写范围租约的改动与写命令、批量 kill、sudo、连接名单外的主机。
-   `verification` 同时给出 `flags_blocking` / `flags_info` 与 `flag_details`（`flags` 中 `blocking` 排在前面；已移动/归档/删除的缺失路径会降级为 `info` 的 `change_moved`）。优先查清 `blocking` 标记再用结果；确认误报时用 `ztc-wf flag-fp <job_id> <code> --note "<原因>"` 登记（`ztc-wf flag-stats` 看误报率）。
-2. 协调人抽查：凡是要进入决定或论文的数字，协调人自己再读一遍出处。用 `wf_audit_task` 看该数字在原始输出里的那一行，
-   或者用一条 ssh 命令读源文件。代码改动看关键 diff。抽查发现一处不对，就把这一轮的全部数字当作未核实。
+   `verification` 同时给出 `flags_blocking` / `flags_info` 与 `flag_details`（`flags` 中 `blocking` 排在前面；源值不符 `number_source_mismatch` 为 `blocking`，`number_scale_mismatch`、`number_source_unreadable`、`md5_transcription` 与已移动/归档/删除的 `change_moved` 为 `info`）。优先查清 `blocking` 标记再用结果；确认误报时用 `ztc-wf flag-fp <job_id> <code> --note "<原因>"` 登记（`ztc-wf flag-stats` 看误报率）。
+2. 协调人抽查：凡是要进入决定或论文的数字，要求 Gemini 在任务书/回执中提供 `source_file` + 定位器以自动回读；对标为 `–`（未结构化核对）、`~scale` 或 `?` 的关键数字，协调人自己再用 `wf_audit_task(reverify=True)` 或 ssh 读一遍源文件。代码改动看关键 diff。抽查发现一处不对，就把这一轮的全部数字当作未核实。
 3. 独立审核：
    - Gemini 写的代码，上 GPU 之前由 Gemini 自己调用 ztc-fuse（Opus 5.5）审核。`fuse_review="auto"` 是默认；
      正式训练、评测、数据处理用 `"required"`。

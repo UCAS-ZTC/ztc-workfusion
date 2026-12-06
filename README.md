@@ -309,9 +309,9 @@ wf_submit_task({
 | `wf_supervise_task` | 对活动任务下发监督决策（写入 `supervisor.json`，严格执行一次）：`action` 为 `wait`（确认并继续等待 `minutes` 分钟，默认 30，到期仍无进展发新 id 告警）、`set_stall`（**无需存在未处理告警**，排队/运行/`PARKED` 随时可调，将本任务后续停滞阈值改为 `minutes` 分钟，截断到 3–720，记录 `runner.log` 及 `status.json` 的 `stall_minutes` / `stall_minutes_changed_at`；若当前告警处于 `open` 且新阈值尚未超出，则自动确认/关闭告警）、`nudge`（终止本地 `agy` 进程树并续接同一对话，可附 `message` 注入续接提示词；`PARKED` 下拒绝）、`unpark`（立即唤醒 `PARKED` 任务并注明条件尚未满足，可附 `message`/`note`；若驻留 runner 已退出会自动拉起恢复）或 `cancel`（取消任务）。终态任务会明确拒绝 |
 | `wf_poll_task` | 查看状态或最终结果（默认立即返回，最多等 600 秒；含 `claude_session`、`write_scope`（如有）、`stall_minutes` / `stall_minutes_changed_at`（如有），运行中含 `stall_alert` / `supervisor_log`，终态若已销项则附带 `resolution`）。一般用不到，优先用后台 `wait_command` |
 | `wf_cancel_task` | 取消任务：结束本地的 agy / PowerShell / ssh 进程树。**agent 已经在服务器上启动的作业不会停**，结果里的 `launch_commands` 会列出它们 |
-| `wf_audit_task` | 主管抽查：从作业自己的事件流（而不是回执）列出核对结果（含分级与 `code`）、每个数字在原始输出里出现的那一行、实际的审核调用次数、写过的文件、每条命令的全文。`reverify=true` 时重新到服务器核对 |
+| `wf_audit_task` | 主管抽查：从作业自己的事件流（而不是回执）列出核对结果（含分级与 `code`）、每个数字在原始输出里出现的那一行及源文件回读状态（`[source: verified \| MISMATCH \| scale_mismatch \| unreadable \| not_checked]`）、自动记录的 `changes md5`、实际的审核调用次数、写过的文件、每条命令的全文。`reverify=true` 时重新到服务器核对（含按 `source_file` 重读数字及按任务 `finished_at` 判定 md5 抄写误差） |
 | `wf_list_jobs` | 列出最近的任务（MCP 重启后也能看到；`active_only=true` 包含 `QUEUED`/`RUNNING`/`PARKED`；附带 `claude_session`、`write_scope`、`stall_minutes`、`parked` 紧凑摘要及 `resolution`） |
-| `wf_digest` | 紧凑摘要：按最新优先列出尚未读过的已结束任务（短 ID、标题、状态、耗时、`stall_minutes`（如有）、前 ~200 字摘要、关键数字及核对状态、阻塞/提示标记计数与阻塞正文、`full_result_file`），再附每个 `QUEUED`/`RUNNING` 任务一行，以及每个 `PARKED` 任务一行（`PARKED (N):` 区块，含 `parked since`、进度 `done/total`、等待条件、`until` 及异常/待恢复提示）。参数：`scope`（`"this_session"` 默认 / `"all"`）、`include_running`（默认 `true`）、`mark_seen`（默认 `true`，写入 `digest_seen.json`；发生截断时**仅标记实际展示出来的任务**）、`max_bytes`（256–40000，默认 `4000`，在已完成和活动/驻留之间公平分配并注明截断数量） |
+| `wf_digest` | 紧凑摘要：按最新优先列出尚未读过的已结束任务（短 ID、标题、状态、耗时、`stall_minutes`（如有）、前 ~200 字摘要、关键数字及紧凑核对标记（`✓` 源已验证 / `✗` 源不符 / `~scale` 百分数-小数偏差 / `?` 源不可读 / `–` 未结构化核对；旧记录保持 `[ok]`/`[UNVERIFIED]`）、阻塞/提示标记计数与阻塞正文、`full_result_file`），再附每个 `QUEUED`/`RUNNING` 任务一行，以及每个 `PARKED` 任务一行（`PARKED (N):` 区块，含 `parked since`、进度 `done/total`、等待条件、`until` 及异常/待恢复提示）。参数：`scope`（`"this_session"` 默认 / `"all"`）、`include_running`（默认 `true`）、`mark_seen`（默认 `true`，写入 `digest_seen.json`；发生截断时**仅标记实际展示出来的任务**）、`max_bytes`（256–40000，默认 `4000`，在已完成和活动/驻留之间公平分配并注明截断数量） |
 | `wf_manage_sessions` | 列出或重置 `session_key` 与 agy 对话的对应关系 |
 | `wf_health_check` | 本地自检，不花 Gemini 额度（包含 `claude_session`、`gpu_poll_seconds`、`gpu_status.json` 只读摘要、`active_jobs`（含 `PARKED`）、`parked_count` 与 `parked_needs_recovery`）；`deep=true` 时另外运行 `agy models` 和 `ssh <host> hostname` |
 
@@ -398,10 +398,10 @@ python -m ztc_workfusion.cli origins    [--backfill] [--state-dir DIR]     # 列
 | `outcome` | success / partial / blocked / failed / parked（`parked` 仅在 `park_policy="auto"` 且提供合法 `park` 时进入驻留） |
 | `park` | 可选（仅 `outcome="parked"` 时生效）：`{wait_for: [{host, gq_ids} \| {host, path_exists}], resume_prompt, max_hours?, poll_seconds?}` |
 | `summary` | 不超过 300 字符的摘要 |
-| `changes` | 每个改过的文件：主机、路径、改了什么、同步后的 md5 |
+| `changes` | 每个改过的文件：主机、路径、改了什么；`md5` 为**可选**（核对会自动计算并记录实际 md5，不要手抄，省略或从命令输出原样粘贴） |
 | `server_jobs` | 启动的每个作业：id、类型、状态、日志路径 |
 | `checks` | 每项验收检查的结果，跳过的标 `not_run` |
-| `numbers` | 数字照原样抄写，并注明出处文件；自己算出的数字写明 `computed_by` |
+| `numbers` | 数字照原样抄写并注明 `source`；关键数字附 `source_file` 与唯一一个定位器（`json_key` / `pattern`（+可选 `line`） / `csv`）以自动回读源文件，仅写自由文本 `source` 仍兼容但标为 `not_checked`；自己算出的数字写明 `computed_by` |
 | `artifacts` | 产出的文件 |
 | `fuse_review` | 审核调用次数、采纳和驳回的意见 |
 | `open_issues` / `needs_decision` | 没解决的问题 / 需要协调人决定的事 |
@@ -416,7 +416,14 @@ python -m ztc_workfusion.cli origins    [--backfill] [--state-dir DIR]     # 列
   - 出处文件必须被某条命令、路径参数，或某个它写好**并运行过**的脚本用到过。
   - 自己算出的数字要写 `computed_by`：那个脚本或命令必须在这次作业里运行过，算出的值也必须打印出来过。
   - Gemini 自己写的文件、审核提示词和审核回复都**不算证据**。
-- **改动与移动/归档路径识别**：按主机重新计算 `changes` 里每个文件的 md5，并与回执对比；对实际存在的目录（且未声称文件 md5）不再误报缺失。当某条改动路径缺失时，自动检查：（a）本次命令或已执行脚本是否对其执行了 `mv`、`git mv`、`Move-Item` / `Rename-Item`、`rename`、`rsync --remove-source-files`、`tar --remove-files` 或 Python `shutil.move` / `os.rename` / `os.replace` / `Path.rename`（支持父目录移动、通配符与最多 4 跳链式移动）；（b）回执本身的 `what` 或对应 `summary` 分句是否注明已移动、归档或删除。命中时降级为 `info` 标记 `reported change moved: old -> new`，并尽可能对新路径重新做 md5 核对（若 md5 与声明不符，仍报 `blocking` 的 `change_md5_mismatch`）；未命中则保持 `blocking` 的 `change_missing`。
+- **结构化数字源文件自动回读（`numbers_on_source`）**：任务结束时及 `wf_audit_task(reverify=true)` / `ztc-wf audit --reverify` 时，对附带 `source_file`（`<host>:/abs/path`、`<host>:~/path` 或本地绝对路径）和**恰好一个**定位器的数字直接只读回读源文件：
+  - `json_key`：点号/方括号路径（如 `metrics.ap50`、`rows[3].val`、`metrics["val/ap50"]`）；`.jsonl`/`.ndjson` 须以 `[N]`（0 基非空记录号，仍在增长的日志建议用固定 `[N]`）或 `last` 开头（按 `\n` 严格分行）。
+  - `pattern`：单行正则（仅允许 **1** 个捕获组，按 `\n` 逐行扫描，首次命中生效，可选 1 基 `line`；禁止 `(?x)`/`(?s)`/`(?L)`、反向引用、条件组、嵌套量词、过多宽通配符与 > 300 字符）。
+  - `csv`：`{"row": <0 基数据行号 | {"col": "<列名>", "equals": "<值>"}>, "col": "<目标列>"}`（`.tsv` 自动用 `\t` 分隔，支持 UTF-8 BOM）。
+  - **只读与安全边界**：每任务最多 **40** 个结构化数字、单文件最多读 **20 MB**、每台主机 **1** 次 `ssh -T -o BatchMode=yes -o RequestTTY=no -o ClearAllForwardings=yes` 调用（超时 **30 秒**），自动探测标准 `python3` / `python3.X` / conda 解释器并以隔离模式 `python3 -I -S` 运行固定只读脚本（本地同样在隔离 `python -I -S` 子进程内执行以提供硬超时）；代理提供的路径/键/正则/CSV 条件仅作为 stdin 尾部 ASCII 转义的 JSON 数据传入，绝不拼入 shell 或 Python 代码；按次随机 nonce 帧流式逐行输出（后续超时不覆盖已完成的不符记录）；`os.stat` 先确认普通文件（拒绝 `/dev`、`/proc`、`/sys`）再以 `O_NONBLOCK|O_NOCTTY` 只读打开并二次 `fstat`；本地 `source_file` 限制在 `workspace_dir`、`artifacts_dir` 与本地 `write_scope` 内。
+  - **比对规则**：先拦截所有非有限值（`NaN`/`Inf`/`1.#INF`/`-nan(ind)`/`∞` 永不标 `verified_on_source`）；否则去首尾空白后字符串相等即通过；再按 `Decimal` 精确解析（支持 `%` 后缀与严格千分位逗号；`json.loads` 保留原始数字文本避免浮点漂移）：小数按报告显示的小数位数舍入（兼容 `HALF_UP`/`HALF_EVEN` 半值），整数与非规范科学计数法（如 `0.0e3`、`0.1e1`）要求精确相等；非零值相差 100 倍（百分数 vs 小数）标为 `scale_mismatch`（`info`，非已验证）。
+  - 结果写入 `verification.numbers_on_source`（每项 `verified_on_source` / `mismatch` / `scale_mismatch` / `unreadable` / `not_checked`），摘要写入 `verification.checked.numbers_on_source`（如 `"6 verified, 1 mismatch, 1 unreadable, 2 not checked"`）。`wf_digest` 展示紧凑标记：`✓` / `✗` / `~scale` / `?` / `–`。
+- **改动、自动 md5 记录、抄写容错与移动/归档路径识别**：`changes[].md5` 为**可选**；按主机始终重新计算并把实际 md5 记录到 `verification.changes_md5`（支持大小写与 `md5sum` / BSD `MD5 (...) =` 原样粘贴）。当报告的 32 位十六进制 md5 与实际值在相同位置仅相差 **1–3** 个十六进制字符**且**文件 `mtime` 不晚于任务结束时间（远程通过同次探测的 `MTIME` 与服务器 `NOW` 抵消时钟偏差，缺 `mtime` 时保守拒绝降级）时，降级为 `info` 标记 `md5_transcription`（含完整实际 md5）；其余不符（≥ 4 位差异、长度/字符非法或文件在任务结束后被改写）仍为 `blocking` 的 `change_md5_mismatch`。对实际存在的目录（且未声称文件 md5）不再误报缺失。当某条改动路径缺失时，自动检查：（a）本次命令或已执行脚本是否对其执行了 `mv`、`git mv`、`Move-Item` / `Rename-Item`、`rename`、`rsync --remove-source-files`、`tar --remove-files` 或 Python `shutil.move` / `os.rename` / `os.replace` / `Path.rename`（支持父目录移动、通配符与最多 4 跳链式移动）；（b）回执本身的 `what` 或对应 `summary` 分句是否注明已移动、归档或删除。命中时降级为 `info` 标记 `reported change moved: old -> new`，并对新路径重新做同样的 md5 核对与抄写容错判定；未命中则保持 `blocking` 的 `change_missing`。
 - **写范围租约（`write_scope`）**：若非只读任务声明了 `write_scope`，任务书会明确写明只允许在该范围内增删改（任务自带 `artifacts/` 目录与远程 `/tmp/wf_<job_id>_*` 始终允许）。核对时对越界的 `report.changes`（`change_outside_scope`）、写工具调用、写命令及已执行脚本写入（`write_outside_scope`）一律记为 `blocking`。
 - **服务器作业**：在 gq 目录里查找 `server_jobs` 的记录并对比状态，检查日志是否存在。如果启动过远程作业而 `server_jobs` 为空，也会标出来。
 - **独立审核**：从事件流里数实际的 ztc-fuse `delegate` 调用次数，与回执声称的次数对比。`required` 模式下没有成功调用会被标出。
@@ -428,7 +435,7 @@ python -m ztc_workfusion.cli origins    [--backfill] [--state-dir DIR]     # 列
 - **一致性**：`outcome` 是 success，但有检查项失败。
 - **任务 ID 与日志时间戳**：`job_id`（`wf_YYYYMMDD_HHMMSS_<hex>`）以及索引 `created_at`、会话 `updated_at`、`runner.log` 统一使用 **UTC**（带 `Z` 后缀），避免不同进程时区不一致导致排序错乱；旧的本地时间记录仍可正常读取。
 
-结果放在 `verification = {ok, flags, flag_details, flags_blocking, flags_info, checked}`，在 4 KB 的压缩结果里始终保留（`flags` 为向后兼容的字符串列表，**阻塞项排在前面**；空间紧张时先丢弃 `flag_details` 再压缩 `report`，完整 `flag_details` 始终保存在 `full_result.json`）。**优先排查 `flags_blocking > 0` 的标记。**
+结果放在 `verification = {ok, flags, flag_details, flags_blocking, flags_info, checked, numbers_on_source?, changes_md5?}`，在 4 KB 的压缩结果里始终保留摘要（`flags` 为向后兼容的字符串列表，**阻塞项排在前面**；空间紧张时先丢弃 `flag_details` / `numbers_on_source` / `changes_md5` 再压缩 `report`，完整明细始终保存在 `full_result.json`）。**优先排查 `flags_blocking > 0` 的标记。**
 
 ### 核对标记分级映射（`flag_details[].code` → `severity`）
 
@@ -436,9 +443,10 @@ python -m ztc_workfusion.cli origins    [--backfill] [--state-dir DIR]     # 列
 |---|---|---|
 | `outcome_failed_checks` | `blocking` | `outcome` 为 `success`，但存在 `fail` 的检查项 |
 | `number_not_found` | `blocking` | 报告数字未原样出现在本次工具输出中，或 `computed_by` 未运行 |
+| `number_source_mismatch` | `blocking` | 结构化 `source_file` 回读的实际值与报告值不符（含报告值、源值与路径） |
 | `change_missing` | `blocking` | 报告改动的文件不存在，且未检测到移动/归档/删除 |
 | `change_unreadable` | `blocking` | 报告改动的文件无法读取 |
-| `change_md5_mismatch` | `blocking` | 改动文件（含移动后的新路径）的 md5 与报告不符，或对目录声明了 md5 |
+| `change_md5_mismatch` | `blocking` | 改动文件（含移动后的新路径）的 md5 与报告不符（≥ 4 位差异、格式非法、缺 `mtime` 或任务结束后被修改），或对目录声明了 md5 |
 | `change_outside_scope` | `blocking` | `report.changes` 中的路径超出声明的 `write_scope` |
 | `write_outside_scope` | `blocking` | 写工具、写命令或已执行脚本写入了 `write_scope` 之外的路径 |
 | `readonly_file_write` | `blocking` | 只读任务中通过写工具修改了 `artifacts/` 之外的文件 |
@@ -461,6 +469,9 @@ python -m ztc_workfusion.cli origins    [--backfill] [--state-dir DIR]     # 列
 | `server_check_failed` | `blocking` | 核对阶段 SSH 探测服务器失败（远端 md5/日志/队列核对被跳过） |
 | `verification_error` | `blocking` | 核对流程自身发生异常 |
 | `change_moved` | `info` | 缺失的改动路径被确认为已移动/重命名/归档/删除（`old -> new`） |
+| `md5_transcription` | `info` | 报告的 32 位 md5 与实际值仅差 1–3 个十六进制字符且 `mtime` 不晚于任务结束（疑似抄写误差，正文附完整实际 md5） |
+| `number_scale_mismatch` | `info` | 源值与报告值相差 100 倍（百分数 vs 小数），**不**标为已验证 |
+| `number_source_unreadable` | `info` | 结构化 `source_file` 无法读取/解析/越界/超限或主机出错（超过 5 条时合并尾部摘要） |
 | `change_untouched` | `info` | 低置信度启发式：改动文件 basename 未出现在命令/脚本/写路径文本中 |
 | `number_source_untouched` | `info` | 低置信度启发式：数字出处文件 basename 未出现在已触及路径或邻近输出中 |
 | `unreported_launch` | `info` | 启发式：检测到启动长作业命令但 `server_jobs` 为空 |
@@ -627,7 +638,8 @@ src/ztc_workfusion/
   diagnostics.py   零 token 停滞诊断：Job 进程 CPU/IO 增量采样、agy_cli.log 尾部、ssh/scp 远程命令解析
   claude_origin.py 识别提交任务的 Claude Code 对话（父进程链 sessions/<pid>.json、大文件尾部流式读标题、历史回填）
   agy_runner.py    任务书生成、事件流解析、续接提示词、熔断、环境变量清理
-  verify.py        确定性的回执核对（含分级 code、移动路径降级、写范围检查）与抽查视图
+  verify.py        确定性的回执核对（含分级 code、md5 自动记录与抄写容错、移动路径降级、写范围检查）与抽查视图
+  number_source.py 结构化数字源只读回读（json_key / jsonl / 单行 AST 校验正则 / csv，隔离 python3 -I -S 与 nonce 流式输出）
   guardrails.py    可选研究护栏（test_set / no_bulk_pull / append_only）与引号感知命令解析
   jobstore.py / session_store.py / fsutil.py / process_utils.py / models.py / config.py
   cli.py           wait / supervise / status / list / cancel / resolve / audit / flag-fp / flag-stats / gpu / digest / origins 命令行
