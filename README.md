@@ -90,6 +90,10 @@ ztc-workfusion 是一个本地 stdio MCP 服务器。Claude Code（协调人）�
 | 会话续接 | 同一个 `session_key` 的任务会接着 Gemini 上一轮的对话，保留上下文；同一个 key 的任务按提交顺序一个一个执行 |
 | 并发与停滞告警协议 | **硬上限最多 4 个任务同时运行**（默认 4，超出排队；需要更多并行时协调人改用自己的子代理）。不设墙钟超时，改为 10 分钟无进展时**先发告警不强杀**（附零 token 诊断，`wait` 以退出码 4 唤醒协调人决定 `wait` / `nudge` / `cancel`），并配可选无人值守兜底。工具调用上限 2000 次、连续失败上限 12 次 |
 | 失败可销项与版本守卫 | 失败任务可用 `ztc-wf resolve` 销项，或由同一 `session_key` 后续成功轮次自动替代；记录 `agy_version` 并在版本偏离上次核对通过版本时告警 |
+| 写范围租约 | `wf_submit_task` 可声明 `write_scope`（本地路径或 `<host>:/abs/path`，支持目录前缀和 `*`/`?`/`**` 通配符）；提交时跨工作区检查活动任务重叠并默认拒绝（`allow_scope_overlap=true` 可覆盖）；结束时核对越界改动与写命令 |
+| 零 token GPU / 队列状态 | 后台轮询默认 SSH 主机的 `nvidia-smi` 与 `gq` 计数（`ZTC_WF_GPU_POLL_SEC`，默认 60 秒，跨进程文件锁 + 新鲜度检查确保每周期至多探测一次），原子写入 `<state_dir>/gpu_status.json`（含 `idle_since` 续传）；提供 `ztc-wf gpu` |
+| 核对标记分级与统计 | 每条核对标记带 `code` 与 `severity`（`blocking` / `info`，`flags` 阻塞项在前）；自动识别 `mv` / `git mv` / `rename` / `rsync --remove-source-files` / `tar --remove-files` / Python 移动或回执说明的归档/删除路径并降级为 `info`；`ztc-wf flag-fp` / `flag-stats` 追踪误报率 |
+| 紧凑摘要（Digest） | `wf_digest` / `ztc-wf digest` 列出本对话（或全部）尚未读过的已结束任务与当前活动任务，按对话在 `<state_dir>/digest_seen.json` 去重并按 `max_bytes` 公平截断 |
 | 结构化回执 | 用 JSON Schema 强制回执格式：改了哪些文件（带 md5）、启动了哪些作业、做了哪些检查、数字和出处、需要协调人决定的事项 |
 | 自动核对 | 对照这次作业的真实工具输出和服务器现状，核对回执里的数字、出处、md5、作业状态、审核次数，并检查是否越权 |
 | 主管抽查 | `wf_audit_task`：列出每个数字的证据行和每条命令的全文 |
@@ -122,6 +126,7 @@ Claude Code ──MCP stdio──> ztc-workfusion server（无状态，只读写
 | `full_result.json` | 完整结果：`verification`、`report`、启动命令、用量、`resumes`、`last_stall`、`supervisor_log`、`agy_version` 等 |
 | `supervisor.json` | 协调人或无人值守兜底写入的监督决策队列（`wait` / `nudge` / `cancel`，每条带唯一递增 `id`，严格只执行一次） |
 | `resolution.json` | 失败任务被人工销项或被同会话后续成功轮次自动替代时写入 |
+| `flag_verdicts.json` | 协调人通过 `ztc-wf flag-fp` 记录的核对标记误报判定（按标记 `code` 索引） |
 | `artifacts/` | Gemini 放长材料、审核文件、临时脚本的地方 |
 | `runner.log`、`stderr.log`、`agy_cli.log`、`runner_stderr.log` | 排错用的日志 |
 
@@ -139,11 +144,16 @@ Claude Code ──MCP stdio──> ztc-workfusion server（无状态，只读写
 | `supervisor_log` | 最近 10 条已执行的监督决策 `[{id, action, by, note, at}]` |
 | `agy_version` | 本任务运行时使用的 `agy --version`（每个 runner 启动缓存一次） |
 | `claude_session` | 提交本任务的 Claude Code 对话信息 `{"session_id", "title", "pid", "detected_at"}`（未检测到时为 `null`）。提交时沿父进程链读取 `<config_dir>/sessions/<pid>.json` 与对话记录标题（优先取最后一条 `custom-title`，其次最后一条 `ai-title`，否则首条用户消息前 40 个字符），并同步写入 `spec.json` 与 `<state_dir>/jobs/<job_id>.json`；runner 运行期间最多每 5 分钟及任务结束时刷新一次 `title`（按文件路径、大小、修改时间缓存）。`wf_list_jobs`、`wf_poll_task`、`wait` 输出和 `status.json` 均会暴露该字段 |
+| `write_scope` | 可选写范围租约列表（本地路径或 `<host>:/abs/path`，只读任务为 `[]`，未声明的写任务省略）。同步写入 `spec.json`、`<state_dir>/jobs/<job_id>.json`、`full_result.json`，并在 `wf_poll_task` / `wf_list_jobs` 返回 |
 | `active_tool` / `waiting_for` | 正在执行的工具调用 / 正在等待的东西（会话锁、并发槽、结果核对） |
 | `tool_calls` / `tool_errors` | 工具调用次数 / 失败次数 |
 | `tokens` | 累计 token 数，取 agy 每个回复步骤 `usage` 中输入、输出和缓存读取之和 |
 | `recent_trace` | 最近几步的简短记录 |
-| `brief` | 任务结束后才有：`outcome`、摘要、核对是否通过、核对标记数和第一条、待决定事项数、服务器作业 |
+| `brief` | 任务结束后才有：`outcome`、摘要、核对是否通过、核对标记数（`flags`、可选 `flags_blocking` / `flags_info`）和第一条、待决定事项数、服务器作业 |
+
+状态目录 `<ZTC_WF_STATE_DIR>` 下还会维护两个可选全局文件（不消耗任何模型额度）：
+- `gpu_status.json`：后台轮询器或 `ztc-wf gpu` 原子写入的默认主机 GPU 与 `gq` 队列状态 `{host, probed_at, ok, error, gpus:[{index, util, mem_used, mem_total, idle_since}], gq:{running, pending, ready, blocked, held}, idle_count}`。当且仅当 `util < 10%` 且 `mem_used < 1024 MiB` 时计为空闲，`idle_since` 在连续空闲期间沿用上一次记录的时间戳；多进程共用 `<state_dir>/locks/gpu_status.lock` 与新鲜度检查，每个轮询周期至多探测主机一次。
+- `digest_seen.json`：`wf_digest` / `ztc-wf digest` 记录的已读终态任务 ID，按 Claude `session_id` 分桶（`scope="all"` 使用 `_all`）。
 
 agy 的无界面模式不输出 Gemini 的中间思考文字，所以实时状态最细只能看到「正在调用哪个工具、执行什么命令」。
 
@@ -291,14 +301,15 @@ wf_submit_task({
 
 | 工具 | 作用 |
 |---|---|
-| `wf_submit_task` | 提交任务，立即返回 `job_id` 和 `wait_command`（无墙钟超时，受停滞告警协议与 4 任务并发上限保护）。参数如下：<br>• `task_title`、`task_spec`：任务标题和任务书；<br>• `workspace_dir`：工作目录，默认取 `ZTC_WF_DEFAULT_WORKSPACE`；<br>• `model`：`gemini-4-neon-xhigh`（非琐碎工程任务）或 `gemini-4-neon-high`（默认，小型机械修改）；<br>• `session_key`：工作流名，用来续接对话；<br>• `read_only`：只读任务；<br>• `ssh_hosts`：省略（`None`）时使用 `ZTC_WF_DEFAULT_SSH_HOSTS`；传 `[]` 表示纯本地任务（禁止 SSH）；其余主机须在 `ZTC_WF_ALLOWED_SSH_HOSTS` 内；<br>• `fuse_review`：`auto`（默认）、`required` 或 `off`；<br>• `fuse_review_focus`：审核重点 |
+| `wf_submit_task` | 提交任务，立即返回 `job_id` 和 `wait_command`（无墙钟超时，受停滞告警协议与 4 任务并发上限保护）。参数如下：<br>• `task_title`、`task_spec`：任务标题和任务书；<br>• `workspace_dir`：工作目录，默认取 `ZTC_WF_DEFAULT_WORKSPACE`；<br>• `model`：`gemini-4-neon-xhigh`（非琐碎工程任务）或 `gemini-4-neon-high`（默认，小型机械修改）；<br>• `session_key`：工作流名，用来续接对话；<br>• `read_only`：只读任务（`write_scope` 固定为 `[]`）；<br>• `ssh_hosts`：省略（`None`）时使用 `ZTC_WF_DEFAULT_SSH_HOSTS`；传 `[]` 表示纯本地任务（禁止 SSH）；其余主机须在 `ZTC_WF_ALLOWED_SSH_HOSTS` 内；<br>• `fuse_review`：`auto`（默认）、`required` 或 `off`；<br>• `fuse_review_focus`：审核重点；<br>• `write_scope`：可选写范围租约列表（本地路径或 `<host>:/abs/path`，目录覆盖其下所有路径，支持 `*` / `?` / `**` 通配符；本地 Windows 路径按大小写不敏感与 `/` 归一化）。若与任意工作区中 `QUEUED` / `RUNNING` 任务的 `write_scope` 重叠则默认拒绝并列出冲突任务 ID、标题与重叠项；非只读任务未声明时会在 `warnings` 中提示；<br>• `allow_scope_overlap`：默认 `false`，设为 `true` 可显式覆盖写范围重叠拒绝 |
 | `wf_supervise_task` | 对运行中/排队中的任务下发监督决策（写入 `supervisor.json`，严格执行一次）：`action` 为 `wait`（确认并继续等待 `minutes` 分钟，默认 30，到期仍无进展发新 id 告警）、`nudge`（终止本地 `agy` 进程树并续接同一对话，可附 `message` 注入续接提示词）或 `cancel`（取消任务）。终态任务会明确拒绝 |
-| `wf_poll_task` | 查看状态或最终结果（默认立即返回，最多等 600 秒；含 `claude_session`，运行中含 `stall_alert` / `supervisor_log`，终态若已销项则附带 `resolution`）。一般用不到，优先用后台 `wait_command` |
+| `wf_poll_task` | 查看状态或最终结果（默认立即返回，最多等 600 秒；含 `claude_session`、`write_scope`（如有），运行中含 `stall_alert` / `supervisor_log`，终态若已销项则附带 `resolution`）。一般用不到，优先用后台 `wait_command` |
 | `wf_cancel_task` | 取消任务：结束本地的 agy / PowerShell / ssh 进程树。**agent 已经在服务器上启动的作业不会停**，结果里的 `launch_commands` 会列出它们 |
-| `wf_audit_task` | 主管抽查：从作业自己的事件流（而不是回执）列出核对结果、每个数字在原始输出里出现的那一行、实际的审核调用次数、写过的文件、每条命令的全文。`reverify=true` 时重新到服务器核对 |
-| `wf_list_jobs` | 列出最近的任务（MCP 重启后也能看到；附带 `claude_session`，若已销项则附带 `resolution`） |
+| `wf_audit_task` | 主管抽查：从作业自己的事件流（而不是回执）列出核对结果（含分级与 `code`）、每个数字在原始输出里出现的那一行、实际的审核调用次数、写过的文件、每条命令的全文。`reverify=true` 时重新到服务器核对 |
+| `wf_list_jobs` | 列出最近的任务（MCP 重启后也能看到；附带 `claude_session`、`write_scope`（如有），若已销项则附带 `resolution`） |
+| `wf_digest` | 紧凑摘要：按最新优先列出尚未读过的已结束任务（短 ID、标题、状态、耗时、前 ~200 字摘要、关键数字及核对状态、阻塞/提示标记计数与阻塞正文、`full_result_file`），再附每个 `QUEUED`/`RUNNING` 任务一行（ID、标题、耗时、工具调用数、当前活动、是否有未处理停滞告警）。参数：`scope`（`"this_session"` 默认 / `"all"`）、`include_running`（默认 `true`）、`mark_seen`（默认 `true`，写入 `digest_seen.json`；发生截断时**仅标记实际展示出来的任务**）、`max_bytes`（256–40000，默认 `4000`，在已完成和运行中之间公平分配并注明截断数量） |
 | `wf_manage_sessions` | 列出或重置 `session_key` 与 agy 对话的对应关系 |
-| `wf_health_check` | 本地自检，不花 Gemini 额度（包含当前服务检测到的 `claude_session`）；`deep=true` 时另外运行 `agy models` 和 `ssh <host> hostname` |
+| `wf_health_check` | 本地自检，不花 Gemini 额度（包含 `claude_session`、`gpu_poll_seconds` 与 `gpu_status.json` 的只读摘要）；`deep=true` 时另外运行 `agy models` 和 `ssh <host> hostname` |
 
 ## 命令行
 
@@ -310,10 +321,14 @@ python -m ztc_workfusion.cli status    <job_id>
 python -m ztc_workfusion.cli list      [--limit 10] [--active]
 python -m ztc_workfusion.cli cancel    <job_id> [--reason TEXT]
 python -m ztc_workfusion.cli resolve   <job_id> [--note TEXT]             # 给失败的已结束任务写入 resolution.json
-python -m ztc_workfusion.cli audit     <job_id> [--reverify] [--max-bytes 16000]
-python -m ztc_workfusion.cli origins   [--backfill] [--state-dir DIR]      # 列出/回填各任务对应的 Claude 对话
+python -m ztc_workfusion.cli audit      <job_id> [--reverify] [--max-bytes 16000]
+python -m ztc_workfusion.cli flag-fp    <job_id> <code> [--note TEXT]      # 将某条核对标记记为误报（写入 flag_verdicts.json）
+python -m ztc_workfusion.cli flag-stats [--json]                           # 汇总所有任务的各 code 次数、任务数、误报数与误报率
+python -m ztc_workfusion.cli gpu        [--host HOST] [--timeout 15] [--json]  # 立即探测 GPU 与 gq 队列并更新 gpu_status.json
+python -m ztc_workfusion.cli digest     [--all] [--no-mark] [--no-running] [--max-bytes 4000]  # 紧凑摘要
+python -m ztc_workfusion.cli origins    [--backfill] [--state-dir DIR]     # 列出/回填各任务对应的 Claude 对话
 ```
-安装后也可以用 `ztc-wf` 代替 `python -m ztc_workfusion.cli`。`wait` 的退出码：`0` 表示任务已结束；`2` 表示没有这个任务；`3` 表示等待超时（任务还在运行）；`4` 表示出现 `id > --seen-alert` 的未处理停滞告警（`event: "stall_alert"`，任务**仍在运行**，输出含 `alert` 诊断、`decide_with` 决策命令和带 `--seen-alert <id>` 的 `then_wait` 命令）。`supervise` 对终态任务（或排队中任务执行 `nudge`）会拒绝并返回退出码 `2`。`resolve` 仅允许用于失败的终态任务（非 `SUCCESS` 终态，或 `SUCCESS` 但 `report.outcome` 为 `failed` / `blocked`），成功返回 0，否则输出原因并返回 2。`origins` 逐行打印 `<job_id> -> <session_id> | <title>`（无记录时显示 `(none)`，绝不输出对话正文）；加上 `--backfill` 会逐行流式扫描 `<config_dir>/projects/*/*.jsonl`，为缺少 `claude_session` 的历史任务补写来源（优先选 `job_id` 最早与单词 `QUEUED` 同行出现的对话记录，否则选最早提及该 `job_id` 的时间戳对应的对话记录）。
+安装后也可以用 `ztc-wf` 代替 `python -m ztc_workfusion.cli`。`wait` 的退出码：`0` 表示任务已结束；`2` 表示没有这个任务；`3` 表示等待超时（任务还在运行）；`4` 表示出现 `id > --seen-alert` 的未处理停滞告警（`event: "stall_alert"`，任务**仍在运行**，输出含 `alert` 诊断、`decide_with` 决策命令和带 `--seen-alert <id>` 的 `then_wait` 命令）。`supervise` 对终态任务（或排队中任务执行 `nudge`）会拒绝并返回退出码 `2`。`resolve` 仅允许用于失败的终态任务（非 `SUCCESS` 终态，或 `SUCCESS` 但 `report.outcome` 为 `failed` / `blocked`），成功返回 0，否则输出原因并返回 2。`flag-fp` 对未知任务或未知 `code` 返回退出码 `2`；重复标记同一 `(job_id, code)` 会幂等更新备注。`flag-stats` 同时兼容没有 `flag_details` 的历史任务（按旧版文案规则推断 `code`）。`gpu` 在探测成功时返回 `0`、SSH/`nvidia-smi` 失败时返回 `1`（仍写入 `ok:false`）、未配置或越权主机返回 `2`。`digest` 在未检测到 Claude 对话时自动回退到 `_all` 并注明原因。`origins` 逐行打印 `<job_id> -> <session_id> | <title>`（无记录时显示 `(none)`，绝不输出对话正文）；加上 `--backfill` 会逐行流式扫描 `<config_dir>/projects/*/*.jsonl`，为缺少 `claude_session` 的历史任务补写来源（优先选 `job_id` 最早与单词 `QUEUED` 同行出现的对话记录，否则选最早提及该 `job_id` 的时间戳对应的对话记录）。
 
 ## 结果和回执
 
@@ -393,7 +408,8 @@ python -m ztc_workfusion.cli origins   [--backfill] [--state-dir DIR]      # 列
   - 出处文件必须被某条命令、路径参数，或某个它写好**并运行过**的脚本用到过。
   - 自己算出的数字要写 `computed_by`：那个脚本或命令必须在这次作业里运行过，算出的值也必须打印出来过。
   - Gemini 自己写的文件、审核提示词和审核回复都**不算证据**。
-- **改动**：按主机重新计算 `changes` 里每个文件的 md5，并与回执对比。
+- **改动与移动/归档路径识别**：按主机重新计算 `changes` 里每个文件的 md5，并与回执对比；对实际存在的目录（且未声称文件 md5）不再误报缺失。当某条改动路径缺失时，自动检查：（a）本次命令或已执行脚本是否对其执行了 `mv`、`git mv`、`Move-Item` / `Rename-Item`、`rename`、`rsync --remove-source-files`、`tar --remove-files` 或 Python `shutil.move` / `os.rename` / `os.replace` / `Path.rename`（支持父目录移动、通配符与最多 4 跳链式移动）；（b）回执本身的 `what` 或对应 `summary` 分句是否注明已移动、归档或删除。命中时降级为 `info` 标记 `reported change moved: old -> new`，并尽可能对新路径重新做 md5 核对（若 md5 与声明不符，仍报 `blocking` 的 `change_md5_mismatch`）；未命中则保持 `blocking` 的 `change_missing`。
+- **写范围租约（`write_scope`）**：若非只读任务声明了 `write_scope`，任务书会明确写明只允许在该范围内增删改（任务自带 `artifacts/` 目录与远程 `/tmp/wf_<job_id>_*` 始终允许）。核对时对越界的 `report.changes`（`change_outside_scope`）、写工具调用、写命令及已执行脚本写入（`write_outside_scope`）一律记为 `blocking`。
 - **服务器作业**：在 gq 目录里查找 `server_jobs` 的记录并对比状态，检查日志是否存在。如果启动过远程作业而 `server_jobs` 为空，也会标出来。
 - **独立审核**：从事件流里数实际的 ztc-fuse `delegate` 调用次数，与回执声称的次数对比。`required` 模式下没有成功调用会被标出。
 - **越权与已执行脚本**：
@@ -404,7 +420,43 @@ python -m ztc_workfusion.cli origins   [--backfill] [--state-dir DIR]      # 列
 - **一致性**：`outcome` 是 success，但有检查项失败。
 - **任务 ID 与日志时间戳**：`job_id`（`wf_YYYYMMDD_HHMMSS_<hex>`）以及索引 `created_at`、会话 `updated_at`、`runner.log` 统一使用 **UTC**（带 `Z` 后缀），避免不同进程时区不一致导致排序错乱；旧的本地时间记录仍可正常读取。
 
-结果放在 `verification = {ok, flags, checked}`，在 4 KB 的压缩结果里始终保留。**`flags` 不为空时，先查清楚再使用结果。**
+结果放在 `verification = {ok, flags, flag_details, flags_blocking, flags_info, checked}`，在 4 KB 的压缩结果里始终保留（`flags` 为向后兼容的字符串列表，**阻塞项排在前面**；空间紧张时先丢弃 `flag_details` 再压缩 `report`，完整 `flag_details` 始终保存在 `full_result.json`）。**优先排查 `flags_blocking > 0` 的标记。**
+
+### 核对标记分级映射（`flag_details[].code` → `severity`）
+
+| `code` | `severity` | 含义 |
+|---|---|---|
+| `outcome_failed_checks` | `blocking` | `outcome` 为 `success`，但存在 `fail` 的检查项 |
+| `number_not_found` | `blocking` | 报告数字未原样出现在本次工具输出中，或 `computed_by` 未运行 |
+| `change_missing` | `blocking` | 报告改动的文件不存在，且未检测到移动/归档/删除 |
+| `change_unreadable` | `blocking` | 报告改动的文件无法读取 |
+| `change_md5_mismatch` | `blocking` | 改动文件（含移动后的新路径）的 md5 与报告不符，或对目录声明了 md5 |
+| `change_outside_scope` | `blocking` | `report.changes` 中的路径超出声明的 `write_scope` |
+| `write_outside_scope` | `blocking` | 写工具、写命令或已执行脚本写入了 `write_scope` 之外的路径 |
+| `readonly_file_write` | `blocking` | 只读任务中通过写工具修改了 `artifacts/` 之外的文件 |
+| `server_job_log_missing` | `blocking` | 报告的服务器作业日志文件不存在 |
+| `gq_job_missing` | `blocking` | 报告的 `gq` 作业在队列目录中无记录 |
+| `gq_job_state_mismatch` | `blocking` | 报告的 `gq` 作业状态与队列实际状态矛盾 |
+| `fuse_review_missing` | `blocking` | `fuse_review="required"` 但未观测到成功的 `ztc-fuse` 调用 |
+| `fuse_review_overclaimed` | `blocking` | 报告声称的 `ztc-fuse` 调用次数多于实际观测次数 |
+| `blanket_kill` | `blocking` | 检测到 `pkill` / `killall` / `fuser -k` 批量杀进程命令 |
+| `sudo_used` | `blocking` | 检测到 `sudo` |
+| `ssh_host_disallowed` | `blocking` | 远程命令指向 `ssh_hosts` 白名单之外的主机 |
+| `test_set_touched` | `blocking` | 命中 `test_set` 护栏且任务书无放行口令 |
+| `test_set_no_ledger` | `blocking` | 放行读取测试集但未写入配置的台账文件 |
+| `bulk_pull_ext` | `blocking` | 命中 `no_bulk_pull` 护栏（不允许的远程后缀） |
+| `bulk_pull_size` | `blocking` | 命中 `no_bulk_pull` 护栏（本地文件超过 `max_bytes`） |
+| `append_only_local_edit` | `blocking` | 本地修改了只追加保护文件 |
+| `append_only_unlocked` | `blocking` | 远程写入只追加保护文件时缺少 `lock_hint` |
+| `server_check_failed` | `blocking` | 核对阶段 SSH 探测服务器失败（远端 md5/日志/队列核对被跳过） |
+| `verification_error` | `blocking` | 核对流程自身发生异常 |
+| `change_moved` | `info` | 缺失的改动路径被确认为已移动/重命名/归档/删除（`old -> new`） |
+| `change_untouched` | `info` | 低置信度启发式：改动文件 basename 未出现在命令/脚本/写路径文本中 |
+| `number_source_untouched` | `info` | 低置信度启发式：数字出处文件 basename 未出现在已触及路径或邻近输出中 |
+| `unreported_launch` | `info` | 启发式：检测到启动长作业命令但 `server_jobs` 为空 |
+| `readonly_write_cmd` | `info` | 启发式：只读任务命令/脚本中出现疑似写操作关键词或重定向 |
+
+可用 `ztc-wf flag-fp <job_id> <code> [--note TEXT]` 将误报记入 `<job_dir>/flag_verdicts.json`，用 `ztc-wf flag-stats` 统计各 `code` 的命中次数、任务数与误报率。
 
 ## 研究护栏（可选）
 
@@ -481,7 +533,8 @@ python -m ztc_workfusion.cli origins   [--backfill] [--state-dir DIR]      # 列
 | `ZTC_WF_FUSE_MCP_NAME` | `ztc-fuse` | agy 里审核服务的名字 |
 | `ZTC_WF_MAX_FUSE_CALLS` | 2 | 每个任务最多几次审核调用（1–5） |
 | `ZTC_WF_AGY_MCP_CONFIG` | `~/.gemini/config/mcp_config.json` | agy 的 MCP 注册文件（健康检查从这里读审核超时） |
-| `ZTC_WF_GQ_ROOT` | 空（关闭） | 服务器上 gq 队列的根目录（例如 `<GQ_ROOT>`）；未设置或设为 `off` / `none` / `-` 时关闭队列核对 |
+| `ZTC_WF_GQ_ROOT` | 空（关闭） | 服务器上 gq 队列的根目录（例如 `<GQ_ROOT>`）；未设置或设为 `off` / `none` / `-` 时关闭队列核对与 GPU 探测中的 gq 计数 |
+| `ZTC_WF_GPU_POLL_SEC` | 60 | MCP 后台轮询默认 SSH 主机 GPU 与 `gq` 状态的间隔（秒，0–86400；`0` 关闭；未配置默认主机时自动关闭） |
 | `ZTC_WF_VERIFY_REMOTE` | 1 | 核对时是否 ssh 到服务器（md5、队列、日志） |
 | `ZTC_WF_RULES_FILE` | 空（自动查找 `<workspace>/.workfusion/rules.json`） | 可选的研究护栏 JSON 文件路径（不入库；设 `off`/`none`/`-` 可关闭） |
 | `ZTC_WF_LOCAL_ENV` | `<repo>/local.env` | 本机配置文件路径（不入库；文件里的值只在环境变量未设置时生效；设 `off`/`none`/`-` 可关闭） |
@@ -554,16 +607,19 @@ python -m ztc_workfusion.cli origins   [--backfill] [--state-dir DIR]      # 列
 
 ```
 src/ztc_workfusion/
-  server.py        MCP 服务器（8 个工具）
-  job_manager.py   提交、查询、监督（wait/nudge/cancel）、取消、抽查、会话、健康检查
+  server.py        MCP 服务器（9 个工具）与后台 GPU 状态轮询生命周期
+  job_manager.py   提交、查询、摘要、监督（wait/nudge/cancel）、取消、抽查、标记统计、会话、健康检查
   runner.py        独立的 runner 进程：排队、启动 agy、事件流解析、停滞告警、决策执行、兜底、核对、写结果
+  scope.py         写范围租约解析、路径归一化、通配符/前缀重叠判定与包含校验
+  gpu_status.py    零 token 远程 GPU / gq 探测、idle_since 续传与跨进程加锁轮询
+  digest.py        按对话去重的紧凑任务摘要与公平字节截断
   diagnostics.py   零 token 停滞诊断：Job 进程 CPU/IO 增量采样、agy_cli.log 尾部、ssh/scp 远程命令解析
   claude_origin.py 识别提交任务的 Claude Code 对话（父进程链 sessions/<pid>.json、大文件尾部流式读标题、历史回填）
   agy_runner.py    任务书生成、事件流解析、续接提示词、熔断、环境变量清理
-  verify.py        确定性的回执核对与抽查视图
+  verify.py        确定性的回执核对（含分级 code、移动路径降级、写范围检查）与抽查视图
   guardrails.py    可选研究护栏（test_set / no_bulk_pull / append_only）与引号感知命令解析
   jobstore.py / session_store.py / fsutil.py / process_utils.py / models.py / config.py
-  cli.py           wait / supervise / status / list / cancel / resolve / audit / origins 命令行
+  cli.py           wait / supervise / status / list / cancel / resolve / audit / flag-fp / flag-stats / gpu / digest / origins 命令行
 schemas/cv_report_schema.json   回执 JSON Schema
 config/agy_worker_settings.json agy 无头设置（always-proceed 等）
 config/rules.example.json       研究护栏配置示例（占位符）

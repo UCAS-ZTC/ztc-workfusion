@@ -13,8 +13,8 @@
    - 作业在 gq 里的记录和日志；
    - 每个数字的数值和出处是否出现在 Gemini 自己读到的输出里；
    - 实际调用 ztc-fuse 的次数和回执声称的次数是否一致；
-   - 是否越权：只读作业里写文件、批量 kill、sudo、连接名单外的主机。
-   `flags` 不为空时，先查清楚再用结果。
+   - 是否越权：只读作业里写文件、超出 `write_scope` 写范围租约的改动与写命令、批量 kill、sudo、连接名单外的主机。
+   `verification` 同时给出 `flags_blocking` / `flags_info` 与 `flag_details`（`flags` 中 `blocking` 排在前面；已移动/归档/删除的缺失路径会降级为 `info` 的 `change_moved`）。优先查清 `blocking` 标记再用结果；确认误报时用 `ztc-wf flag-fp <job_id> <code> --note "<原因>"` 登记（`ztc-wf flag-stats` 看误报率）。
 2. 协调人抽查：凡是要进入决定或论文的数字，协调人自己再读一遍出处。用 `wf_audit_task` 看该数字在原始输出里的那一行，
    或者用一条 ssh 命令读源文件。代码改动看关键 diff。抽查发现一处不对，就把这一轮的全部数字当作未核实。
 3. 独立审核：
@@ -23,7 +23,7 @@
    - 读数、设计和结论照旧由协调人送 ztc-fuse 复核。
 
 ## 每个任务的步骤（约 3 个协调人轮次）
-1. 调用 `wf_submit_task`，写一份自足的任务书（见下方模板），每条工作流用一个固定的 `session_key`。
+1. 调用 `wf_submit_task`，写一份自足的任务书（见下方模板），每条工作流用一个固定的 `session_key`。**非只读任务尽量传 `write_scope`**（本地路径或 `<host>:/abs/path`，支持 `*`/`?`/`**` 通配符）防止并行任务互相踩文件；与活动任务重叠时会被拒绝，确需串行/重叠时显式传 `allow_scope_overlap=True`。
 2. 立刻用 Bash `run_in_background=true` 运行返回的 `wait_command`，然后去做别的事或结束本轮。
    不要循环调用 `wf_poll_task`，也不要用 sleep 盯着。
    - 退出码 `0`：任务已结束，按第 3 步验收。
@@ -58,7 +58,10 @@
   - `gemini-4-neon-xhigh`：**所有非琐碎工程任务**（不设墙钟超时，可运行数小时；连续 10 分钟无进展时发停滞告警不自动强杀，由协调人决定 `wait` / `nudge` / `cancel`；无人值守兜底默认 120 分钟且仅在非 `agy` 进程近 30 分钟 CPU < 1 秒时才行动）。
   - `gemini-4-neon-high`：仅用于小型机械修改。
 - **并发上限（≤ 4）**：同时最多运行 **4 个** Gemini 任务（硬上限 4），超出后排队等槽。需要更多并行工作时，协调人改用自己的子代理，不要继续往 Gemini 队列里堆任务。
-- `read_only=True`：只看不改（盘点、诊断、巡检）。这条只写在任务书里，没有沙箱强制；越权会出现在 `verification.flags` 里。
+- 一次查看本对话所有未读完结任务与当前运行中任务：调用 `wf_digest`（或 `ztc-wf digest [--all] [--no-mark]`），默认按 `max_bytes=4000` 公平截断并仅把已展示的终态任务记为已读。
+- 查看默认服务器 GPU 与 `gq` 队列（零 token）：读 `wf_health_check` 里的 `gpu_status` 摘要，或运行 `ztc-wf gpu` 立即刷新。
+- `read_only=True`：只看不改（盘点、诊断、巡检；`write_scope` 固定为 `[]`）。这条只写在任务书里，没有沙箱强制；越权会出现在 `verification.flags` 里。
+- `write_scope` / `allow_scope_overlap`：写范围租约列表与重叠覆盖开关；未传 `write_scope` 的写任务会返回一条 `warnings` 提示。
 - `fuse_review`：
   - `"auto"`：默认，由 Gemini 自己判断要不要审；
   - `"required"`：启动任何作业前至少审一次；
