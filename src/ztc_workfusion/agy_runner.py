@@ -235,7 +235,15 @@ def build_prompt_document(
         "sudo or a password, stop and report it under `needs_decision`.",
         "If the same error survives 3 attempts, stop. Report the exact error and your root-cause "
         "hypothesis in `open_issues`; do not keep looping.",
-        "Copy numbers exactly as they appear in result files and give the source path. Long command lines are "
+        "Copy numbers exactly as they appear in result files and give the source path. For every key number "
+        "(results, metrics, counts used for decisions), include `source_file` (`<host>:/abs/path` or a local "
+        "absolute path) plus exactly one locator: `json_key` (e.g. `metrics.ap50`, `rows[3].val`, or leading "
+        "`[N]`/`last` for `.jsonl`), `pattern` (regex with exactly 1 capture group, optional 1-based `line`), "
+        "or `csv` (`{\"row\": 0, \"col\": \"ap50\"}` or `{\"row\": {\"col\": \"arm\", \"equals\": \"base\"}, "
+        "\"col\": \"ap50\"}`). Verification re-reads declared sources read-only; free-text `source` alone is "
+        "still accepted but marked \"not checked\". In `changes`, do not hand-copy `md5` values: `md5` is "
+        "optional (verification always computes and records the actual md5 itself) — omit `md5` or paste it "
+        "verbatim from command output. Long command lines are "
         "cut short in the record the cross-check reads, so when one command prints several files, print each "
         "file's full path right before its content (`echo \"=== <full path>\"; cat <full path>`), and print "
         "the path again next to values a script extracts. Never round, "

@@ -38,7 +38,7 @@
           },
           "md5": {
             "type": "string",
-            "description": "md5 after the change, when the file was synced between hosts"
+            "description": "Optional. Verification always computes and records the actual md5 itself. Do not hand-copy: omit `md5` or paste it verbatim from command output."
           }
         },
         "required": [
@@ -116,7 +116,7 @@
     },
     "numbers": {
       "type": "array",
-      "description": "Key numbers copied verbatim from files or command outputs seen in THIS job, each with its source. Never rounded or estimated. Values are cross-checked against the job's tool outputs.",
+      "description": "Key numbers copied verbatim from files or command outputs seen in THIS job, each with its source. Never rounded or estimated. For every key number, provide `source_file` plus exactly one locator (`json_key`, `pattern`, or `csv`) so verification can re-read it at source; free-text `source` alone is marked 'not checked'.",
       "items": {
         "type": "object",
         "properties": {
@@ -128,7 +128,40 @@
           },
           "source": {
             "type": "string",
-            "description": "host:path (and key or line)"
+            "description": "host:path (and key or line). Free text is accepted, but marked 'not checked' unless paired with source_file and a locator."
+          },
+          "source_file": {
+            "type": "string",
+            "description": "Structured source path for automatic read-only re-check: '<host>:/abs/path' (e.g. 'gpu-box:/path/metrics.json') or a local absolute path. Pair with exactly one of json_key, pattern, or csv."
+          },
+          "json_key": {
+            "type": "string",
+            "description": "Dot/bracket path in .json (e.g. 'metrics.ap50', 'rows[3].val'), or in .jsonl with leading '[N]' (0-based record index) or 'last' (e.g. 'last.loss')."
+          },
+          "pattern": {
+            "type": "string",
+            "description": "Regex with exactly one capture group (first match wins, <=300 chars, no nested quantifiers). Optionally pair with `line`."
+          },
+          "line": {
+            "type": "integer",
+            "description": "Optional 1-based line number restricting `pattern`."
+          },
+          "csv": {
+            "type": "object",
+            "description": "CSV/TSV locator: {\"row\": <0-based data row int or {\"col\": \"<name>\", \"equals\": \"<value>\"}>, \"col\": \"<column name>\"}.",
+            "properties": {
+              "row": {
+                "description": "0-based data row index (integer) or exact matcher {\"col\": \"<name>\", \"equals\": \"<value>\"}."
+              },
+              "col": {
+                "type": "string",
+                "description": "Target column name in the CSV/TSV header."
+              }
+            },
+            "required": [
+              "row",
+              "col"
+            ]
           },
           "computed_by": {
             "type": "string",

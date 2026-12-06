@@ -208,13 +208,52 @@ def _number_statuses(
         if m and m.group(1) == m.group(2):
             all_ok_checked = True
 
+    raw_nos = ver.get("numbers_on_source")
+    has_nos = isinstance(raw_nos, list)
+    nos_by_idx: dict[int, dict[str, Any]] = {}
+    nos_by_name: dict[str, list[dict[str, Any]]] = {}
+    if has_nos:
+        for entry in raw_nos:
+            if not isinstance(entry, dict):
+                continue
+            e_idx = entry.get("index")
+            if isinstance(e_idx, int) and not isinstance(e_idx, bool):
+                nos_by_idx[e_idx] = entry
+            e_name = str(entry.get("name") or "")[:40]
+            if e_name:
+                nos_by_name.setdefault(e_name, []).append(entry)
+
     rows: list[tuple[int, str, str, str]] = []
-    for n in numbers:
+    for idx, n in enumerate(numbers):
         raw_name = str(n.get("name") or "?")[:40]
         disp_name = raw_name[:30]
         raw_val = str(n.get("value") if n.get("value") is not None else "").strip()
         disp_val = _one_line(raw_val, 24)
-        if raw_name in unverified:
+        if has_nos:
+            nos = nos_by_idx.get(idx)
+            if nos is None and nos_by_name.get(raw_name):
+                nos = nos_by_name[raw_name].pop(0)
+            st = str(nos.get("status") or "not_checked") if isinstance(nos, dict) else "not_checked"
+            if st == "mismatch":
+                prio, label = 0, "✗"
+            elif st == "scale_mismatch":
+                prio, label = (0, "~scale UNVERIFIED") if raw_name in unverified else (1, "~scale")
+            elif st == "unreadable":
+                prio, label = (0, "? UNVERIFIED") if raw_name in unverified else (2, "?")
+            elif st == "verified_on_source":
+                prio, label = (1, "✓/unseen") if raw_name in unverified else (4, "✓")
+            else:
+                if raw_name in unverified:
+                    prio, label = 0, "– UNVERIFIED"
+                elif raw_name in src_untouched:
+                    prio, label = (1 if not all_ok_checked and not unverified_complete else 2), "– src-untouched"
+                elif raw_name in typed:
+                    prio, label = 3, "– typed"
+                elif all_ok_checked or unverified_complete or (not _tokens(raw_val) and not n.get("computed_by")):
+                    prio, label = 4, "–"
+                else:
+                    prio, label = 1, "– check-audit"
+        elif raw_name in unverified:
             prio, label = 0, "UNVERIFIED"
         elif not _tokens(raw_val) and not n.get("computed_by"):
             prio, label = (2, "src-untouched") if raw_name in src_untouched else (4, "n/a")
