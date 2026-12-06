@@ -88,7 +88,7 @@ ztc-workfusion 是一个本地 stdio MCP 服务器。Claude Code（协调人）�
 | 异步任务 | `wf_submit_task` 立即返回 `job_id` 和 `wait_command`。任务在独立的 runner 进程里运行，MCP 服务器重启不影响任务 |
 | 零轮次等待 | 协调人用后台 Bash 运行 `wait_command`，任务结束时被自动唤醒。结果压缩到 4 KB 以内，完整结果写在 `full_result.json` |
 | 会话续接 | 同一个 `session_key` 的任务会接着 Gemini 上一轮的对话，保留上下文；同一个 key 的任务按提交顺序一个一个执行 |
-| 并发与停滞告警协议 | **硬上限最多 3 个任务同时运行**（默认 3，超出排队；需要更多并行时协调人改用自己的子代理）。不设墙钟超时，改为 10 分钟无进展时**先发告警不强杀**（附零 token 诊断，`wait` 以退出码 4 唤醒协调人决定 `wait` / `nudge` / `cancel`），并配可选无人值守兜底。工具调用上限 2000 次、连续失败上限 12 次 |
+| 并发与停滞告警协议 | **硬上限最多 4 个任务同时运行**（默认 4，超出排队；需要更多并行时协调人改用自己的子代理）。不设墙钟超时，改为 10 分钟无进展时**先发告警不强杀**（附零 token 诊断，`wait` 以退出码 4 唤醒协调人决定 `wait` / `nudge` / `cancel`），并配可选无人值守兜底。工具调用上限 2000 次、连续失败上限 12 次 |
 | 失败可销项与版本守卫 | 失败任务可用 `ztc-wf resolve` 销项，或由同一 `session_key` 后续成功轮次自动替代；记录 `agy_version` 并在版本偏离上次核对通过版本时告警 |
 | 结构化回执 | 用 JSON Schema 强制回执格式：改了哪些文件（带 md5）、启动了哪些作业、做了哪些检查、数字和出处、需要协调人决定的事项 |
 | 自动核对 | 对照这次作业的真实工具输出和服务器现状，核对回执里的数字、出处、md5、作业状态、审核次数，并检查是否越权 |
@@ -285,13 +285,13 @@ wf_submit_task({
 → {"job_id": "wf_20261205_081422_d87455", "status": "QUEUED", "wait_command": "PYTHONPATH=… python -m ztc_workfusion.cli wait …", …}
 ```
 
-> **模型与并发建议**：所有非琐碎工程任务优先使用 `gemini-4-neon-xhigh`（不设墙钟超时，可运行数小时，无进展达停滞阈值时仅发告警由协调人决定是否继续等或催促）；`gemini-4-neon-high` 仅用于小型机械修改。同时最多运行 **3 个** Gemini 任务（硬上限 3），超出后排队等槽；需要更高并行度时，协调人应使用自己的子代理，不要继续往 Gemini 队列堆任务。
+> **模型与并发建议**：所有非琐碎工程任务优先使用 `gemini-4-neon-xhigh`（不设墙钟超时，可运行数小时，无进展达停滞阈值时仅发告警由协调人决定是否继续等或催促）；`gemini-4-neon-high` 仅用于小型机械修改。同时最多运行 **4 个** Gemini 任务（硬上限 4），超出后排队等槽；需要更高并行度时，协调人应使用自己的子代理，不要继续往 Gemini 队列堆任务。
 
 ## MCP 工具
 
 | 工具 | 作用 |
 |---|---|
-| `wf_submit_task` | 提交任务，立即返回 `job_id` 和 `wait_command`（无墙钟超时，受停滞告警协议与 3 任务并发上限保护）。参数如下：<br>• `task_title`、`task_spec`：任务标题和任务书；<br>• `workspace_dir`：工作目录，默认取 `ZTC_WF_DEFAULT_WORKSPACE`；<br>• `model`：`gemini-4-neon-xhigh`（非琐碎工程任务）或 `gemini-4-neon-high`（默认，小型机械修改）；<br>• `session_key`：工作流名，用来续接对话；<br>• `read_only`：只读任务；<br>• `ssh_hosts`：省略（`None`）时使用 `ZTC_WF_DEFAULT_SSH_HOSTS`；传 `[]` 表示纯本地任务（禁止 SSH）；其余主机须在 `ZTC_WF_ALLOWED_SSH_HOSTS` 内；<br>• `fuse_review`：`auto`（默认）、`required` 或 `off`；<br>• `fuse_review_focus`：审核重点 |
+| `wf_submit_task` | 提交任务，立即返回 `job_id` 和 `wait_command`（无墙钟超时，受停滞告警协议与 4 任务并发上限保护）。参数如下：<br>• `task_title`、`task_spec`：任务标题和任务书；<br>• `workspace_dir`：工作目录，默认取 `ZTC_WF_DEFAULT_WORKSPACE`；<br>• `model`：`gemini-4-neon-xhigh`（非琐碎工程任务）或 `gemini-4-neon-high`（默认，小型机械修改）；<br>• `session_key`：工作流名，用来续接对话；<br>• `read_only`：只读任务；<br>• `ssh_hosts`：省略（`None`）时使用 `ZTC_WF_DEFAULT_SSH_HOSTS`；传 `[]` 表示纯本地任务（禁止 SSH）；其余主机须在 `ZTC_WF_ALLOWED_SSH_HOSTS` 内；<br>• `fuse_review`：`auto`（默认）、`required` 或 `off`；<br>• `fuse_review_focus`：审核重点 |
 | `wf_supervise_task` | 对运行中/排队中的任务下发监督决策（写入 `supervisor.json`，严格执行一次）：`action` 为 `wait`（确认并继续等待 `minutes` 分钟，默认 30，到期仍无进展发新 id 告警）、`nudge`（终止本地 `agy` 进程树并续接同一对话，可附 `message` 注入续接提示词）或 `cancel`（取消任务）。终态任务会明确拒绝 |
 | `wf_poll_task` | 查看状态或最终结果（默认立即返回，最多等 600 秒；含 `claude_session`，运行中含 `stall_alert` / `supervisor_log`，终态若已销项则附带 `resolution`）。一般用不到，优先用后台 `wait_command` |
 | `wf_cancel_task` | 取消任务：结束本地的 agy / PowerShell / ssh 进程树。**agent 已经在服务器上启动的作业不会停**，结果里的 `launch_commands` 会列出它们 |
@@ -471,7 +471,7 @@ python -m ztc_workfusion.cli origins   [--backfill] [--state-dir DIR]      # 列
 | `ZTC_WF_DEFAULT_MODEL` | `gemini-4-neon-high` | 默认模型（只能是白名单里的模型） |
 | `ZTC_WF_ALLOWED_SSH_HOSTS` | 空（仅本地） | SSH 主机白名单（逗号分隔，例如 `<GPU_HOST>,<BOARD_HOST>`）；未设置时不允许 SSH，仅可跑本地任务 |
 | `ZTC_WF_DEFAULT_SSH_HOSTS` | 空（有白名单时取首项） | 任务没有指定主机时使用的主机（须在白名单内，例如 `<GPU_HOST>`） |
-| `ZTC_WF_MAX_CONCURRENT` | 3 | 最多同时运行的任务数（**硬限制在 1–3**；超出排队，需要更多并行时协调人使用自己的子代理） |
+| `ZTC_WF_MAX_CONCURRENT` | 4 | 最多同时运行的任务数（**硬限制在 1–4**；超出排队，需要更多并行时协调人使用自己的子代理） |
 | `ZTC_WF_STALL_MIN` | 10 | 停滞告警阈值（分钟，允许 3–120；无进展达阈值时发 `open` 告警，不自动停止 `agy`） |
 | `ZTC_WF_UNATTENDED_MIN` | 120 | 无人值守兜底时长（分钟，允许 0–10080；`0` 表示永不擅自行动；告警保持 `open` 超时且非 `agy` 进程近 30 分钟 CPU < 1 秒时自动 `nudge`，2 次无进展后标 `STALLED`） |
 | `ZTC_WF_MAX_TOOL_CALLS` | 2000 | 每个任务的工具调用上限（10–5000，熔断） |

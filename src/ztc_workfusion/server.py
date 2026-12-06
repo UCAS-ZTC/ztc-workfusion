@@ -10,7 +10,7 @@ from typing import Literal, Optional
 
 from mcp.server.mcpserver import MCPServer
 
-from .config import WorkfusionConfig
+from .config import MAX_CONCURRENT_CAP, WorkfusionConfig
 from .job_manager import JobManager
 from .verify import format_audit
 
@@ -30,7 +30,7 @@ def build_instructions(cfg: WorkfusionConfig) -> str:
         "Claude quota. Models: use 'gemini-4-neon-xhigh' for any non-trivial engineering task (may run for hours; "
         "there is no time limit, only a 10-minute stall alert where you decide wait/nudge/cancel), and "
         "'gemini-4-neon-high' for small mechanical edits. "
-        f"Concurrency cap: at most {cfg.max_concurrent_jobs} Gemini job(s) at once (hard cap 3); extra jobs queue "
+        f"Concurrency cap: at most {cfg.max_concurrent_jobs} Gemini job(s) at once (hard cap {MAX_CONCURRENT_CAP}); extra jobs queue "
         "for a slot. If you need more parallel work, use your own subagents instead of queueing more Gemini jobs. "
         "Protocol: (1) wf_submit_task with a self-contained brief (goal, exact paths, acceptance checks, what not "
         "to touch) and a session_key per workstream (pass ssh_hosts=[] for a local-only job with no SSH); "

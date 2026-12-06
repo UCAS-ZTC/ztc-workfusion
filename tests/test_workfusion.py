@@ -638,16 +638,16 @@ def test_concurrency_cap_circuit_breakers_and_stall_env(tmp_path: Path, monkeypa
                 "ZTC_WF_MAX_CONSECUTIVE_FAILURES"):
         monkeypatch.delenv(var, raising=False)
     cfg = WorkfusionConfig.from_env()
-    assert cfg.max_concurrent_jobs == 3
+    assert cfg.max_concurrent_jobs == 4
     assert cfg.stall_seconds == 600.0
     assert cfg.max_tool_calls == 2000
     assert cfg.max_consecutive_failures == 12
 
     monkeypatch.setenv("ZTC_WF_MAX_CONCURRENT", "10")
-    assert WorkfusionConfig.from_env().max_concurrent_jobs == 3
+    assert WorkfusionConfig.from_env().max_concurrent_jobs == 4
     monkeypatch.setenv("ZTC_WF_MAX_CONCURRENT", "0")
     assert WorkfusionConfig.from_env().max_concurrent_jobs == 1
-    assert _config(tmp_path, max_concurrent_jobs=12).max_concurrent_jobs == 3
+    assert _config(tmp_path, max_concurrent_jobs=12).max_concurrent_jobs == 4
     assert _config(tmp_path, max_concurrent_jobs=0).max_concurrent_jobs == 1
 
     monkeypatch.setenv("ZTC_WF_STALL_MIN", "1")
@@ -663,7 +663,7 @@ def test_concurrency_cap_circuit_breakers_and_stall_env(tmp_path: Path, monkeypa
     assert WorkfusionConfig.from_env().max_tool_calls == 5000
 
     instr = build_instructions(cfg)
-    assert "hard cap 3" in instr and "subagents" in instr
+    assert "hard cap 4" in instr and "subagents" in instr
     assert "gemini-4-neon-xhigh" in instr and "gemini-4-neon-high" in instr
 
 
