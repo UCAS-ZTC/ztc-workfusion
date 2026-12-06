@@ -22,7 +22,7 @@
    - 读数、设计和结论照旧由协调人送 ztc-fuse 复核。
 
 ## 每个任务的步骤（约 3 个协调人轮次）
-1. 调用 `wf_submit_task`，写一份自足的任务书（见下方模板），每条工作流用一个固定的 `session_key`。**非只读任务尽量传 `write_scope`**（本地路径或 `<host>:/abs/path`，支持 `*`/`?`/`**` 通配符）防止并行任务互相踩文件；与活动任务重叠时会被拒绝，确需串行/重叠时显式传 `allow_scope_overlap=True`。预计会长时间静默等待远程作业时，可传 `stall_minutes`（默认 **30 分钟**，允许 **3–720** 分钟；MCP 活动调用宽限 `timeoutSeconds + 120` 秒仍叠加其上）。
+1. 调用 `wf_submit_task`，写一份自足的任务书（可用 `brief_template` 选 `experiment` / `readout` / `code_change` / `survey`，或放同名覆盖模板到 `<workspace>/.workfusion/briefs/<name>.md`，`task_spec` 会原样插入 `{{TASK}}` 省去重复样板），每条工作流用一个固定的 `session_key`。**非只读任务尽量传 `write_scope`**（本地路径或 `<host>:/abs/path`，支持 `*`/`?`/`**` 通配符）防止并行任务互相踩文件；与活动任务重叠时会被拒绝，确需串行/重叠时显式传 `allow_scope_overlap=True`。紧急短任务（如 5 分钟读数）可传 `priority="high"` 走预留高优槽。预计会长时间静默等待远程作业时，可传 `stall_minutes`（默认 **30 分钟**，允许 **3–720** 分钟；MCP 活动调用宽限 `timeoutSeconds + 120` 秒仍叠加其上）；若驻留唤醒后只需轻量读数，可传 `park_resume_model="gemini-4-neon-high"`。
 2. 立刻用 Bash `run_in_background=true` 运行返回的 `wait_command`，然后去做别的事或结束本轮。
    不要循环调用 `wf_poll_task`，也不要用 sleep 盯着。
    - 退出码 `0`：任务已结束，按第 3 步验收。
@@ -58,12 +58,15 @@
 - **模型选择**：
   - `gemini-4-neon-xhigh`：**所有非琐碎工程任务**（不设墙钟超时，可运行数小时；默认连续 **30 分钟**无进展时发停滞告警不自动强杀，可按任务传 `stall_minutes`（3–720 分钟）或运行中用 `set_stall` 调整，由协调人决定 `wait` / `set_stall` / `nudge` / `cancel`；无人值守兜底默认 120 分钟且按任务取 `max(ZTC_WF_UNATTENDED_MIN, 2 × stall_minutes)`，`0` 关闭，且仅在非 `agy` 进程近 30 分钟 CPU < 1 秒时才行动）。
   - `gemini-4-neon-high`：仅用于小型机械修改。
-- **并发上限（≤ 4）**：同时最多运行 **4 个** Gemini 任务（硬上限 4），超出后排队等槽。需要更多并行工作时，协调人改用自己的子代理，不要继续往 Gemini 队列里堆任务。
+- **并发上限（≤ 4）与高优预留槽**：同时最多运行 **4 个** Gemini 任务（硬上限 4），`ZTC_WF_RESERVED_SLOTS`（默认 **1**，`0` 关闭，自动截断至 `< 上限`）预留给 `priority="high"` 任务（`normal` 仅用 `0..cap-reserved-1`，`high` 可用任意槽且优先占用预留槽；`PARKED` 唤醒重新抢槽沿用原优先级）。需要更多并行工作时，协调人改用自己的子代理，不要继续往 Gemini 队列里堆任务。
+- **任务书模板（`brief_template`）**：可选 `experiment`（先冒烟、`gq` 提交、长等可驻留）、`readout`（只读已有产出、按预注册判据核对、每数带 `source_file`+定位器）、`code_change`（先测、最小 diff、上 GPU 前送审）、`survey`（只读盘点、全路径、鼓励填 `notes_suggestions`）；工作区 `<workspace>/.workfusion/briefs/<name>.md` 同名覆盖。
+- **项目笔记收件箱（`wf_notes` / `ztc-wf notes`）**：Gemini 发现可复用持久事实（路径、脚本用途、环境/工具坑）时写入可选 `notes_suggestions`，runner 自动去重追加到 `<workspace>/.workfusion/notes_inbox.md`（绝不自动改 `GEMINI.md`）。`wf_digest` 出现 `N new notes in inbox` 时，用 `wf_notes(action="list")` 审核，经 `accept` 写入 `GEMINI.md` 的 `## Learned facts` 或 `reject` 清理。
+- **零 token 工作流摘要（`wf_workstreams` / `ztc-wf workstreams`）**：带 `session_key` 的工作流自动维护 `<state_dir>/workstreams/<slug>.md` 与 `.json`（交接新对话时直接读，不花 token）；历史记录可用 `ztc-wf workstreams --rebuild` 重建。
 - 一次查看本对话所有未读完结任务与当前运行中任务：调用 `wf_digest`（或 `ztc-wf digest [--all] [--no-mark]`），默认按 `max_bytes=4000` 公平截断并仅把已展示的终态任务记为已读。
 - 查看默认服务器 GPU 与 `gq` 队列（零 token）：读 `wf_health_check` 里的 `gpu_status` 摘要，或运行 `ztc-wf gpu` 立即刷新。
 - `read_only=True`：只看不改（盘点、诊断、巡检；`write_scope` 固定为 `[]`）。这条只写在任务书里，没有沙箱强制；越权会出现在 `verification.flags` 里。
 - `write_scope` / `allow_scope_overlap`：写范围租约列表与重叠覆盖开关（`PARKED` 任务仍持有租约）；未传 `write_scope` 的写任务会返回一条 `warnings` 提示。
-- `park_policy` / `replace_parked`：`park_policy="auto"`（默认）允许长时远程等待时驻留并释放并发槽（最多 10 次/任务，`max_hours` 0.25–168 默认 48，`poll_seconds` 60–1800 默认 120）；设为 `"off"` 禁止驻留。同一 `session_key` 存在 `PARKED` 任务时默认拒绝新提交，传 `replace_parked=True` 先取消驻留再启动新轮次。
+- `park_policy` / `replace_parked` / `park_resume_model`：`park_policy="auto"`（默认）允许长时远程等待时驻留并释放并发槽（最多 10 次/任务，`max_hours` 0.25–168 默认 48，`poll_seconds` 60–1800 默认 120）；设为 `"off"` 禁止驻留。同一 `session_key` 存在 `PARKED` 任务时默认拒绝新提交，传 `replace_parked=True` 先取消驻留再启动新轮次。可选 `park_resume_model` 为唤醒后的续接轮次切换允许的模型（`agy 1.5.25` 实测支持；不支持时自动回退原模型并在 `park_resume_models` 中记录）。
 - `fuse_review`：
   - `"auto"`：默认，由 Gemini 自己判断要不要审；
   - `"required"`：启动任何作业前至少审一次；
