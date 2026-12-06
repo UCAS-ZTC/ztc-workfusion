@@ -44,6 +44,10 @@ from .runner import _build_status_parked, _remove_park_state, _valid_park_state_
 from .session_store import SessionStore
 from .verify import (FLAG_SEVERITIES, KNOWN_FLAG_CODES, extract_flag_details, load_evidence,
                      number_evidence, verify_report)
+from .workstreams import (DEFAULT_WORKSTREAMS_MAX_BYTES, DEFAULT_WORKSTREAMS_SINCE_DAYS,
+                          filter_workstreams_by_age, format_workstreams_overview,
+                          load_all_workstreams, read_workstream_detail, rebuild_all_workstreams,
+                          update_workstream)
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -733,7 +737,7 @@ class JobManager:
                 write_status(jfiles, st_init)
                 self.store.register(
                     jid, jfiles.dir, jspec["task_title"],
-                    claude_session=claude_session, write_scope=norm_scope,
+                    claude_session=claude_session, write_scope=norm_scope, session_key=key,
                 )
                 qentry = session_queue_entry(self.config.locks_dir, key, created_ns, jid) if key else None
                 if qentry is not None:  # FIFO position among this session's turns
@@ -1325,6 +1329,19 @@ class JobManager:
         else:
             write_full_result(files, read_json(files.spec) or {"job_id": job_id}, st, None, None)
         write_status(files, st)
+        spec_obj = read_json(files.spec, default=None)
+        skey = st.get("session_key") or (spec_obj.get("session_key") if isinstance(spec_obj, dict) else None)
+        if isinstance(skey, str) and skey.strip():
+            try:
+                update_workstream(
+                    state_dir=self.config.state_dir,
+                    locks_dir=self.config.locks_dir,
+                    jobs_index_dir=self.config.jobs_index_dir,
+                    session_key=skey,
+                    extra_job_dirs=(files.dir,),
+                )
+            except Exception:  # noqa: BLE001
+                pass
 
     def audit(self, job_id: str, reverify: bool = False) -> dict[str, Any]:
         """Evidence for the supervisor's spot check, taken from the job's own stream (not from the report):
@@ -1525,6 +1542,19 @@ class JobManager:
                           "can be resolved)."),
             }
         record = write_resolution(files, by=by, note=note, superseded_by=None)
+        spec_obj = read_json(files.spec, default=None)
+        skey = st.get("session_key") or (spec_obj.get("session_key") if isinstance(spec_obj, dict) else None)
+        if isinstance(skey, str) and skey.strip():
+            try:
+                update_workstream(
+                    state_dir=self.config.state_dir,
+                    locks_dir=self.config.locks_dir,
+                    jobs_index_dir=self.config.jobs_index_dir,
+                    session_key=skey,
+                    extra_job_dirs=(files.dir,),
+                )
+            except Exception:  # noqa: BLE001
+                pass
         return True, {"job_id": job_id, "status": status, "resolution": record}
 
     def record_flag_fp(
@@ -1752,6 +1782,36 @@ class JobManager:
             return ok, res
         except (ValueError, OSError, TimeoutError) as exc:
             return False, {"error": str(exc)}
+
+    def workstreams_view(
+        self,
+        *,
+        key: Optional[str] = None,
+        since_days: Optional[float] = DEFAULT_WORKSTREAMS_SINCE_DAYS,
+        max_bytes: int = DEFAULT_WORKSTREAMS_MAX_BYTES,
+    ) -> tuple[bool, str, Any]:
+        """Return `(ok, text_output, structured_data)` for all workstreams or a single `key`."""
+        if key is not None and str(key).strip():
+            found, text, data = read_workstream_detail(
+                self.config.state_dir, str(key).strip(), max_bytes=int(max_bytes),
+            )
+            return found, text, data
+        now_ep = time.time()
+        text = format_workstreams_overview(
+            self.config.state_dir, since_days=since_days, max_bytes=int(max_bytes), now_epoch=now_ep,
+        )
+        filtered, _ = filter_workstreams_by_age(
+            load_all_workstreams(self.config.state_dir), since_days=since_days, now_epoch=now_ep,
+        )
+        return True, text, filtered
+
+    def rebuild_workstreams(self) -> dict[str, Any]:
+        """Regenerate all `<state_dir>/workstreams/<slug>.{md,json}` files from the global job index."""
+        return rebuild_all_workstreams(
+            state_dir=self.config.state_dir,
+            locks_dir=self.config.locks_dir,
+            jobs_index_dir=self.config.jobs_index_dir,
+        )
 
     def manage_sessions(self, action: str = "list", session_key: Optional[str] = None) -> dict[str, Any]:
         act = (action or "").strip().lower()

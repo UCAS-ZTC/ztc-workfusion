@@ -352,6 +352,36 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
         return _dump(payload)
 
     @mcp.tool()
+    async def wf_workstreams(
+        key: Optional[str] = None,
+        since_days: float = 7,
+        max_bytes: int = 4000,
+    ) -> str:
+        """Read zero-token per-workstream summary files (`<state_dir>/workstreams/<slug>.md`).
+
+        Without `key`: returns a one-line-per-workstream overview for workstreams active in the last
+        `since_days` days (0 = all), newest first, bounded to `max_bytes`.
+        With `key`: returns the full Markdown file for that `session_key`, bounded to `max_bytes`
+        (dropping oldest turns first when trimmed so header, latest turns, open issues, and
+        needs_decision stay visible). Run `ztc-wf workstreams --rebuild` to populate from history.
+
+        Args:
+            key: Optional `session_key` to inspect in full.
+            since_days: Recency window in days for the overview (default 7; 0 = all). Ignored when `key` is set.
+            max_bytes: UTF-8 byte cap (256-40000, default 4000).
+        """
+        try:
+            ok, text, _ = await asyncio.to_thread(
+                manager.workstreams_view,
+                key=key,
+                since_days=since_days,
+                max_bytes=max_bytes,
+            )
+            return text if ok else _dump({"error": text})
+        except ValueError as exc:
+            return _dump({"error": str(exc)})
+
+    @mcp.tool()
     async def wf_manage_sessions(action: Literal["list", "reset"] = "list",
                                  session_key: Optional[str] = None) -> str:
         """List workstream sessions (session_key -> agy conversation) or reset one to start fresh.

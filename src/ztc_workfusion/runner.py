@@ -52,6 +52,7 @@ from .process_utils import (CREATE_SUSPENDED, KillOnCloseJob, kill_process_tree,
                             resume_process, sample_job_processes)
 from .session_store import SessionStore
 from .verify import load_evidence, script_launches, verify_report
+from .workstreams import update_workstream
 
 _VERSION_CACHE: dict[tuple[str, ...], Optional[str]] = {}
 _VERSION_LOCK = threading.Lock()
@@ -304,6 +305,25 @@ class StatusWriter:
 def _jobs_index_dir_from_rt(rt: dict[str, Any]) -> Path:
     state_dir = Path(rt["state_dir"]) if rt.get("state_dir") else Path(rt["sessions_file"]).parent
     return Path(rt["jobs_index_dir"]) if rt.get("jobs_index_dir") else (state_dir / "jobs")
+
+
+def _refresh_workstream_quiet(spec: dict[str, Any], rt: dict[str, Any], files: JobFiles) -> None:
+    """Best-effort atomic rewrite of `<state_dir>/workstreams/<slug>.{json,md}` (skips keyless jobs)."""
+    skey = spec.get("session_key")
+    if not isinstance(skey, str) or not skey.strip():
+        return
+    try:
+        state_dir = Path(rt["state_dir"]) if rt.get("state_dir") else Path(rt["sessions_file"]).parent
+        locks_dir = Path(rt["locks_dir"]) if rt.get("locks_dir") else (state_dir / "locks")
+        update_workstream(
+            state_dir=state_dir,
+            locks_dir=locks_dir,
+            jobs_index_dir=_jobs_index_dir_from_rt(rt),
+            session_key=skey,
+            extra_job_dirs=(files.dir,),
+        )
+    except Exception as exc:  # noqa: BLE001
+        _append_runner_log(files, f"workstream update skipped: {exc}")
 
 
 def _refresh_claude_session_title(
@@ -638,6 +658,8 @@ def _commit_cancelled_park_without_run(
             )
         except (OSError, TimeoutError) as exc:
             _append_runner_log(files, f"could not update sessions.json on parked cancel: {exc}")
+    if committed:
+        _refresh_workstream_quiet(spec, rt, files)
 
 
 def run_job(job_dir: Path) -> None:
@@ -684,14 +706,15 @@ def run_job(job_dir: Path) -> None:
             if not _valid_park_state_snapshot(pstate, spec=spec):
                 _remove_park_state(files)
                 _clear_recover_stamp(files)
-                sw.commit(
+                if sw.commit(
                     spec, None, None,
                     status=JobStatus.FAILED.value,
                     error=(
                         "Cannot recover PARKED job: runner died during PARKED->RUNNING transition or "
                         "park_state.json is missing/invalid (at-most-once resume guard)."
                     ),
-                )
+                ):
+                    _refresh_workstream_quiet(spec, rt, files)
                 return
             assert isinstance(pstate, dict)
             # Re-acquire ONLY session_lock while recovering a PARKED job (do NOT consume a slot until wake!).
@@ -726,8 +749,9 @@ def run_job(job_dir: Path) -> None:
             updated_cs = _refresh_claude_session_title(sw, spec, _jobs_index_dir_from_rt(rt))
             if updated_cs is not None:
                 extra["claude_session"] = updated_cs
-            sw.commit(spec, None, None, status=JobStatus.CANCELLED.value,
-                      error=_cancel_reason(files) or "Cancelled before start.", **extra)
+            if sw.commit(spec, None, None, status=JobStatus.CANCELLED.value,
+                         error=_cancel_reason(files) or "Cancelled before start.", **extra):
+                _refresh_workstream_quiet(spec, rt, files)
             return
         _execute(spec, files, sw, rt, locks)
     finally:
@@ -1076,6 +1100,7 @@ def _run_attempt(
             if sw.data.get("started_at") is None:
                 start_fields["started_at"] = start_epoch
             sw.update(force=True, **start_fields)
+            _refresh_workstream_quiet(spec, spec.get("runtime") or {}, files)
 
             running = proc
 
@@ -2695,6 +2720,7 @@ def _execute(
         if not upd_ok and sw.externally_terminated:
             externally_terminated = True
             return False
+        _refresh_workstream_quiet(spec, rt, files)
         return True
 
     while True:
@@ -2823,6 +2849,21 @@ def _execute(
                     "wait_for": norm_park["wait_for"],
                     "resume_prompt": norm_park["resume_prompt"],
                     "summary": turn_summary,
+                    "open_issues": [
+                        str(x).strip()[:300]
+                        for x in (cand_report.get("open_issues") or [])[:20]
+                        if isinstance(x, str) and x.strip()
+                    ],
+                    "needs_decision": [
+                        str(x).strip()[:300]
+                        for x in (cand_report.get("needs_decision") or [])[:20]
+                        if isinstance(x, str) and x.strip()
+                    ],
+                    "numbers": [
+                        {"name": str(n.get("name") or "?")[:40], "value": str(n.get("value") if n.get("value") is not None else "")[:32]}
+                        for n in (cand_report.get("numbers") or [])[:12]
+                        if isinstance(n, dict)
+                    ],
                     "park_count": next_park_count,
                     "park_resumes": park_resumes,
                     "parked_seconds_total": parked_seconds_total,
@@ -2934,6 +2975,7 @@ def _execute(
 
                 # Release ONLY the concurrency slot; KEEP session_lock, queue_entry, and runner.lock.
                 locks.release_slot()
+                _refresh_workstream_quiet(spec, rt, files)
                 if cand_report.get("notes_suggestions"):
                     try:
                         added_notes = append_notes_suggestions(
@@ -3147,6 +3189,8 @@ def _execute(
                 )
         except (OSError, TimeoutError) as exc:
             _append_runner_log(files, f"sessions.json upsert after commit failed: {exc}")
+    if committed:
+        _refresh_workstream_quiet(spec, rt, files)
 
 
 def _is_earlier_job(
@@ -3425,6 +3469,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 qe = _queue_entry(spec)
                 if qe is not None:
                     _unlink_quiet(qe)
+                _refresh_workstream_quiet(spec, spec["runtime"], files)
         return 1
     except Exception as exc:  # always leave a terminal status behind on unexpected bugs (avoids crash-respawn loops)
         log_fh.write(traceback.format_exc())
@@ -3455,6 +3500,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                         )
                     except Exception:
                         pass
+                _refresh_workstream_quiet(spec, spec["runtime"], files)
         return 1
     finally:
         log_fh.write(f"{utc_timestamp()} runner exit\n")

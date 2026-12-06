@@ -13,6 +13,7 @@
   python -m ztc_workfusion.cli gpu       [--host HOST] [--json]         # probe default SSH host GPU & gq status now
   python -m ztc_workfusion.cli digest    [--all] [--no-mark]            # compact digest of unseen finished + active jobs
   python -m ztc_workfusion.cli notes     [--workspace DIR] [--accept ID... --to FILE | --reject ID... | --clear-ids ID...]
+  python -m ztc_workfusion.cli workstreams [KEY] [--since-days N] [--max-bytes 4000] [--rebuild] [--json]
   python -m ztc_workfusion.cli origins   [--backfill] [--state-dir DIR]  # list/backfill submitting Claude session
 
 `wait` is meant to run as a background Bash task: Claude Code re-invokes the coordinator when it
@@ -120,9 +121,17 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_notes.add_argument("--to", dest="target", default=None,
                          help="target file for --accept (default: <workspace>/GEMINI.md)")
     p_notes.add_argument("--json", dest="as_json", action="store_true")
+    p_ws = sub.add_parser("workstreams", help="overview, view, or rebuild zero-token workstream summary files")
+    p_ws.add_argument("key", nargs="?", default=None, help="optional session_key to print full bounded file")
+    p_ws.add_argument("--since-days", type=float, default=7.0,
+                      help="recency filter in days for overview (default 7; 0 = all)")
+    p_ws.add_argument("--max-bytes", type=int, default=4000)
+    p_ws.add_argument("--rebuild", action="store_true",
+                      help="regenerate all workstream files from existing indexed job dirs")
+    p_ws.add_argument("--json", dest="as_json", action="store_true")
     # also accept --state-dir after the subcommand
     for p in (p_wait, p_supervise, p_status, p_list, p_cancel, p_resolve, p_audit, p_origins,
-              p_flag_fp, p_flag_stats, p_gpu, p_digest, p_recover, p_notes):
+              p_flag_fp, p_flag_stats, p_gpu, p_digest, p_recover, p_notes, p_ws):
         p.add_argument("--state-dir", dest="state_dir_sub", default=None)
     args = parser.parse_args(argv)
 
@@ -313,6 +322,34 @@ def main(argv: Optional[list[str]] = None) -> int:
         sys.stderr.write(str(payload.get("error") or "Notes command failed.") + "\n")
         _print(payload)
         return 2
+    if args.cmd == "workstreams":
+        if args.rebuild:
+            summary = mgr.rebuild_workstreams()
+            if not args.key:
+                _print(summary)
+                return 0
+        try:
+            ok, text, data = mgr.workstreams_view(
+                key=args.key,
+                since_days=args.since_days,
+                max_bytes=args.max_bytes,
+            )
+        except ValueError as exc:
+            sys.stderr.write(str(exc) + "\n")
+            if args.as_json:
+                _print({"error": str(exc)})
+            return 2
+        if not ok:
+            sys.stderr.write(text + "\n")
+            if args.as_json:
+                _print({"error": text})
+            return 2
+        if args.as_json:
+            _print(data if data is not None else {"text": text})
+        else:
+            sys.stdout.write(text)
+            sys.stdout.flush()
+        return 0
     return 1
 
 

@@ -297,6 +297,10 @@ class WorkfusionConfig:
     def digest_seen_lock(self) -> Path:
         return self.locks_dir / "digest_seen.lock"
 
+    @property
+    def workstreams_dir(self) -> Path:
+        return self.state_dir / "workstreams"
+
     def agy_argv(self) -> list[str]:
         return list(self.agy_command_prefix) if self.agy_command_prefix else [self.agy_bin]
 
