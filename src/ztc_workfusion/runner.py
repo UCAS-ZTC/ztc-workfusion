@@ -28,6 +28,7 @@ import traceback
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
+import ztc_workfusion
 from . import claude_origin
 from .agy_runner import (StreamTracker, build_agy_command, build_clean_worker_env,
                          build_stall_resume_prompt, classify_failure, extract_report,
@@ -712,6 +713,7 @@ def run_job(job_dir: Path) -> None:
         "runner_pid": os.getpid(),
         "runner_identity": process_identity(os.getpid()),
         "runner_started_at": _now(),
+        "tool_version": ztc_workfusion.__version__,
     }
     if is_park_recovery and base.get("status") != JobStatus.PARKED.value:
         init_fields["status"] = JobStatus.PARKED.value
@@ -3628,6 +3630,12 @@ def write_full_result(files: JobFiles, spec: dict[str, Any], status: dict[str, A
         payload["last_stall"] = status["last_stall"]
     if status.get("supervisor_log"):
         payload["supervisor_log"] = status["supervisor_log"]
+    sv = spec.get("server_version") or status.get("server_version")
+    if isinstance(sv, str) and sv.strip():
+        payload["server_version"] = sv.strip()
+    tv = status.get("tool_version")
+    if isinstance(tv, str) and tv.strip():
+        payload["tool_version"] = tv.strip()
     if status.get("agy_version") is not None:
         payload["agy_version"] = status["agy_version"]
     if report is None:
@@ -3663,7 +3671,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 3  # another runner owns this job
     log_fh = open(files.runner_log, "a", encoding="utf-8")
     try:
-        log_fh.write(f"{utc_timestamp()} runner pid={os.getpid()} start\n")
+        log_fh.write(f"{utc_timestamp()} runner pid={os.getpid()} version={ztc_workfusion.__version__} start\n")
         log_fh.flush()
         run_job(files.dir)
         return 0
@@ -3674,6 +3682,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             return 130
         log_fh.write(traceback.format_exc())
         if not is_terminal_value(st.get("status")):
+            st.setdefault("tool_version", ztc_workfusion.__version__)
             st.update(status=JobStatus.FAILED.value, finished_at=_now(), parked=None,
                       error=f"Runner interrupted: {type(exc).__name__}: {exc}")
             spec = read_json(files.spec) or {"job_id": st.get("job_id")}
@@ -3694,6 +3703,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         if not is_terminal_value(st.get("status")):
             _remove_park_state(files)
             _clear_recover_stamp(files)
+            st.setdefault("tool_version", ztc_workfusion.__version__)
             st.update(status=JobStatus.FAILED.value, finished_at=_now(), parked=None,
                       error=f"Runner crashed: {type(exc).__name__}: {exc}")
             spec = read_json(files.spec) or {"job_id": st.get("job_id")}

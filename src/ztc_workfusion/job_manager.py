@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
+import ztc_workfusion
 from . import claude_origin
 from .agy_runner import build_prompt_document, normalize_fuse_mode, probe_agy_version
 from .brief_templates import expand_brief_template
@@ -104,6 +105,12 @@ def _valid_claude_session(value: Any) -> Optional[dict[str, Any]]:
     return None
 
 
+def _clean_version(value: Any) -> Optional[str]:
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
 class JobManager:
     def __init__(self, config: WorkfusionConfig) -> None:
         self.config = config
@@ -140,6 +147,22 @@ class JobManager:
         idx = self.store.read_entry(job_id)
         if idx is not None and isinstance(idx.get("write_scope"), list):
             return list(idx["write_scope"])
+        return None
+
+    def _server_version_for(
+        self,
+        files: JobFiles,
+        st: dict[str, Any],
+        full: Optional[dict[str, Any]] = None,
+    ) -> Optional[str]:
+        for src in (full, st):
+            if isinstance(src, dict):
+                v = _clean_version(src.get("server_version"))
+                if v is not None:
+                    return v
+        sp = read_json(files.spec, default=None)
+        if isinstance(sp, dict):
+            return _clean_version(sp.get("server_version"))
         return None
 
     def _find_active_scope_conflicts(
@@ -730,6 +753,7 @@ class JobManager:
                 jspec: dict[str, Any] = {
                     "job_id": jid, "task_title": task_title.strip(), "model": chosen_model,
                     "priority": chosen_priority,
+                    "server_version": ztc_workfusion.__version__,
                     "workspace_dir": str(ws), "session_key": key, "read_only": bool(read_only),
                     "ssh_hosts": list(hosts), "fuse_review": fuse_mode,
                     "fuse_review_focus": fuse_review_focus, "created_at": now,
@@ -821,6 +845,7 @@ class JobManager:
             "status": JobStatus.QUEUED.value,
             "model": chosen_model,
             "priority": chosen_priority,
+            "server_version": spec.get("server_version"),
             "read_only": bool(read_only),
             "ssh_hosts": list(hosts),
             "session_key": key,
@@ -918,6 +943,13 @@ class JobManager:
                 full["brief_template"] = st["brief_template"]
             if "priority" not in full:
                 full["priority"] = normalize_priority_safe(st.get("priority"))
+            sv = self._server_version_for(files, st, full)
+            if sv is not None:
+                full["server_version"] = sv
+            if not _clean_version(full.get("tool_version")):
+                tv = _clean_version(st.get("tool_version"))
+                if tv is not None:
+                    full["tool_version"] = tv
             for pk in ("park_count", "park_resumes", "parked_seconds_total", "park_rejection",
                        "park_resume_model", "park_resume_models"):
                 if pk not in full and st.get(pk) is not None:
@@ -941,6 +973,8 @@ class JobManager:
             "park_resume_model": st.get("park_resume_model"),
             "park_resume_models": st.get("park_resume_models") or None,
             "priority": normalize_priority_safe(st.get("priority")),
+            "server_version": self._server_version_for(files, st),
+            "tool_version": _clean_version(st.get("tool_version")),
             "brief_template": st.get("brief_template"),
             "claude_session": self._claude_session_for(job_id, st),
             "elapsed_seconds": round(time.time() - float(st.get("started_at") or st.get("created_at") or time.time()), 1),
@@ -1453,6 +1487,12 @@ class JobManager:
             }
             if st.get("stall_minutes") is not None:
                 row["stall_minutes"] = st["stall_minutes"]
+            sv = self._server_version_for(files, st)
+            if sv is not None:
+                row["server_version"] = sv
+            tv = _clean_version(st.get("tool_version"))
+            if tv is not None:
+                row["tool_version"] = tv
             if st.get("brief_template"):
                 row["brief_template"] = st["brief_template"]
             if st.get("park_count"):
@@ -1738,8 +1778,10 @@ class JobManager:
                     finished.append(build_finished_item(
                         jid, st, full_dict, str(files.full_result),
                         resolved=files.resolution.exists(), now_epoch=now,
+                        server_version=self._server_version_for(files, st, full_dict),
                     ))
                 elif include_running:
+                    sv = self._server_version_for(files, st)
                     if job_effectively_parked(files, st):
                         st_view = dict(st)
                         if not isinstance(st_view.get("parked"), dict):
@@ -1748,9 +1790,10 @@ class JobManager:
                                 st_view["parked"] = pobj
                         parked.append(build_parked_item(
                             jid, st_view, now_epoch=now, runner_is_alive=runner_alive(files),
+                            server_version=sv,
                         ))
                     else:
-                        active.append(build_active_item(jid, st, now_epoch=now))
+                        active.append(build_active_item(jid, st, now_epoch=now, server_version=sv))
             except Exception:  # noqa: BLE001 - one corrupt job must never break the digest
                 continue
 

@@ -305,6 +305,27 @@ def _fmt_priority_part(val: Any, *, show_normal: bool = True) -> str:
     return ""
 
 
+def _clean_version(val: Any) -> Optional[str]:
+    if not isinstance(val, str):
+        return None
+    cleaned = " ".join(val.split())
+    return cleaned[:24] if cleaned else None
+
+
+def _fmt_version_part(server_version: Any, tool_version: Any, *, show: bool = True) -> str:
+    if not show:
+        return ""
+    sv = _clean_version(server_version)
+    tv = _clean_version(tool_version)
+    if sv and tv:
+        return f" | srv={sv}/tool={tv}"
+    if sv:
+        return f" | srv={sv}"
+    if tv:
+        return f" | tool={tv}"
+    return ""
+
+
 def format_finished_block(
     item: dict[str, Any],
     *,
@@ -314,6 +335,7 @@ def format_finished_block(
     max_blocking: int = 3,
     flag_text_cap: int = 130,
     show_normal_priority: bool = True,
+    show_versions: bool = True,
 ) -> str:
     """Format one finished job as a compact multi-line block."""
     jid = str(item["job_id"])
@@ -329,7 +351,10 @@ def format_finished_block(
     prio_part = _fmt_priority_part(item.get("priority"), show_normal=show_normal_priority)
     sm_s = _fmt_stall_minutes(item.get("stall_minutes"))
     sm_part = f" | stall_minutes={sm_s}" if sm_s is not None else ""
-    lines = [f'[{sid}] "{title}" | {st_label} | {min_s}{prio_part}{sm_part}']
+    ver_part = _fmt_version_part(
+        item.get("server_version"), item.get("tool_version"), show=show_versions,
+    )
+    lines = [f'[{sid}] "{title}" | {st_label} | {min_s}{prio_part}{sm_part}{ver_part}']
 
     summary = item.get("summary")
     error = item.get("error")
@@ -396,6 +421,7 @@ def format_active_line(
     title_cap: int = 44,
     act_cap: int = 80,
     show_normal_priority: bool = True,
+    show_versions: bool = True,
 ) -> str:
     jid = str(item["job_id"])
     title = _one_line(item.get("title") or "", title_cap)
@@ -409,7 +435,10 @@ def format_active_line(
     prio_part = _fmt_priority_part(item.get("priority"), show_normal=show_normal_priority)
     sm_s = _fmt_stall_minutes(item.get("stall_minutes"))
     sm_part = f" | stall_minutes={sm_s}" if sm_s is not None else ""
-    return f'- {jid} "{title}" | {status} | {min_s}{prio_part}{sm_part} | tools={tools} | {act} | stall={stall_s}'
+    ver_part = _fmt_version_part(
+        item.get("server_version"), item.get("tool_version"), show=show_versions,
+    )
+    return f'- {jid} "{title}" | {status} | {min_s}{prio_part}{sm_part}{ver_part} | tools={tools} | {act} | stall={stall_s}'
 
 
 def build_finished_item(
@@ -420,6 +449,7 @@ def build_finished_item(
     *,
     resolved: bool = False,
     now_epoch: Optional[float] = None,
+    server_version: Optional[str] = None,
 ) -> dict[str, Any]:
     now = time.time() if now_epoch is None else float(now_epoch)
     start = _safe_float(st.get("started_at")) or _safe_float(st.get("created_at"))
@@ -454,6 +484,15 @@ def build_finished_item(
         error = st["error"].strip()
     raw_prio = st.get("priority") or (full.get("priority") if isinstance(full, dict) else None)
     prio = "high" if isinstance(raw_prio, str) and raw_prio.strip().lower() == "high" else "normal"
+    sv = (
+        _clean_version(server_version)
+        or (_clean_version(full.get("server_version")) if isinstance(full, dict) else None)
+        or _clean_version(st.get("server_version"))
+    )
+    tv = (
+        _clean_version(st.get("tool_version"))
+        or (_clean_version(full.get("tool_version")) if isinstance(full, dict) else None)
+    )
     return {
         "job_id": job_id,
         "title": st.get("title") or (full.get("title") if isinstance(full, dict) else "") or "",
@@ -464,6 +503,8 @@ def build_finished_item(
         "stall_minutes": _safe_float(st.get("stall_minutes")) or (
             _safe_float(full.get("stall_minutes")) if isinstance(full, dict) else None
         ),
+        "server_version": sv,
+        "tool_version": tv,
         "finished_at": end if end is not None else 0.0,
         "summary": summary,
         "error": error,
@@ -474,7 +515,13 @@ def build_finished_item(
     }
 
 
-def build_active_item(job_id: str, st: dict[str, Any], *, now_epoch: Optional[float] = None) -> dict[str, Any]:
+def build_active_item(
+    job_id: str,
+    st: dict[str, Any],
+    *,
+    now_epoch: Optional[float] = None,
+    server_version: Optional[str] = None,
+) -> dict[str, Any]:
     now = time.time() if now_epoch is None else float(now_epoch)
     start = _safe_float(st.get("started_at")) or _safe_float(st.get("created_at"))
     minutes = round(max(0.0, now - start) / 60.0, 1) if start is not None else None
@@ -493,6 +540,8 @@ def build_active_item(job_id: str, st: dict[str, Any], *, now_epoch: Optional[fl
         "priority": prio,
         "minutes": minutes,
         "stall_minutes": _safe_float(st.get("stall_minutes")),
+        "server_version": _clean_version(server_version) or _clean_version(st.get("server_version")),
+        "tool_version": _clean_version(st.get("tool_version")),
         "tool_calls": tc,
         "activity": _activity_summary(st),
         "open_stall": is_open,
@@ -527,7 +576,7 @@ def _pack_finished(items: list[dict[str, Any]], budget: int) -> tuple[list[str],
                 cand = format_finished_block(
                     item, title_cap=tcap, summary_cap=scap,
                     max_nums=mnums, max_blocking=mblk, flag_text_cap=fcap,
-                    show_normal_priority=False,
+                    show_normal_priority=False, show_versions=False,
                 )
                 if _utf8_len(cand) <= budget:
                     blocks.append(cand)
@@ -555,6 +604,7 @@ def build_parked_item(
     *,
     now_epoch: Optional[float] = None,
     runner_is_alive: bool = True,
+    server_version: Optional[str] = None,
 ) -> dict[str, Any]:
     now = time.time() if now_epoch is None else float(now_epoch)
     parked = st.get("parked") if isinstance(st.get("parked"), dict) else {}
@@ -578,6 +628,8 @@ def build_parked_item(
         "title": st.get("title") or "",
         "status": "PARKED",
         "priority": prio,
+        "server_version": _clean_version(server_version) or _clean_version(st.get("server_version")),
+        "tool_version": _clean_version(st.get("tool_version")),
         "since": since,
         "until": until,
         "parked_seconds": parked_s,
@@ -598,6 +650,7 @@ def format_parked_line(
     title_cap: int = 36,
     wait_cap: int = 72,
     show_normal_priority: bool = True,
+    show_versions: bool = True,
 ) -> str:
     jid = str(item["job_id"])
     title = _one_line(item.get("title") or "", title_cap)
@@ -609,8 +662,11 @@ def format_parked_line(
     wait_s = _one_line(item.get("waiting") or "(no conditions)", wait_cap)
     until_iso = format_utc_iso(item.get("until"))
     prio_part = _fmt_priority_part(item.get("priority"), show_normal=show_normal_priority)
+    ver_part = _fmt_version_part(
+        item.get("server_version"), item.get("tool_version"), show=show_versions,
+    )
     line = (
-        f'- {jid} "{title}" | parked since={since_iso} ({dur_s}){prio_part} '
+        f'- {jid} "{title}" | parked since={since_iso} ({dur_s}){prio_part}{ver_part} '
         f"| #{pc} {done}/{total} | wait={wait_s} | until={until_iso}"
     )
     if item.get("wake_reason"):
@@ -641,7 +697,9 @@ def _pack_parked(items: list[dict[str, Any]], budget: int) -> list[str]:
             continue
         if not lines:
             for tcap, wcap in ((24, 42), (16, 24), (10, 12)):
-                cand = format_parked_line(item, title_cap=tcap, wait_cap=wcap, show_normal_priority=False)
+                cand = format_parked_line(
+                    item, title_cap=tcap, wait_cap=wcap, show_normal_priority=False, show_versions=False,
+                )
                 if _utf8_len(cand) <= budget:
                     lines.append(cand)
                     break
@@ -665,7 +723,9 @@ def _pack_active(items: list[dict[str, Any]], budget: int) -> list[str]:
             continue
         if not lines:
             for tcap, acap in ((28, 45), (18, 24), (12, 12)):
-                cand = format_active_line(item, title_cap=tcap, act_cap=acap, show_normal_priority=False)
+                cand = format_active_line(
+                    item, title_cap=tcap, act_cap=acap, show_normal_priority=False, show_versions=False,
+                )
                 if _utf8_len(cand) <= budget:
                     lines.append(cand)
                     break
