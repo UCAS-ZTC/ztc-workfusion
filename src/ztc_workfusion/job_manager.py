@@ -1329,6 +1329,7 @@ class JobManager:
                 [(str(park_rej["code"]), str(park_rej["text"]))]
                 if park_rej and park_rej.get("code") and park_rej.get("text") else None
             )
+            job_end_epoch = st.get("finished_at") if st.get("finished_at") is not None else full.get("finished_at")
             ver = verify_report(
                 report=report, ev=ev, job_id=job_id, read_only=bool(spec.get("read_only")),
                 fuse_mode=str(spec.get("fuse_review") or ("required" if spec.get("require_fuse_review") else "off")),
@@ -1337,7 +1338,8 @@ class JobManager:
                 gq_root=self.config.gq_root, remote=self.config.verify_remote,
                 workspace_dir=spec.get("workspace_dir"), rules_file=rules_cfg, brief_text=brief_text,
                 write_scope=spec.get("write_scope"),
-                extra_flags=extra_vflags)
+                extra_flags=extra_vflags,
+                job_end_epoch=job_end_epoch)
         gq_root = rt["gq_root"] if "gq_root" in rt else self.config.gq_root
         return {
             "job_id": job_id, "status": st.get("status"), "title": st.get("title"),

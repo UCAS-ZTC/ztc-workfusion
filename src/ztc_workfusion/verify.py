@@ -25,6 +25,7 @@ import posixpath
 import re
 import shlex
 import subprocess
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Optional
@@ -34,6 +35,7 @@ from .guardrails import (_flag_value, _is_null_sink, _local_pipe_write_targets, 
                          cmd_name, evaluate_guardrails, is_remote_spec, parse_transfer_args,
                          shell_tokens, split_redirections, split_segments, strip_command_wrappers,
                          unwrap_ssh)
+from .number_source import recheck_numbers_on_source
 from .scope import ScopeEntry, _seg_matches_literal, parse_scope_entry, path_in_scope
 
 WRITE_TOOLS = frozenset({"write_file", "edit_file", "write_to_file", "replace_file_content",
@@ -77,12 +79,16 @@ FLAG_SEVERITIES: dict[str, str] = {
     "outcome_failed_checks": "blocking",
     "number_not_found": "blocking",
     "number_source_untouched": "info",
+    "number_source_mismatch": "blocking",
+    "number_source_unreadable": "info",
+    "number_scale_mismatch": "info",
     "server_check_failed": "blocking",
     "change_untouched": "info",
     "change_missing": "blocking",
     "change_unreadable": "blocking",
     "change_moved": "info",
     "change_md5_mismatch": "blocking",
+    "md5_transcription": "info",
     "change_outside_scope": "blocking",
     "server_job_log_missing": "blocking",
     "gq_job_missing": "blocking",
@@ -112,6 +118,9 @@ _LEGACY_FLAG_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"^outcome 'success' but failed checks:"), "outcome_failed_checks"),
     (re.compile(r"^\d+ number\(s\) not found verbatim"), "number_not_found"),
     (re.compile(r"^\d+ number source\(s\) never touched"), "number_source_untouched"),
+    (re.compile(r"^number source mismatch "), "number_source_mismatch"),
+    (re.compile(r"^number source unreadable "), "number_source_unreadable"),
+    (re.compile(r"^number scale mismatch "), "number_scale_mismatch"),
     (re.compile(r"^server check on .+ failed:"), "server_check_failed"),
     (re.compile(r"^reported change never touched"), "change_untouched"),
     (re.compile(r"^reported change moved:"), "change_moved"),
@@ -119,6 +128,7 @@ _LEGACY_FLAG_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"^reported change unreadable on "), "change_unreadable"),
     (re.compile(r"^reported change outside write_scope"), "change_outside_scope"),
     (re.compile(r"^md5 mismatch "), "change_md5_mismatch"),
+    (re.compile(r"^reported md5 differs from the actual one in "), "md5_transcription"),
     (re.compile(r"^log of server job .+ not found:"), "server_job_log_missing"),
     (re.compile(r"^gq job .+ has no queue record"), "gq_job_missing"),
     (re.compile(r"^gq job .+: reported "), "gq_job_state_mismatch"),
@@ -918,6 +928,60 @@ def _computed_ok(computed_by: Any, ev: Evidence) -> bool:
 
 # ------------------------------------------------------------------------------------------- servers
 
+_MD5_HEX_RE = re.compile(r"^[0-9a-f]{32}$")
+_EPOCH_RE = re.compile(r"^\d+(?:\.\d+)?$")
+_MD5_TRANSCRIPTION_MAX_DIFF = 3
+
+
+def _parse_epoch(raw: Any) -> Optional[float]:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        return val if (val == val and abs(val) != float("inf")) else None
+    s = str(raw).strip()
+    if not s or not _EPOCH_RE.match(s):
+        return None
+    try:
+        val = float(s)
+    except ValueError:
+        return None
+    return val if (val == val and abs(val) != float("inf")) else None
+
+
+def _local_mtime(path: str) -> Optional[float]:
+    try:
+        return float(os.stat(path).st_mtime)
+    except OSError:
+        return None
+
+
+def _md5_hex_diff_count(claimed: str, actual: str) -> Optional[int]:
+    c = claimed.strip().lower()
+    a = actual.strip().lower()
+    if not (_MD5_HEX_RE.match(c) and _MD5_HEX_RE.match(a)):
+        return None
+    return sum(1 for x, y in zip(c, a) if x != y)
+
+
+def _transcription_diff(
+    claimed: str, actual: str, mtime: Optional[float], effective_job_end: Optional[float]
+) -> Optional[int]:
+    """Return Hamming hex diff (`1..3`) when a mismatch qualifies as an info `md5_transcription`.
+
+    Fails closed (returns None -> blocking `change_md5_mismatch`) if either digest is not 32 hex
+    chars, diff > 3, `mtime` is unknown, or `mtime > effective_job_end`.
+    """
+    diff = _md5_hex_diff_count(claimed, actual)
+    if diff is None or diff < 1 or diff > _MD5_TRANSCRIPTION_MAX_DIFF:
+        return None
+    if mtime is None or effective_job_end is None:
+        return None
+    if mtime > effective_job_end:
+        return None
+    return diff
+
+
 def _local_md5(path: str) -> str:
     p = Path(path)
     try:
@@ -960,13 +1024,29 @@ def _q_remote(path: str) -> str:
 
 def remote_probe(host: str, md5_paths: Iterable[str], log_paths: Iterable[str], gq_ids: Iterable[str],
                  gq_root: str, timeout: float = 60.0) -> dict[tuple[str, str], str]:
-    """One ssh round trip: {("MD5", path): md5|MISSING, ("LOG", path): OK|MISSING, ("GQ", id): state|MISSING}."""
+    """One ssh round trip: {("MD5", path): md5|DIR|MISSING, ("MTIME", path): epoch, ("NOW", "."): epoch,
+    ("LOG", path): OK|MISSING, ("GQ", id): state|MISSING}."""
+    md5_list = list(md5_paths)
     lines = ["set +e"]
-    for p in md5_paths:
-        lines.append(f"if [ -f {_q_remote(p)} ]; then printf 'MD5\\t%s\\t%s\\n' {shlex.quote(p)} "
-                     f"\"$(md5sum < {_q_remote(p)} | cut -d' ' -f1)\"; "
-                     f"elif [ -d {_q_remote(p)} ]; then printf 'MD5\\t%s\\tDIR\\n' {shlex.quote(p)}; "
-                     f"else printf 'MD5\\t%s\\tMISSING\\n' {shlex.quote(p)}; fi")
+    if md5_list:
+        lines.append(
+            "n=\"$(date +%s.%N 2>/dev/null)\"; "
+            "case \"$n\" in *[!0-9.]*|\"\"|*.*.*) n=\"$(date +%s 2>/dev/null)\";; esac; "
+            "[ -n \"$n\" ] && printf 'NOW\\t.\\t%s\\n' \"$n\""
+        )
+    for p in md5_list:
+        qp = _q_remote(p)
+        sp = shlex.quote(p)
+        lines.append(
+            f"if [ -f {qp} ]; then "
+            f"printf 'MD5\\t%s\\t%s\\n' {sp} \"$(md5sum < {qp} | cut -d' ' -f1)\"; "
+            f"mt=\"$(stat -c '%.Y' {qp} 2>/dev/null)\"; "
+            f"case \"$mt\" in *[!0-9.]*|\"\"|*.*.*) "
+            f"mt=\"$(stat -c '%Y' {qp} 2>/dev/null || stat -f '%m' {qp} 2>/dev/null)\";; esac; "
+            f"[ -n \"$mt\" ] && printf 'MTIME\\t%s\\t%s\\n' {sp} \"$mt\"; "
+            f"elif [ -d {qp} ]; then printf 'MD5\\t%s\\tDIR\\n' {sp}; "
+            f"else printf 'MD5\\t%s\\tMISSING\\n' {sp}; fi"
+        )
     for p in log_paths:
         lines.append(f"if [ -e {_q_remote(p)} ]; then printf 'LOG\\t%s\\tOK\\n' {shlex.quote(p)}; "
                      f"else printf 'LOG\\t%s\\tMISSING\\n' {shlex.quote(p)}; fi")
@@ -2344,10 +2424,14 @@ def verify_report(*, report: dict[str, Any], ev: Evidence, job_id: str, read_onl
                   remote: bool = True, workspace_dir: Optional[str] = None,
                   rules_file: Optional[str] = None, brief_text: str = "",
                   write_scope: Optional[Iterable[str]] = None,
-                  extra_flags: Optional[Iterable[tuple[str, str]]] = None) -> dict[str, Any]:
+                  extra_flags: Optional[Iterable[tuple[str, str]]] = None,
+                  job_end_epoch: Optional[float] = None) -> dict[str, Any]:
     details: list[dict[str, str]] = []
     checked: dict[str, Any] = {}
     hosts = list(ssh_hosts)
+    explicit_end = _parse_epoch(job_end_epoch)
+    local_now = time.time()
+    local_end = explicit_end if explicit_end is not None else local_now
 
     def add_flag(code: str, text: str) -> None:
         details.append(make_flag_detail(code, text))
@@ -2408,6 +2492,15 @@ def verify_report(*, report: dict[str, Any], ev: Evidence, job_id: str, read_onl
             + ", ".join(bad_sources[:5]) + (" …" if len(bad_sources) > 5 else ""),
         )
 
+    source_records: list[dict[str, Any]] = []
+    if numbers:
+        source_records, source_summary, source_flags = recheck_numbers_on_source(
+            numbers, ssh_hosts=hosts, remote=remote,
+        )
+        checked["numbers_on_source"] = source_summary
+        for scode, stext in source_flags:
+            add_flag(scode, stext)
+
     # files and jobs on disk / servers
     declared_scope, allowed_scope = (
         ([], []) if read_only else _build_allowed_scope(write_scope, artifacts_dir, workspace_dir, hosts)
@@ -2451,17 +2544,84 @@ def verify_report(*, report: dict[str, Any], ev: Evidence, job_id: str, read_onl
         if gq_root and j.get("id") and "gq" in str(j.get("kind") or "gq").lower() and not _CTRL.search(str(j["id"])):
             slot["gq"].append(str(j["id"]))
     probe: dict[tuple[str, str, str], str] = {}
+    probe_now_local: dict[str, float] = {}
     if remote:
         for host, want in per_host.items():
             try:
+                probe_now_local[host] = time.time()
                 for k, v in remote_probe(host, want["md5"], want["log"], want["gq"], gq_root or "").items():
                     probe[(host,) + k] = v
             except Exception as exc:  # noqa: BLE001 - verification must never break the job
                 add_flag("server_check_failed", f"server check on {host} failed: {type(exc).__name__}: {str(exc)[:120]}")
+
+    def _remote_end(host: str, pmap: dict[tuple[str, str, str], str], sampled_local: float) -> float:
+        rnow = _parse_epoch(pmap.get((host, "NOW", ".")))
+        if explicit_end is None:
+            return rnow if rnow is not None else sampled_local
+        if rnow is not None:
+            return explicit_end + (rnow - sampled_local)
+        return explicit_end
+
+    changes_md5: list[dict[str, Any]] = []
     touched_files = (touched + "\n" + "\n".join(ev.writes).lower())
     report_summary = str(report.get("summary") or "")
-    md5_ok = md5_total = 0
+    md5_ok = md5_total = md5_transcriptions = 0
     missing_changes: list[tuple[str, str, str, str]] = []
+
+    def _check_digest(
+        target_host: str,
+        target_path: str,
+        disp_path: str,
+        claimed_md5: str,
+        actual_md5: str,
+        mtime: Optional[float],
+        eff_end: Optional[float],
+        *,
+        moved_from: Optional[str] = None,
+    ) -> None:
+        nonlocal md5_ok, md5_transcriptions
+        rec: dict[str, Any] = {"host": target_host, "path": target_path, "actual_md5": actual_md5}
+        if moved_from is not None:
+            rec["original_path"] = moved_from
+        if claimed_md5:
+            rec["reported_md5"] = claimed_md5
+        moved_tag = " (moved)" if moved_from is not None else ""
+        if actual_md5 == "DIR":
+            if claimed_md5:
+                rec["status"] = "mismatch"
+                add_flag(
+                    "change_md5_mismatch",
+                    f"md5 mismatch {disp_path[:95 if moved_from else 110]}{moved_tag}: "
+                    f"reported {claimed_md5[:12]}…, actual directory",
+                )
+            else:
+                rec["status"] = "dir"
+                md5_ok += 1
+        elif claimed_md5 and claimed_md5 != actual_md5:
+            diff = _transcription_diff(claimed_md5, actual_md5, mtime, eff_end)
+            if diff is not None:
+                rec["status"] = "transcription"
+                rec["diff_chars"] = diff
+                md5_transcriptions += 1
+                short_p = disp_path if len(disp_path) <= 75 else "…" + disp_path[-74:]
+                noun = "character" if diff == 1 else "characters"
+                add_flag(
+                    "md5_transcription",
+                    f"reported md5 differs from the actual one in {diff} {noun}; "
+                    f"likely a copying error; actual = {actual_md5} ({short_p}{moved_tag})",
+                )
+            else:
+                rec["status"] = "mismatch"
+                add_flag(
+                    "change_md5_mismatch",
+                    f"md5 mismatch {disp_path[:95 if moved_from else 110]}{moved_tag}: "
+                    f"reported {claimed_md5[:12]}…, actual {actual_md5[:12]}…",
+                )
+        else:
+            rec["status"] = "match" if claimed_md5 else "recorded"
+            md5_ok += 1
+        changes_md5.append(rec)
+
     for where, path, claimed, what in changes:
         if _base(path).lower() not in touched_files:
             add_flag("change_untouched", f"reported change never touched by a tool call in this job: {path[:140]}")
@@ -2473,15 +2633,14 @@ def verify_report(*, report: dict[str, Any], ev: Evidence, job_id: str, read_onl
             missing_changes.append((where, path, claimed, what))
         elif actual == "UNREADABLE":
             add_flag("change_unreadable", f"reported change unreadable on {where}: {path[:140]}")
-        elif actual == "DIR":
-            if claimed:
-                add_flag("change_md5_mismatch", f"md5 mismatch {path[:110]}: reported {claimed[:12]}…, actual directory")
-            else:
-                md5_ok += 1
-        elif claimed and claimed != actual:
-            add_flag("change_md5_mismatch", f"md5 mismatch {path[:110]}: reported {claimed[:12]}…, actual {actual[:12]}…")
         else:
-            md5_ok += 1
+            if where == "local":
+                mtime = _local_mtime(path) if actual != "DIR" else None
+                eff_end = local_end
+            else:
+                mtime = _parse_epoch(probe.get((where, "MTIME", path))) if actual != "DIR" else None
+                eff_end = _remote_end(where, probe, probe_now_local.get(where, local_now))
+            _check_digest(where, path, path, claimed, actual, mtime, eff_end)
 
     if missing_changes:
         allowed_host_set = {h.lower() for h in hosts if h and not h.startswith("-")}
@@ -2520,8 +2679,10 @@ def verify_report(*, report: dict[str, Any], ev: Evidence, job_id: str, read_onl
                     if alt not in bucket:
                         bucket.append(alt)
         move_probe: dict[tuple[str, str, str], str] = {}
+        move_now_local: dict[str, float] = {}
         for host, md5_list in followup_remote.items():
             try:
+                move_now_local[host] = time.time()
                 for k, v in remote_probe(host, md5_list, [], [], gq_root or "").items():
                     move_probe[(host,) + k] = v
             except Exception as exc:  # noqa: BLE001
@@ -2561,25 +2722,21 @@ def verify_report(*, report: dict[str, Any], ev: Evidence, job_id: str, read_onl
                 )
                 continue
             add_flag("change_moved", f"reported change moved: {old_s} -> {new_s}")
-            if new_actual is not None and new_actual != "UNREADABLE":
-                if new_actual == "DIR":
-                    if claimed:
-                        add_flag(
-                            "change_md5_mismatch",
-                            f"md5 mismatch {dest_display[:95]} (moved): reported {claimed[:12]}…, actual directory",
-                        )
-                    else:
-                        md5_ok += 1
-                elif claimed and claimed != new_actual:
-                    add_flag(
-                        "change_md5_mismatch",
-                        f"md5 mismatch {dest_display[:95]} (moved): reported {claimed[:12]}…, actual {new_actual[:12]}…",
-                    )
+            if new_actual is not None and new_actual != "UNREADABLE" and dst_host and final_path:
+                if dst_host == "local":
+                    new_mtime = _local_mtime(final_path) if new_actual != "DIR" else None
+                    new_eff_end = local_end
                 else:
-                    md5_ok += 1
+                    new_mtime = _parse_epoch(move_probe.get((dst_host, "MTIME", final_path))) if new_actual != "DIR" else None
+                    new_eff_end = _remote_end(dst_host, move_probe, move_now_local.get(dst_host, local_now))
+                _check_digest(
+                    dst_host, final_path, dest_display, claimed, new_actual, new_mtime, new_eff_end,
+                    moved_from=path,
+                )
 
     if md5_total:
-        checked["changes"] = f"{md5_ok}/{md5_total} present with matching md5"
+        tr_note = f" ({md5_transcriptions} transcription)" if md5_transcriptions else ""
+        checked["changes"] = f"{md5_ok}/{md5_total} present with matching md5{tr_note}"
     jobs_ok = jobs_total = 0
     for host, j in jobs:
         jid = str(j.get("id"))
@@ -2663,7 +2820,7 @@ def verify_report(*, report: dict[str, Any], ev: Evidence, job_id: str, read_onl
     flags = [d["text"] for d in ordered]
     if len(flags) > MAX_FLAGS:
         flags = flags[:MAX_FLAGS] + [f"…{len(flags) - MAX_FLAGS} more (wf_audit_task)"]
-    return {
+    out_ver: dict[str, Any] = {
         "ok": not ordered,
         "flags": flags,
         "flag_details": ordered[:MAX_FLAG_DETAILS],
@@ -2671,6 +2828,11 @@ def verify_report(*, report: dict[str, Any], ev: Evidence, job_id: str, read_onl
         "flags_info": len(info),
         "checked": checked,
     }
+    if source_records:
+        out_ver["numbers_on_source"] = source_records
+    if changes_md5:
+        out_ver["changes_md5"] = changes_md5
+    return out_ver
 
 
 def format_audit(a: dict[str, Any], max_bytes: int = 12000) -> str:
@@ -2700,12 +2862,37 @@ def format_audit(a: dict[str, Any], max_bytes: int = 12000) -> str:
     out.append(f"ztc-fuse: report says used={fr.get('used')} calls={fr.get('calls')}; observed calls="
                f"{a.get('fuse_calls_observed')}")
     if a.get("numbers"):
+        nos_raw = ver.get("numbers_on_source") if isinstance(ver.get("numbers_on_source"), list) else []
+        nos_by_idx = {r.get("index"): r for r in nos_raw if isinstance(r, dict) and isinstance(r.get("index"), int)}
         out.append("numbers (reported value | source | where the value occurs in the raw tool outputs):")
-        for n in a["numbers"]:
+        for idx, n in enumerate(a["numbers"]):
             evid = n.get("evidence")
+            nos = nos_by_idx.get(idx)
+            nos_tag = ""
+            if nos:
+                st = nos.get("status")
+                if st == "verified_on_source":
+                    nos_tag = " | [source: verified]"
+                elif st == "mismatch":
+                    nos_tag = f" | [source: MISMATCH actual={one(nos.get('source_value') or '', 40)}]"
+                elif st == "scale_mismatch":
+                    nos_tag = f" | [source: scale_mismatch actual={one(nos.get('source_value') or '', 40)}]"
+                elif st == "unreadable":
+                    nos_tag = f" | [source: unreadable ({one(nos.get('reason') or '', 60)})]"
+                elif st == "not_checked":
+                    nos_tag = " | [source: not_checked]"
             out.append(f"  - {n.get('name')} = {n.get('value')} | {one(n.get('source') or '', 160)} | "
                        + (f"…{one(evid, 220)}…" if evid else "[NOT FOUND in tool outputs]")
+                       + nos_tag
                        + (f" | computed_by {one(n['computed_by'], 120)}" if n.get("computed_by") else ""))
+    if isinstance(ver.get("changes_md5"), list) and ver["changes_md5"]:
+        out.append(f"changes md5 ({len(ver['changes_md5'])}):")
+        for cm in ver["changes_md5"][:40]:
+            if isinstance(cm, dict):
+                out.append(
+                    f"  - {cm.get('host')}:{one(cm.get('path') or '', 140)} "
+                    f"[{cm.get('status')}] actual={cm.get('actual_md5')}"
+                )
     if a.get("files_written"):
         out.append(f"files written ({len(a['files_written'])}):")
         out += [f"  - {w}" for w in a["files_written"][:40]]
@@ -2778,6 +2965,8 @@ def number_evidence(report: dict[str, Any], ev: Evidence, context: int = 90,
         row: dict[str, Any] = {"name": n.get("name"), "value": n.get("value"), "source": n.get("source")}
         hints = _word_tokens(f"{n.get('name')} {n.get('source')}") - ignored
         row["evidence"] = _locate(n.get("value"), ev.outputs, hints, context)
+        if n.get("source_file"):
+            row["source_file"] = n.get("source_file")
         if n.get("computed_by"):
             row["computed_by"] = n.get("computed_by")
         rows.append(row)

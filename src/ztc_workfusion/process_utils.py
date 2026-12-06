@@ -378,6 +378,9 @@ _DROP_FIRST = ("tool_history", "usage", "resumed_conversation_id", "tool_errors"
                "stderr_tail", "recent_trace")
 
 
+_DROP_VER_VERBOSE = ("flag_details", "numbers_on_source", "changes_md5")
+
+
 def truncate_json_payload(payload: dict[str, Any], max_bytes: int,
                           protected: Iterable[str] = ("job_id", "status", "verification", "full_result_file",
                                                       "job_dir")
@@ -393,10 +396,10 @@ def truncate_json_payload(payload: dict[str, Any], max_bytes: int,
         candidate = {**keep, **rest, "truncated": True}
         if utf8_size(candidate) <= max_bytes:
             return candidate
-    if isinstance(keep.get("verification"), dict) and "flag_details" in keep["verification"]:
-        # Full flag_details stays in full_result.json; drop it before shrinking report content.
+    if isinstance(keep.get("verification"), dict) and any(k in keep["verification"] for k in _DROP_VER_VERBOSE):
+        # Full detail lists stay in full_result.json; drop them before shrinking report content.
         keep = dict(keep)
-        keep["verification"] = {k: v for k, v in keep["verification"].items() if k != "flag_details"}
+        keep["verification"] = {k: v for k, v in keep["verification"].items() if k not in _DROP_VER_VERBOSE}
         candidate = {**keep, **rest, "truncated": True}
         if utf8_size(candidate) <= max_bytes:
             return candidate
@@ -432,8 +435,8 @@ def truncate_json_payload(payload: dict[str, Any], max_bytes: int,
     ver = fallback.get("verification")
     if isinstance(ver, dict):
         counts = {k: ver[k] for k in ("flags_blocking", "flags_info") if k in ver}
-        if "flag_details" in ver:
-            compact_ver = {k: v for k, v in ver.items() if k != "flag_details"}
+        if any(k in ver for k in _DROP_VER_VERBOSE):
+            compact_ver = {k: v for k, v in ver.items() if k not in _DROP_VER_VERBOSE}
             fallback["verification"] = compact_ver
             if utf8_size(fallback) <= max_bytes:
                 return fallback
