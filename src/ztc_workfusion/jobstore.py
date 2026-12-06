@@ -385,15 +385,29 @@ def has_active_park_state(files: JobFiles) -> bool:
     return isinstance(data, dict) and data.get("active") is True
 
 
-def job_effectively_parked(files: JobFiles, st: Optional[dict[str, Any]] = None) -> bool:
-    """True when a non-terminal job is PARKED (including crash between park_state.json and status.json writes)."""
+def job_effectively_parked(
+    files: JobFiles,
+    st: Optional[dict[str, Any]] = None,
+    *,
+    runner_is_alive: Optional[bool] = None,
+) -> bool:
+    """True when a non-terminal job is PARKED.
+
+    Consults `park_state.json` ONLY when `status == 'RUNNING'` and the runner is dead (the narrow
+    2-write crash window between writing `park_state.json` and updating `status.json` to `PARKED`),
+    so a live RUNNING turn can never be masked as PARKED by a lingering or stray `park_state.json`.
+    """
     status_data = st if st is not None else read_status(files)
     status = status_data.get("status")
     if is_terminal_value(status):
         return False
     if status == JobStatus.PARKED.value:
         return True
-    return has_active_park_state(files)
+    if status == JobStatus.RUNNING.value:
+        alive = runner_alive(files) if runner_is_alive is None else bool(runner_is_alive)
+        if not alive:
+            return has_active_park_state(files)
+    return False
 
 
 def job_still_pending(files: JobFiles) -> bool:
@@ -403,8 +417,12 @@ def job_still_pending(files: JobFiles) -> bool:
         return False
     if runner_alive(files):
         return True
-    if job_effectively_parked(files, st):
-        return not files.cancel.exists()
+    if job_effectively_parked(files, st, runner_is_alive=False):
+        if files.cancel.exists():
+            return False
+        # A dead PARKED job with no active park_state.json can never recover (at-most-once guard);
+        # don't block FIFO successors indefinitely while waiting for `recover` to mark it FAILED.
+        return has_active_park_state(files)
     if st.get("runner_started_at"):
         return False  # runner started and is gone: dead
     return time.time() - float(st.get("created_at") or 0) < RUNNER_START_GRACE_S

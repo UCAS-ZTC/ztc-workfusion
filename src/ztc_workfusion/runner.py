@@ -40,13 +40,13 @@ from .config import (AGY_DEFAULT_MCP_TIMEOUT_S, BACKSTOP_CPU_THRESHOLD_S, BACKST
 from .diagnostics import ProcessActivityTracker, collect_diagnostics
 from .fsutil import FileLock, atomic_write_json, read_json
 from .jobstore import (SUCCEEDED_REPORT_OUTCOMES, SUPERVISOR_ACTIONS, JobFiles, JobStore,
-                       append_supervisor_decision, is_failed_terminal_job, job_effectively_parked,
-                       pending_predecessor, read_status, read_supervisor_decisions,
-                       session_queue_entry, session_slug, utc_timestamp, write_resolution,
-                       write_status)
+                       append_supervisor_decision, has_active_park_state, is_failed_terminal_job,
+                       job_effectively_parked, pending_predecessor, read_status,
+                       read_supervisor_decisions, session_queue_entry, session_slug, utc_timestamp,
+                       write_resolution, write_status)
 from .models import JobStatus, is_terminal_value
-from .park import (build_park_resume_document, build_park_resume_pointer_prompt, poll_wait_for,
-                   probe_host_conditions, summarize_wait_for, validate_park_request)
+from .park import (MIN_POLL_SECONDS, build_park_resume_document, build_park_resume_pointer_prompt,
+                   poll_wait_for, probe_host_conditions, summarize_wait_for, validate_park_request)
 from .process_utils import (CREATE_SUSPENDED, KillOnCloseJob, kill_process_tree, process_identity,
                             resume_process, sample_job_processes)
 from .session_store import SessionStore
@@ -79,10 +79,10 @@ _CONV_LOST_RE = re.compile(
 
 
 def _park_sleep_seconds(poll_seconds: int) -> float:
-    """Sleep duration between remote park polls with bounded +-10% (max +-15 s) jitter."""
+    """Sleep duration between remote park polls with bounded +-10% (max +-15 s) jitter, floored at MIN_POLL_SECONDS."""
     base = float(poll_seconds)
     spread = min(15.0, base * 0.10)
-    return max(1.0, base + random.uniform(-spread, spread))
+    return max(float(MIN_POLL_SECONDS), base + random.uniform(-spread, spread))
 
 
 def _park_deadline_epoch(since: float, max_hours: float) -> float:
@@ -375,19 +375,22 @@ def _unlink_quiet(path: Path) -> None:
         pass
 
 
-def _remove_park_state(files: JobFiles) -> None:
-    """Clear `park_state.json` safely on Windows (mark inactive first if unlink hits transient sharing lock)."""
+def _remove_park_state(files: JobFiles) -> bool:
+    """Clear `park_state.json` safely on Windows (mark inactive first if unlink hits transient sharing lock).
+
+    Returns True iff `park_state.json` is no longer active on disk.
+    """
     p = files.park_state
     if not p.exists():
-        return
-    for _ in range(20):
+        return True
+    for _ in range(10):
         try:
             p.unlink()
-            return
+            return True
         except FileNotFoundError:
-            return
+            return True
         except PermissionError:
-            time.sleep(0.05)
+            time.sleep(0.025)
         except OSError:
             break
     try:
@@ -395,6 +398,7 @@ def _remove_park_state(files: JobFiles) -> None:
     except OSError:
         pass
     _unlink_quiet(p)
+    return not has_active_park_state(files)
 
 
 def _clear_recover_stamp(files: JobFiles) -> None:
@@ -443,10 +447,10 @@ def _acquire_session_lock(
             if updated_cs is not None:
                 _safe_sw_update(sw, force=True, claude_session=updated_cs)
         need_force = (now_m - last_hb) >= 10.0
-        ok = _safe_sw_update(sw, force=need_force, waiting_for=wait_msg)
+        _safe_sw_update(sw, force=need_force, waiting_for=wait_msg)
         if need_force:
             last_hb = now_m
-        return ok and not sw.externally_terminated
+        return not sw.externally_terminated
 
     while True:
         if files.cancel.exists():
@@ -599,13 +603,26 @@ def _commit_cancelled_park_without_run(
             extra["park_count"] = int(pstate["park_count"])
         if pstate.get("park_resumes"):
             extra["park_resumes"] = int(pstate["park_resumes"])
-        if pstate.get("parked_seconds_total"):
-            extra["parked_seconds_total"] = round(float(pstate["parked_seconds_total"]), 1)
+        total_ps = float(pstate.get("parked_seconds_total") or 0.0)
+        raw_since = pstate.get("since")
+        if isinstance(raw_since, (int, float)) and not isinstance(raw_since, bool) and math.isfinite(float(raw_since)):
+            total_ps += max(0.0, _now() - float(raw_since))
+        if total_ps > 0:
+            extra["parked_seconds_total"] = round(total_ps, 1)
         if pstate.get("resumes") is not None:
             extra["resumes"] = int(pstate["resumes"])
         if pstate.get("conversation_id"):
             extra["conversation_id"] = str(pstate["conversation_id"])
-        if pstate.get("session_upserted") and spec.get("session_key") and pstate.get("conversation_id"):
+    updated_cs = _refresh_claude_session_title(sw, spec, _jobs_index_dir_from_rt(rt))
+    if updated_cs is not None:
+        extra["claude_session"] = updated_cs
+    _remove_park_state(files)
+    _clear_recover_stamp(files)
+    reason = _cancel_reason(files) or (f"Cancelled: {drained_note}" if drained_note else "Cancelled while parked.")
+    committed = sw.commit(spec, None, None, status=JobStatus.CANCELLED.value, error=reason, **extra)
+    if (committed and isinstance(pstate, dict) and pstate.get("session_upserted")
+            and spec.get("session_key") and pstate.get("conversation_id")):
+        try:
             sessions = SessionStore(Path(rt["sessions_file"]), Path(rt["locks_dir"]) / "sessions.lock")
             sessions.upsert(
                 spec["session_key"],
@@ -618,13 +635,8 @@ def _commit_cancelled_park_without_run(
                 increment_turn=False,
                 expected_last_job_id=spec["job_id"],
             )
-    updated_cs = _refresh_claude_session_title(sw, spec, _jobs_index_dir_from_rt(rt))
-    if updated_cs is not None:
-        extra["claude_session"] = updated_cs
-    _remove_park_state(files)
-    _clear_recover_stamp(files)
-    reason = _cancel_reason(files) or (f"Cancelled: {drained_note}" if drained_note else "Cancelled while parked.")
-    sw.commit(spec, None, None, status=JobStatus.CANCELLED.value, error=reason, **extra)
+        except (OSError, TimeoutError) as exc:
+            _append_runner_log(files, f"could not update sessions.json on parked cancel: {exc}")
 
 
 def run_job(job_dir: Path) -> None:
@@ -638,7 +650,9 @@ def run_job(job_dir: Path) -> None:
         _append_runner_log(files, f"status already terminal ({base.get('status')}); exiting cleanly")
         return
 
-    is_park_recovery = job_effectively_parked(files, base)
+    # At start of run_job, WE just acquired runner.lock, so any pre-existing RUNNING + active park_state
+    # means the *previous* runner died in the 2-write crash window (`runner_is_alive=False`).
+    is_park_recovery = job_effectively_parked(files, base, runner_is_alive=False)
     sw = StatusWriter(files, base)
     init_fields: dict[str, Any] = {
         "runner_pid": os.getpid(),
@@ -650,7 +664,11 @@ def run_job(job_dir: Path) -> None:
         init_fields["active_tool"] = None
         init_fields["agy_pid"] = None
         init_fields["agy_identity"] = None
-    if not sw.update(force=True, **init_fields):
+    _safe_sw_update(sw, force=True, **init_fields)
+    if sw.externally_terminated:
+        entry = _queue_entry(spec)
+        if entry is not None:
+            _unlink_quiet(entry)
         return
 
     locks = _LockHolder()
@@ -662,7 +680,7 @@ def run_job(job_dir: Path) -> None:
                     spec, files, sw, rt, pstate if isinstance(pstate, dict) else None,
                 )
                 return
-            if not _valid_park_state_snapshot(pstate):
+            if not _valid_park_state_snapshot(pstate, spec=spec):
                 _remove_park_state(files)
                 _clear_recover_stamp(files)
                 sw.commit(
@@ -670,7 +688,7 @@ def run_job(job_dir: Path) -> None:
                     status=JobStatus.FAILED.value,
                     error=(
                         "Cannot recover PARKED job: runner died during PARKED->RUNNING transition or "
-                        "park_state.json is missing/corrupted (at-most-once resume guard)."
+                        "park_state.json is missing/invalid (at-most-once resume guard)."
                     ),
                 )
                 return
@@ -2024,7 +2042,7 @@ def _restore_sup_state(raw: Any, fallback_stall_seconds: float) -> dict[str, Any
     return base
 
 
-def _valid_park_state_snapshot(data: Any) -> bool:
+def _valid_park_state_snapshot(data: Any, *, spec: Optional[dict[str, Any]] = None) -> bool:
     if not isinstance(data, dict) or data.get("active") is not True:
         return False
     conv = data.get("conversation_id")
@@ -2040,7 +2058,28 @@ def _valid_park_state_snapshot(data: Any) -> bool:
         v = data.get(num_k)
         if not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(float(v)):
             return False
-    return int(data["park_count"]) >= 1 and float(data["poll_seconds"]) > 0
+    if int(data["park_count"]) < 1 or float(data["poll_seconds"]) <= 0:
+        return False
+    if isinstance(spec, dict) and "ssh_hosts" in spec:
+        rt = spec.get("runtime") if isinstance(spec.get("runtime"), dict) else {}
+        cand: dict[str, Any] = {
+            "wait_for": wf,
+            "resume_prompt": rp,
+            "poll_seconds": int(data["poll_seconds"]) if float(data["poll_seconds"]).is_integer() else data["poll_seconds"],
+        }
+        if data.get("max_hours") is not None:
+            cand["max_hours"] = data["max_hours"]
+        norm, rej = validate_park_request(
+            cand,
+            ssh_hosts=spec.get("ssh_hosts") or (),
+            gq_root=rt.get("gq_root"),
+            park_policy="auto",
+            park_count=0,
+            conversation_id=conv,
+        )
+        if rej is not None or norm is None:
+            return False
+    return True
 
 
 def _build_status_parked(pstate: dict[str, Any]) -> dict[str, Any]:
@@ -2570,9 +2609,11 @@ def _execute(
                     _clear_recover_stamp(files)
                     return False
 
-        # Drain any pending wait/nudge/duplicate-unpark decisions before the resumed turn starts.
+        # Apply any late `set_stall` decisions before draining stale wait/nudge/duplicate-unpark decisions.
+        _apply_queued_set_stall(files, sup_state)
         c_drain = _drain_pending_decisions(files, sup_state, include_non_cancel=True, ignore_tag="parked")
         if files.cancel.exists() or c_drain is not None:
+            parked_seconds_total = round(parked_seconds_total + max(0.0, _now() - float(pstate["since"])), 1)
             tracker.result = None
             reason = _cancel_reason(files) or (f"Cancelled: {c_drain}" if c_drain else "Cancelled while unparking.")
             stop = {"kind": "cancel", "reason": reason, "nudge": None}
@@ -2600,7 +2641,19 @@ def _execute(
             wake_note=pstate.get("wake_note"),
             wake_message=pstate.get("wake_message"),
         )
-        resume_file.write_text(resume_doc, encoding="utf-8", newline="\n")
+        write_err: Optional[OSError] = None
+        for _w_try in range(5):
+            try:
+                resume_file.write_text(resume_doc, encoding="utf-8", newline="\n")
+                write_err = None
+                break
+            except OSError as exc:
+                write_err = exc
+                time.sleep(0.1)
+        if write_err is not None:
+            tracker.result = None
+            park_abort_error = f"Could not write {resume_file.name} before park resume: {write_err}"
+            return False
         # Fixed, model-free pointer prompt (never pass model-authored text in argv).
         prompt_override = build_park_resume_pointer_prompt(resume_file, files.prompt)
         last_park_context = {
@@ -2617,8 +2670,14 @@ def _execute(
             f"resuming conversation={tracker.conversation_id} from park #{park_count} "
             f"(park_resume #{park_resumes}, reason={wake_reason}, brief={resume_file.name})",
         )
-        # Commit point for at-most-once resume: remove park_state.json BEFORE writing RUNNING / spawning agy.
-        _remove_park_state(files)
+        # Commit point for at-most-once resume: MUST verify park_state.json is cleared BEFORE writing RUNNING / spawning agy.
+        if not _remove_park_state(files):
+            tracker.result = None
+            park_abort_error = (
+                "Could not clear park_state.json before resuming from park "
+                "(at-most-once resume guard aborted spawn)."
+            )
+            return False
         _clear_recover_stamp(files)
         upd_ok = _safe_sw_update(
             sw,
@@ -2735,38 +2794,20 @@ def _execute(
                 sup_state["backstop_nudges"] = 0
                 sup_state["wait_until_mono"] = None
                 sup_state["alert_opened_mono"] = None
+                # Apply any late `set_stall` decisions before draining stale wait/nudge/unpark decisions.
+                _apply_queued_set_stall(files, sup_state)
                 _drain_pending_decisions(
                     files, sup_state, include_non_cancel=True, ignore_tag="turn ended (entering PARKED)",
                 )
 
-                park_count += 1
+                next_park_count = park_count + 1
                 since_ep = _now()
                 until_ep = _park_deadline_epoch(since_ep, float(norm_park["max_hours"]))
                 turn_summary = str(cand_report.get("summary") or "")[:240]
 
-                # Upsert sessions.json once on first park (conversation durability across multi-day parks).
-                if spec.get("session_key") and tracker.conversation_id:
-                    if not session_upserted:
-                        srec = sessions.upsert(
-                            spec["session_key"], tracker.conversation_id, spec["model"],
-                            spec["workspace_dir"], spec["job_id"], JobStatus.PARKED.value,
-                            expected_conversation_id=expected_conv, increment_turn=True,
-                        )
-                        if srec is not None:
-                            session_upserted = True
-                            expected_conv = tracker.conversation_id
-                    else:
-                        sessions.upsert(
-                            spec["session_key"], tracker.conversation_id, spec["model"],
-                            spec["workspace_dir"], spec["job_id"], JobStatus.PARKED.value,
-                            expected_conversation_id=expected_conv, increment_turn=False,
-                            expected_last_job_id=spec["job_id"],
-                        )
-
-                # Reset per-turn result before persisting so cancelling while parked never looks like SUCCESS.
+                # Build and write park_state.json FIRST (before mutating sessions.json or clearing tracker.result)
+                # so a transient disk error falls back to outcome="partial" instead of losing the turn report.
                 tracker_snap = tracker.to_snapshot()
-                tracker.begin_attempt()
-
                 pstate_obj: dict[str, Any] = {
                     "version": 1,
                     "active": True,
@@ -2781,7 +2822,7 @@ def _execute(
                     "wait_for": norm_park["wait_for"],
                     "resume_prompt": norm_park["resume_prompt"],
                     "summary": turn_summary,
-                    "park_count": park_count,
+                    "park_count": next_park_count,
                     "park_resumes": park_resumes,
                     "parked_seconds_total": parked_seconds_total,
                     "resumes": resumes,
@@ -2798,10 +2839,52 @@ def _execute(
                     "tracker": tracker_snap,
                     "sup_state": _serialize_sup_state(sup_state),
                 }
-                # Persist park_state.json FIRST, then reload it (exercises recovery serialization on every park).
-                atomic_write_json(files.park_state, pstate_obj)
+                try:
+                    atomic_write_json(files.park_state, pstate_obj)
+                except OSError as exc:
+                    rej_text = f"invalid park request: could not persist park_state.json ({exc})"
+                    coerced_report = dict(cand_report)
+                    coerced_report["outcome"] = "partial"
+                    park_rejection = {
+                        "code": "park_invalid",
+                        "text": rej_text[:220],
+                        "original_outcome": "parked",
+                    }
+                    _append_runner_log(files, f"park aborted on park_state write error: {exc}")
+                    break
+
+                park_count = next_park_count
+                # Upsert sessions.json (best-effort) once on first park for multi-day durability.
+                if spec.get("session_key") and tracker.conversation_id:
+                    try:
+                        if not session_upserted:
+                            srec = sessions.upsert(
+                                spec["session_key"], tracker.conversation_id, spec["model"],
+                                spec["workspace_dir"], spec["job_id"], JobStatus.PARKED.value,
+                                expected_conversation_id=expected_conv, increment_turn=True,
+                            )
+                            if srec is not None:
+                                session_upserted = True
+                                expected_conv = tracker.conversation_id
+                        else:
+                            sessions.upsert(
+                                spec["session_key"], tracker.conversation_id, spec["model"],
+                                spec["workspace_dir"], spec["job_id"], JobStatus.PARKED.value,
+                                expected_conversation_id=expected_conv, increment_turn=False,
+                                expected_last_job_id=spec["job_id"],
+                            )
+                        pstate_obj["session_upserted"] = session_upserted
+                        pstate_obj["expected_conv"] = expected_conv
+                        atomic_write_json(files.park_state, pstate_obj)
+                    except (OSError, TimeoutError) as exc:
+                        _append_runner_log(files, f"sessions.json upsert at park entry skipped: {exc}")
+
+                # Reset per-turn result before entering park loop so cancelling never looks like SUCCESS.
+                tracker.begin_attempt()
+
+                # Reload from disk (exercises recovery serialization on every park).
                 reloaded = read_json(files.park_state, default=None)
-                if _valid_park_state_snapshot(reloaded):
+                if _valid_park_state_snapshot(reloaded, spec=spec):
                     pstate_obj = dict(reloaded)
 
                 park_status_fields: dict[str, Any] = {
@@ -2811,6 +2894,8 @@ def _execute(
                     "agy_pid": None,
                     "agy_identity": None,
                     "conversation_id": tracker.conversation_id,
+                    "session_upserted": session_upserted,
+                    "expected_conv": expected_conv,
                     "tool_calls": tracker.tool_calls,
                     "tool_errors": tracker.tool_errors,
                     "recent_trace": list(tracker.trace),
@@ -2829,9 +2914,21 @@ def _execute(
                     park_status_fields["last_stall"] = dict(sup_state["last_stall"])
                 if sup_state["supervisor_log"]:
                     park_status_fields["supervisor_log"] = list(sup_state["supervisor_log"])
-                if not sw.update(force=True, **park_status_fields):
+                _safe_sw_update(sw, force=True, **park_status_fields)
+                if sw.externally_terminated:
                     externally_terminated = True
                     _remove_park_state(files)
+                    ext_st = str(read_status(files).get("status") or JobStatus.CANCELLED.value)
+                    if session_upserted and spec.get("session_key") and tracker.conversation_id:
+                        try:
+                            sessions.upsert(
+                                spec["session_key"], tracker.conversation_id, spec["model"],
+                                spec["workspace_dir"], spec["job_id"], ext_st,
+                                expected_conversation_id=expected_conv, increment_turn=False,
+                                expected_last_job_id=spec["job_id"],
+                            )
+                        except (OSError, TimeoutError):
+                            pass
                     break
 
                 # Release ONLY the concurrency slot; KEEP session_lock, queue_entry, and runner.lock.
@@ -2928,9 +3025,10 @@ def _execute(
         extra_vflags = [(park_rejection["code"], park_rejection["text"])] if park_rejection else None
         verification = _verify(spec, rt, files, tracker, report, extra_flags=extra_vflags)
 
-    # Record known-good agy version, supersede earlier failed turns, and update sessions.json before writing
-    # the terminal status so any reader woken by `status` immediately sees consistent disk state.
-    if (status == JobStatus.SUCCESS
+    # Record known-good agy version and supersede earlier failed turns only if not already externally terminated.
+    disk_terminal = is_terminal_value(read_status(files).get("status"))
+    if (not disk_terminal
+            and status == JobStatus.SUCCESS
             and isinstance(verification, dict)
             and verification.get("ok") is True
             and agy_version):
@@ -2944,27 +3042,13 @@ def _execute(
             _append_runner_log(files, f"could not write {known_good_file}: {exc}")
 
     outcome = str(report.get("outcome") or "").strip().lower() if isinstance(report, dict) else ""
-    if status == JobStatus.SUCCESS and outcome in SUCCEEDED_REPORT_OUTCOMES:
+    if not disk_terminal and status == JobStatus.SUCCESS and outcome in SUCCEEDED_REPORT_OUTCOMES:
         try:
             superseded = _supersede_earlier_failures(spec, sw.data, jobs_index_dir)
             if superseded:
                 _append_runner_log(files, f"auto-superseded {superseded} earlier failed job(s)")
         except Exception as exc:  # noqa: BLE001
             _append_runner_log(files, f"auto-supersede error: {type(exc).__name__}: {exc}")
-
-    if spec.get("session_key") and tracker.conversation_id and park_abort_error is None:
-        if session_upserted:
-            sessions.upsert(
-                spec["session_key"], tracker.conversation_id, spec["model"], spec["workspace_dir"],
-                spec["job_id"], status.value, expected_conversation_id=expected_conv,
-                increment_turn=False, expected_last_job_id=spec["job_id"],
-            )
-        else:
-            sessions.upsert(
-                spec["session_key"], tracker.conversation_id, spec["model"], spec["workspace_dir"],
-                spec["job_id"], status.value, expected_conversation_id=expected_conv,
-                increment_turn=True,
-            )
 
     if (isinstance(sup_state["stall_alert"], dict)
             and sup_state["stall_alert"].get("state") in ("open", "acked")):
@@ -3024,7 +3108,26 @@ def _execute(
         commit_fields["claude_session"] = updated_cs
     _remove_park_state(files)
     _clear_recover_stamp(files)
-    sw.commit(spec, tracker, report, full_stderr, verification=verification, **commit_fields)
+    committed = sw.commit(spec, tracker, report, full_stderr, verification=verification, **commit_fields)
+    # Run best-effort sessions.upsert AFTER commit (while session_lock is still held) so a transient
+    # sessions.lock timeout can never drop a finished SUCCESS report, and externally terminated jobs
+    # do not write a mismatched SUCCESS last_status.
+    if committed and spec.get("session_key") and tracker.conversation_id and park_abort_error is None:
+        try:
+            if session_upserted:
+                sessions.upsert(
+                    spec["session_key"], tracker.conversation_id, spec["model"], spec["workspace_dir"],
+                    spec["job_id"], status.value, expected_conversation_id=expected_conv,
+                    increment_turn=False, expected_last_job_id=spec["job_id"],
+                )
+            else:
+                sessions.upsert(
+                    spec["session_key"], tracker.conversation_id, spec["model"], spec["workspace_dir"],
+                    spec["job_id"], status.value, expected_conversation_id=expected_conv,
+                    increment_turn=True,
+                )
+        except (OSError, TimeoutError) as exc:
+            _append_runner_log(files, f"sessions.json upsert after commit failed: {exc}")
 
 
 def _is_earlier_job(
@@ -3281,7 +3384,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 0
     except (KeyboardInterrupt, SystemExit) as exc:
         st = read_status(files)
-        if job_effectively_parked(files, st):
+        if st.get("status") == JobStatus.PARKED.value or has_active_park_state(files):
             log_fh.write(f"{utc_timestamp()} runner interrupted while PARKED ({type(exc).__name__}); preserving PARKED for recovery\n")
             return 130
         log_fh.write(traceback.format_exc())
@@ -3294,6 +3397,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             except Exception:
                 pass
             write_status(files, st)
+            if isinstance(spec, dict) and spec.get("runtime"):
+                qe = _queue_entry(spec)
+                if qe is not None:
+                    _unlink_quiet(qe)
         return 1
     except Exception as exc:  # always leave a terminal status behind on unexpected bugs (avoids crash-respawn loops)
         log_fh.write(traceback.format_exc())
@@ -3309,6 +3416,21 @@ def main(argv: Optional[list[str]] = None) -> int:
             except Exception:
                 pass
             write_status(files, st)
+            if isinstance(spec, dict) and spec.get("runtime"):
+                qe = _queue_entry(spec)
+                if qe is not None:
+                    _unlink_quiet(qe)
+                if st.get("session_upserted") and spec.get("session_key") and st.get("conversation_id"):
+                    try:
+                        rt_c = spec["runtime"]
+                        SessionStore(Path(rt_c["sessions_file"]), Path(rt_c["locks_dir"]) / "sessions.lock").upsert(
+                            spec["session_key"], str(st["conversation_id"]), str(spec.get("model") or ""),
+                            str(spec.get("workspace_dir") or ""), str(spec["job_id"]), JobStatus.FAILED.value,
+                            expected_conversation_id=st.get("expected_conv") or str(st["conversation_id"]),
+                            increment_turn=False, expected_last_job_id=str(spec["job_id"]),
+                        )
+                    except Exception:
+                        pass
         return 1
     finally:
         log_fh.write(f"{utc_timestamp()} runner exit\n")

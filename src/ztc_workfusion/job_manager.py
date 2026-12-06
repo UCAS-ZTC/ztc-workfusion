@@ -236,29 +236,52 @@ class JobManager:
                 pass
 
     def _update_session_on_external_terminal(
-        self, files: JobFiles, job_id: str, new_status: str, spec: Optional[dict[str, Any]] = None
+        self,
+        files: JobFiles,
+        job_id: str,
+        new_status: str,
+        spec: Optional[dict[str, Any]] = None,
+        st: Optional[dict[str, Any]] = None,
     ) -> None:
-        """If a parked job already registered itself in sessions.json, update last_status guarded by last_job_id."""
+        """If a parked job already registered itself in sessions.json, update last_status guarded by last_job_id.
+
+        Falls back to `status.json` (`session_upserted` / `conversation_id`) when `park_state.json` was
+        already removed (e.g. crash during a resumed turn after parking).
+        """
         pstate = read_json(files.park_state, default=None)
-        if not isinstance(pstate, dict) or not pstate.get("session_upserted"):
+        st_data = st if isinstance(st, dict) else read_status(files)
+        upserted = (isinstance(pstate, dict) and bool(pstate.get("session_upserted"))) or bool(
+            st_data.get("session_upserted")
+        )
+        if not upserted:
             return
         sp = spec if isinstance(spec, dict) else read_json(files.spec, default=None)
         if not isinstance(sp, dict) or not sp.get("session_key"):
             return
-        conv = pstate.get("conversation_id")
+        conv = (
+            pstate.get("conversation_id") if isinstance(pstate, dict) and pstate.get("conversation_id")
+            else st_data.get("conversation_id")
+        )
         if not isinstance(conv, str) or not conv.strip():
             return
-        self.sessions.upsert(
-            str(sp["session_key"]),
-            conv.strip(),
-            str(sp.get("model") or ""),
-            str(sp.get("workspace_dir") or ""),
-            job_id,
-            new_status,
-            expected_conversation_id=pstate.get("expected_conv") or conv.strip(),
-            increment_turn=False,
-            expected_last_job_id=job_id,
-        )
+        exp_conv = (
+            pstate.get("expected_conv") if isinstance(pstate, dict) and pstate.get("expected_conv")
+            else st_data.get("expected_conv")
+        ) or conv.strip()
+        try:
+            self.sessions.upsert(
+                str(sp["session_key"]),
+                conv.strip(),
+                str(sp.get("model") or ""),
+                str(sp.get("workspace_dir") or ""),
+                job_id,
+                new_status,
+                expected_conversation_id=exp_conv,
+                increment_turn=False,
+                expected_last_job_id=job_id,
+            )
+        except (OSError, TimeoutError):
+            pass
 
     def _commit_terminal_locked(
         self,
@@ -282,7 +305,7 @@ class JobManager:
             spec = read_json(files.spec, default=None)
             new_status = str(updated.get("status") or JobStatus.FAILED.value)
             self._update_session_on_external_terminal(
-                files, job_id, new_status, spec if isinstance(spec, dict) else None,
+                files, job_id, new_status, spec if isinstance(spec, dict) else None, st=st,
             )
             self._commit_terminal(files, job_id, updated)
             self._cleanup_job_runtime_files(files, spec if isinstance(spec, dict) else None)
@@ -351,6 +374,25 @@ class JobManager:
         if return_on_park:
             cmd += " --return-on-park"
         return cmd
+
+    def park_hold_until(self, job_id: str) -> Optional[float]:
+        """Return the park deadline epoch `until` directly from disk when `job_id` is actively polling
+        while PARKED (alive runner, no `wake_reason` latched). Immune to payload truncation in `wait`."""
+        files = self._files(job_id)
+        if files is None:
+            return None
+        st = read_status(files)
+        if not st or is_terminal_value(st.get("status")):
+            return None
+        if st.get("status") != JobStatus.PARKED.value or not runner_alive(files):
+            return None
+        parked = self._parked_dict_for(files, st)
+        if not isinstance(parked, dict) or parked.get("wake_reason"):
+            return None
+        raw_until = parked.get("until")
+        if isinstance(raw_until, (int, float)) and not isinstance(raw_until, bool) and math.isfinite(float(raw_until)):
+            return float(raw_until)
+        return None
 
     def parked_event_payload(self, job_id: str) -> Optional[dict[str, Any]]:
         """Compact summary payload printed by `ztc-wf wait --return-on-park` (exit code 5)."""
@@ -1004,9 +1046,12 @@ class JobManager:
                         cancelled.append(jid)
                     continue
                 pstate = read_json(files.park_state, default=None)
-                if not _valid_park_state_snapshot(pstate):
+                sp_obj = read_json(files.spec, default=None)
+                if not _valid_park_state_snapshot(pstate, spec=sp_obj if isinstance(sp_obj, dict) else None):
                     def _fail_missing(cur: dict[str, Any]) -> Optional[dict[str, Any]]:
-                        if _valid_park_state_snapshot(read_json(files.park_state, default=None)):
+                        cur_p = read_json(files.park_state, default=None)
+                        cur_sp = read_json(files.spec, default=None)
+                        if _valid_park_state_snapshot(cur_p, spec=cur_sp if isinstance(cur_sp, dict) else None):
                             return None
                         cur.update(
                             status=JobStatus.FAILED.value,
@@ -1014,7 +1059,7 @@ class JobManager:
                             active_tool=None,
                             error=(
                                 "Cannot recover PARKED job: runner died during PARKED->RUNNING transition "
-                                "or park_state.json is missing/corrupted (at-most-once resume guard)."
+                                "or park_state.json is missing/invalid (at-most-once resume guard)."
                             ),
                         )
                         return cur

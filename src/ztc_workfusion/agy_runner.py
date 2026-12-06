@@ -533,7 +533,7 @@ class StreamTracker:
             "last_text": str(self.last_text)[-1500:],
             "trace": list(self.trace),
             "history": list(self.history)[-1000:],
-            "launches": list(self.launches)[-100:],
+            "launches": list(self.launches)[-2000:],
             "step_errors": list(self.step_errors)[-50:],
             "fuse_calls": int(self.fuse_calls),
             "fuse_failed": int(self.fuse_failed),
@@ -559,7 +559,7 @@ class StreamTracker:
         if isinstance(snap.get("history"), list):
             self.history = [x for x in snap["history"] if isinstance(x, str)][-1000:]
         if isinstance(snap.get("launches"), list):
-            self.launches = [x for x in snap["launches"] if isinstance(x, str)][-100:]
+            self.launches = [x for x in snap["launches"] if isinstance(x, str)][-2000:]
         if isinstance(snap.get("step_errors"), list):
             self.step_errors = [x for x in snap["step_errors"] if isinstance(x, str)][-50:]
         self.begin_attempt()

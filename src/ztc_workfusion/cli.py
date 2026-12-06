@@ -145,17 +145,14 @@ def main(argv: Optional[list[str]] = None) -> int:
                     _print(alert_payload)
                     return 4
 
-            # Extend wait across active remote polling while PARKED (pause deducting active timeout budget
-            # until the job starts waking or until passes; do NOT pause if the parked runner is dead).
+            # Extend wait across active remote polling while PARKED (read `until` directly from disk
+            # so truncation of large status payloads never drops the hold; do NOT pause if runner is dead
+            # or `wake_reason` is already latched).
             park_hold = False
             if is_parked and payload.get("runner_alive") is not False:
-                parked_obj = payload.get("parked") if isinstance(payload.get("parked"), dict) else {}
-                if not parked_obj.get("wake_reason"):
-                    raw_until = parked_obj.get("until")
-                    if isinstance(raw_until, (int, float)) and not isinstance(raw_until, bool) and math.isfinite(float(raw_until)):
-                        rem_park_s = min(max_park_s, float(raw_until) - time.time())
-                        if rem_park_s > 0.0:
-                            park_hold = True
+                until_ep = mgr.park_hold_until(args.job_id)
+                if until_ep is not None and min(max_park_s, until_ep - time.time()) > 0.0:
+                    park_hold = True
             if not park_hold:
                 active_remaining_s -= dt
                 if active_remaining_s <= 0.0:
