@@ -675,7 +675,8 @@ def rebuild_all_workstreams(
                 continue
             try:
                 # Re-check in case a runner just registered and wrote this workstream.
-                if _collect_job_dirs_for_key(jobs_index_dir, skey):
+                cands = _collect_job_dirs_for_key(jobs_index_dir, skey)
+                if cands and build_workstream_data(skey, cands)["turns"]:
                     continue
                 for target in (jp, wdir / f"{slug}.md"):
                     try:

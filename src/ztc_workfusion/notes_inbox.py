@@ -179,7 +179,8 @@ def _read_text_retry(path: Path, *, strict: bool = False) -> Optional[str]:
     last_exc: Optional[BaseException] = None
     for _ in range(20):
         try:
-            return path.read_text(encoding="utf-8-sig")
+            with open(path, encoding="utf-8-sig", newline="") as fh:
+                return fh.read()
         except FileNotFoundError:
             return None
         except PermissionError as exc:
