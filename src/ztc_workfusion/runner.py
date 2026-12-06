@@ -35,8 +35,9 @@ from .agy_runner import (StreamTracker, build_agy_command, build_clean_worker_en
 from .config import (AGY_DEFAULT_MCP_TIMEOUT_S, BACKSTOP_CPU_THRESHOLD_S, BACKSTOP_CPU_WINDOW_S,
                      BACKSTOP_MAX_NUDGES, DEFAULT_AGY_MCP_CONFIG, DEFAULT_STALL_SECONDS,
                      DEFAULT_UNATTENDED_SECONDS, MAX_CONCURRENT_CAP, MAX_STALL_MINUTES,
-                     MCP_STALL_GRACE_S, effective_unattended_seconds, mcp_timeout_from_servers,
-                     read_mcp_servers)
+                     MCP_STALL_GRACE_S, allowed_slot_indices, effective_reserved_slots,
+                     effective_unattended_seconds, mcp_timeout_from_servers,
+                     normalize_priority_safe, read_mcp_servers)
 from .diagnostics import ProcessActivityTracker, collect_diagnostics
 from .fsutil import FileLock, atomic_write_json, read_json
 from .jobstore import (SUCCEEDED_REPORT_OUTCOMES, SUPERVISOR_ACTIONS, JobFiles, JobStore,
@@ -523,8 +524,17 @@ def _acquire_slot_lock(
     locks_dir = Path(rt["locks_dir"])
     jobs_index_dir = _jobs_index_dir_from_rt(rt)
     cap = max(1, min(int(rt.get("max_concurrent_jobs") or MAX_CONCURRENT_CAP), MAX_CONCURRENT_CAP))
-    slots = [FileLock(locks_dir / f"slot_{i}.lock") for i in range(cap)]
-    msg = wait_label or f"a free slot (max {cap} concurrent agy jobs)"
+    # Specs written by v0.9.0 or earlier omit `reserved_slots` (default 0) and `priority` (default 'normal').
+    reserved = effective_reserved_slots(rt.get("reserved_slots", 0), cap)
+    priority = normalize_priority_safe(spec.get("priority"))
+    slot_indices = allowed_slot_indices(cap, reserved, priority)
+    slots = [FileLock(locks_dir / f"slot_{i}.lock") for i in slot_indices]
+    if wait_label:
+        msg = wait_label
+    elif reserved > 0:
+        msg = f"a free {priority} slot ({len(slot_indices)}/{cap} eligible; {reserved} reserved for high)"
+    else:
+        msg = f"a free slot (max {cap} concurrent agy jobs)"
     last_title_refresh = time.monotonic()
     last_hb = 0.0
     announced_wait = False
@@ -2599,7 +2609,16 @@ def _execute(
             pass
 
         cap = max(1, min(int(rt.get("max_concurrent_jobs") or MAX_CONCURRENT_CAP), MAX_CONCURRENT_CAP))
-        wait_msg = f"a free slot (max {cap} concurrent agy jobs) to resume from park ({wake_reason})"
+        reserved = effective_reserved_slots(rt.get("reserved_slots", 0), cap)
+        priority = normalize_priority_safe(spec.get("priority"))
+        if reserved > 0:
+            elig = len(allowed_slot_indices(cap, reserved, priority))
+            wait_msg = (
+                f"a free {priority} slot ({elig}/{cap} eligible; {reserved} reserved for high) "
+                f"to resume from park ({wake_reason})"
+            )
+        else:
+            wait_msg = f"a free slot (max {cap} concurrent agy jobs) to resume from park ({wake_reason})"
         _safe_sw_update(
             sw, force=True, status=JobStatus.PARKED.value,
             parked=_build_status_parked(pstate), waiting_for=wait_msg,
@@ -3367,6 +3386,7 @@ def write_full_result(files: JobFiles, spec: dict[str, Any], status: dict[str, A
         "status": status.get("status"),
         "title": spec.get("task_title") or status.get("title"),
         "model": spec.get("model") or status.get("model"),
+        "priority": normalize_priority_safe(spec.get("priority") or status.get("priority")),
         "session_key": spec.get("session_key"),
         "conversation_id": status.get("conversation_id"),
     }

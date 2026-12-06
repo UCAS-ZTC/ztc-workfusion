@@ -42,7 +42,13 @@ def build_instructions(cfg: WorkfusionConfig) -> str:
         f"`stall_minutes` ({MIN_STALL_MINUTES}-{MAX_STALL_MINUTES} min, or env ZTC_WF_STALL_MIN) or live via "
         "`set_stall` — where you decide wait/set_stall/nudge/cancel), and "
         "'gemini-4-neon-high' for small mechanical edits. "
-        f"Concurrency cap: at most {cfg.max_concurrent_jobs} Gemini job(s) at once (hard cap {MAX_CONCURRENT_CAP}); extra jobs queue "
+        f"Concurrency cap: at most {cfg.max_concurrent_jobs} Gemini job(s) at once (hard cap {MAX_CONCURRENT_CAP}"
+        + (
+            f"; {cfg.reserved_slots} slot(s) reserved for priority='high', "
+            f"{cfg.max_concurrent_jobs - cfg.reserved_slots} normal slot(s)"
+            if cfg.reserved_slots > 0 else ""
+        )
+        + "); extra jobs queue "
         "for a slot. If you need more parallel work, use your own subagents instead of queueing more Gemini jobs. "
         "Protocol: (1) wf_submit_task with a self-contained brief (goal, exact paths, acceptance checks, what not "
         "to touch) and a session_key per workstream (pass ssh_hosts=[] for a local-only job with no SSH); "
@@ -143,6 +149,7 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
         park_policy: Literal["auto", "off"] = "auto",
         replace_parked: bool = False,
         brief_template: Optional[str] = None,
+        priority: Literal["normal", "high"] = "normal",
     ) -> str:
         """Start an engineering job on Gemini 4 Neon (Antigravity CLI). Returns at once with job_id and wait_command.
 
@@ -150,8 +157,9 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
         per job via `stall_minutes` in 3-720 min or live via `wf_supervise_task(action="set_stall")`; active MCP
         calls get their timeoutSeconds + 120 s on top), the runner raises an OPEN stall alert with zero-token diagnostics
         instead of stopping agy automatically (`wait` returns exit code 4; decide via `wf_supervise_task` or
-        `ztc-wf supervise`). At most 3 Gemini jobs run concurrently (extra jobs queue for a slot; use your own
-        subagents for more parallel work).
+        `ztc-wf supervise`). Concurrency is capped at ZTC_WF_MAX_CONCURRENT (default/hard cap 4), with
+        ZTC_WF_RESERVED_SLOTS (default 1, clamped < cap) reserved for `priority="high"` jobs; extra jobs queue
+        for an eligible slot (use your own subagents for more parallel work).
 
         Args:
             task_title: Short title, e.g. "Stage-2 runner + smoke test".
@@ -187,6 +195,8 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
             brief_template: Optional brief template name (`experiment`, `readout`, `code_change`, `survey`, or a
                 workspace override/custom file at `<workspace>/.workfusion/briefs/<name>.md`; same name wins).
                 Inserts `task_spec` verbatim into the template's `{{TASK}}` slot. Omit (None) for unchanged raw briefs.
+            priority: 'normal' (default; uses slots 0..cap-reserved-1) or 'high' (may use any slot, probing
+                reserved slots first). Parked jobs re-acquire a slot using their original priority.
         """
         try:
             res = await manager.submit_task(
@@ -195,7 +205,7 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
                 fuse_review=fuse_review, fuse_review_focus=fuse_review_focus,
                 write_scope=write_scope, allow_scope_overlap=allow_scope_overlap,
                 stall_minutes=stall_minutes, park_policy=park_policy, replace_parked=replace_parked,
-                brief_template=brief_template)
+                brief_template=brief_template, priority=priority)
             return _dump(res)
         except (ValueError, OSError) as exc:
             return _dump({"error": str(exc)})

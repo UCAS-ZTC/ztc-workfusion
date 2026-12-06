@@ -18,8 +18,9 @@ from typing import Any, Callable, Iterable, Optional
 from . import claude_origin
 from .agy_runner import build_prompt_document, normalize_fuse_mode, probe_agy_version
 from .brief_templates import expand_brief_template
-from .config import (FUSE_MIN_TIMEOUT_S, LOCAL_ENV_STATE, MAX_STALL_MINUTES, MIN_STALL_MINUTES,
-                     PACKAGE_ROOT, WorkfusionConfig, clamp_stall_minutes, read_mcp_timeout)
+from .config import (DEFAULT_PRIORITY, FUSE_MIN_TIMEOUT_S, LOCAL_ENV_STATE, MAX_STALL_MINUTES,
+                     MIN_STALL_MINUTES, PACKAGE_ROOT, WorkfusionConfig, clamp_stall_minutes,
+                     normalize_priority, normalize_priority_safe, read_mcp_timeout)
 from .diagnostics import DEFAULT_DIAG_MAX_BYTES, bound_diagnostics
 from .digest import (ALL_SCOPE_KEY, DEFAULT_DIGEST_MAX_BYTES, build_active_item,
                      build_finished_item, build_parked_item, is_job_seen, mark_digest_seen,
@@ -547,6 +548,7 @@ class JobManager:
             "max_tool_calls": c.max_tool_calls,
             "max_consecutive_failures": c.max_consecutive_failures,
             "max_concurrent_jobs": c.max_concurrent_jobs,
+            "reserved_slots": c.reserved_slots,
             "disable_slash_commands": c.disable_slash_commands,
             "skip_permissions": c.skip_permissions,
             "gq_root": c.gq_root,
@@ -599,10 +601,12 @@ class JobManager:
         park_policy: str = "auto",
         replace_parked: bool = False,
         brief_template: Optional[str] = None,
+        priority: str = DEFAULT_PRIORITY,
     ) -> dict[str, Any]:
         if not (task_title or "").strip() or not (task_spec or "").strip():
             raise ValueError("task_title and task_spec must be non-empty.")
         chosen_model = self.config.validate_model(model)
+        chosen_priority = normalize_priority(priority, default=DEFAULT_PRIORITY)
         fuse_mode = normalize_fuse_mode(fuse_review)
         policy = normalize_park_policy(park_policy, default="auto")
         hosts = self.config.validate_ssh_hosts(ssh_hosts)
@@ -712,6 +716,7 @@ class JobManager:
                 rt_dict["stall_seconds"] = job_stall_seconds
                 jspec: dict[str, Any] = {
                     "job_id": jid, "task_title": task_title.strip(), "model": chosen_model,
+                    "priority": chosen_priority,
                     "workspace_dir": str(ws), "session_key": key, "read_only": bool(read_only),
                     "ssh_hosts": list(hosts), "fuse_review": fuse_mode,
                     "fuse_review_focus": fuse_review_focus, "created_at": now,
@@ -724,7 +729,8 @@ class JobManager:
                 atomic_write_json(jfiles.spec, jspec)
                 st_init: dict[str, Any] = {
                     "job_id": jid, "status": JobStatus.QUEUED.value, "title": jspec["task_title"],
-                    "model": chosen_model, "session_key": key, "read_only": bool(read_only),
+                    "model": chosen_model, "priority": chosen_priority,
+                    "session_key": key, "read_only": bool(read_only),
                     "created_at": now, "resumes": 0, "claude_session": claude_session,
                     "stall_minutes": job_stall_minutes,
                     "park_policy": policy,
@@ -798,6 +804,7 @@ class JobManager:
             "job_id": job_id,
             "status": JobStatus.QUEUED.value,
             "model": chosen_model,
+            "priority": chosen_priority,
             "read_only": bool(read_only),
             "ssh_hosts": list(hosts),
             "session_key": key,
@@ -891,6 +898,8 @@ class JobManager:
                 full["stall_minutes_changed_at"] = st["stall_minutes_changed_at"]
             if "brief_template" not in full and st.get("brief_template"):
                 full["brief_template"] = st["brief_template"]
+            if "priority" not in full:
+                full["priority"] = normalize_priority_safe(st.get("priority"))
             for pk in ("park_count", "park_resumes", "parked_seconds_total", "park_rejection"):
                 if pk not in full and st.get(pk) is not None:
                     full[pk] = st[pk]
@@ -909,6 +918,7 @@ class JobManager:
             "status": disp_status,
             "title": st.get("title"),
             "model": st.get("model"),
+            "priority": normalize_priority_safe(st.get("priority")),
             "brief_template": st.get("brief_template"),
             "claude_session": self._claude_session_for(job_id, st),
             "elapsed_seconds": round(time.time() - float(st.get("started_at") or st.get("created_at") or time.time()), 1),
@@ -1414,7 +1424,8 @@ class JobManager:
                 "job_id": jid,
                 "status": JobStatus.PARKED.value if eff_parked else st.get("status"),
                 "title": str(st.get("title") or "")[:70],
-                "model": st.get("model"), "session_key": st.get("session_key"),
+                "model": st.get("model"), "priority": normalize_priority_safe(st.get("priority")),
+                "session_key": st.get("session_key"),
                 "minutes": round((end - start) / 60, 1) if start else None,
                 "tool_calls": st.get("tool_calls", 0),
             }
@@ -1922,6 +1933,8 @@ class JobManager:
             "python_exe": self.config.python_exe,
             "state_dir": str(self.config.state_dir),
             "max_concurrent_jobs": self.config.max_concurrent_jobs,
+            "reserved_slots": self.config.reserved_slots,
+            "normal_slots": self.config.max_concurrent_jobs - self.config.reserved_slots,
             "stall_seconds": self.config.stall_seconds,
             "stall_minutes": round(self.config.stall_seconds / 60.0, 2) if self.config.stall_seconds >= 60.0 else round(self.config.stall_seconds / 60.0, 4),
             "unattended_seconds": self.config.unattended_seconds,

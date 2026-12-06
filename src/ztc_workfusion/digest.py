@@ -294,6 +294,17 @@ def _fmt_stall_minutes(val: Any) -> Optional[str]:
     return f"{f:g}"
 
 
+def _fmt_priority_part(val: Any, *, show_normal: bool = True) -> str:
+    if not isinstance(val, str) or not val.strip():
+        return ""
+    p = val.strip().lower()
+    if p == "high":
+        return " | priority=high"
+    if p == "normal" and show_normal:
+        return " | priority=normal"
+    return ""
+
+
 def format_finished_block(
     item: dict[str, Any],
     *,
@@ -302,6 +313,7 @@ def format_finished_block(
     max_nums: int = 4,
     max_blocking: int = 3,
     flag_text_cap: int = 130,
+    show_normal_priority: bool = True,
 ) -> str:
     """Format one finished job as a compact multi-line block."""
     jid = str(item["job_id"])
@@ -314,9 +326,10 @@ def format_finished_block(
         st_label += " [resolved]"
     mins = item.get("minutes")
     min_s = f"{mins:.1f}m" if isinstance(mins, (int, float)) else "?m"
+    prio_part = _fmt_priority_part(item.get("priority"), show_normal=show_normal_priority)
     sm_s = _fmt_stall_minutes(item.get("stall_minutes"))
     sm_part = f" | stall_minutes={sm_s}" if sm_s is not None else ""
-    lines = [f'[{sid}] "{title}" | {st_label} | {min_s}{sm_part}']
+    lines = [f'[{sid}] "{title}" | {st_label} | {min_s}{prio_part}{sm_part}']
 
     summary = item.get("summary")
     error = item.get("error")
@@ -377,7 +390,13 @@ def _activity_summary(st: dict[str, Any]) -> str:
     return "act=starting"
 
 
-def format_active_line(item: dict[str, Any], *, title_cap: int = 44, act_cap: int = 80) -> str:
+def format_active_line(
+    item: dict[str, Any],
+    *,
+    title_cap: int = 44,
+    act_cap: int = 80,
+    show_normal_priority: bool = True,
+) -> str:
     jid = str(item["job_id"])
     title = _one_line(item.get("title") or "", title_cap)
     status = str(item.get("status") or "?")
@@ -387,9 +406,10 @@ def format_active_line(item: dict[str, Any], *, title_cap: int = 44, act_cap: in
     act = _one_line(item.get("activity") or "act=starting", act_cap)
     stall_id = item.get("open_stall_id")
     stall_s = f"yes (#{stall_id})" if stall_id is not None else ("yes" if item.get("open_stall") else "no")
+    prio_part = _fmt_priority_part(item.get("priority"), show_normal=show_normal_priority)
     sm_s = _fmt_stall_minutes(item.get("stall_minutes"))
     sm_part = f" | stall_minutes={sm_s}" if sm_s is not None else ""
-    return f'- {jid} "{title}" | {status} | {min_s}{sm_part} | tools={tools} | {act} | stall={stall_s}'
+    return f'- {jid} "{title}" | {status} | {min_s}{prio_part}{sm_part} | tools={tools} | {act} | stall={stall_s}'
 
 
 def build_finished_item(
@@ -432,10 +452,13 @@ def build_finished_item(
         error = full["error"].strip()
     elif isinstance(st.get("error"), str) and st["error"].strip():
         error = st["error"].strip()
+    raw_prio = st.get("priority") or (full.get("priority") if isinstance(full, dict) else None)
+    prio = "high" if isinstance(raw_prio, str) and raw_prio.strip().lower() == "high" else "normal"
     return {
         "job_id": job_id,
         "title": st.get("title") or (full.get("title") if isinstance(full, dict) else "") or "",
         "status": st.get("status") or (full.get("status") if isinstance(full, dict) else "?"),
+        "priority": prio,
         "outcome": outcome,
         "minutes": minutes,
         "stall_minutes": _safe_float(st.get("stall_minutes")) or (
@@ -461,10 +484,13 @@ def build_active_item(job_id: str, st: dict[str, Any], *, now_epoch: Optional[fl
     aid = int(raw_aid) if isinstance(raw_aid, int) and not isinstance(raw_aid, bool) else None
     raw_tc = st.get("tool_calls")
     tc = int(raw_tc) if isinstance(raw_tc, (int, float)) and not isinstance(raw_tc, bool) else 0
+    raw_prio = st.get("priority")
+    prio = "high" if isinstance(raw_prio, str) and raw_prio.strip().lower() == "high" else "normal"
     return {
         "job_id": job_id,
         "title": st.get("title") or "",
         "status": st.get("status") or "?",
+        "priority": prio,
         "minutes": minutes,
         "stall_minutes": _safe_float(st.get("stall_minutes")),
         "tool_calls": tc,
@@ -501,6 +527,7 @@ def _pack_finished(items: list[dict[str, Any]], budget: int) -> tuple[list[str],
                 cand = format_finished_block(
                     item, title_cap=tcap, summary_cap=scap,
                     max_nums=mnums, max_blocking=mblk, flag_text_cap=fcap,
+                    show_normal_priority=False,
                 )
                 if _utf8_len(cand) <= budget:
                     blocks.append(cand)
@@ -544,10 +571,13 @@ def build_parked_item(
         starts = [float(v) for k, v in err_since_map.items() if k in host_errors and _safe_float(v) is not None]
         if starts:
             oldest_err_s = max(0.0, now - min(starts))
+    raw_prio = st.get("priority")
+    prio = "high" if isinstance(raw_prio, str) and raw_prio.strip().lower() == "high" else "normal"
     return {
         "job_id": job_id,
         "title": st.get("title") or "",
         "status": "PARKED",
+        "priority": prio,
         "since": since,
         "until": until,
         "parked_seconds": parked_s,
@@ -562,7 +592,13 @@ def build_parked_item(
     }
 
 
-def format_parked_line(item: dict[str, Any], *, title_cap: int = 36, wait_cap: int = 72) -> str:
+def format_parked_line(
+    item: dict[str, Any],
+    *,
+    title_cap: int = 36,
+    wait_cap: int = 72,
+    show_normal_priority: bool = True,
+) -> str:
     jid = str(item["job_id"])
     title = _one_line(item.get("title") or "", title_cap)
     since_iso = format_utc_iso(item.get("since"))
@@ -572,8 +608,9 @@ def format_parked_line(item: dict[str, Any], *, title_cap: int = 36, wait_cap: i
     total = int(item.get("total") or 0)
     wait_s = _one_line(item.get("waiting") or "(no conditions)", wait_cap)
     until_iso = format_utc_iso(item.get("until"))
+    prio_part = _fmt_priority_part(item.get("priority"), show_normal=show_normal_priority)
     line = (
-        f'- {jid} "{title}" | parked since={since_iso} ({dur_s}) '
+        f'- {jid} "{title}" | parked since={since_iso} ({dur_s}){prio_part} '
         f"| #{pc} {done}/{total} | wait={wait_s} | until={until_iso}"
     )
     if item.get("wake_reason"):
@@ -604,7 +641,7 @@ def _pack_parked(items: list[dict[str, Any]], budget: int) -> list[str]:
             continue
         if not lines:
             for tcap, wcap in ((24, 42), (16, 24), (10, 12)):
-                cand = format_parked_line(item, title_cap=tcap, wait_cap=wcap)
+                cand = format_parked_line(item, title_cap=tcap, wait_cap=wcap, show_normal_priority=False)
                 if _utf8_len(cand) <= budget:
                     lines.append(cand)
                     break
@@ -628,7 +665,7 @@ def _pack_active(items: list[dict[str, Any]], budget: int) -> list[str]:
             continue
         if not lines:
             for tcap, acap in ((28, 45), (18, 24), (12, 12)):
-                cand = format_active_line(item, title_cap=tcap, act_cap=acap)
+                cand = format_active_line(item, title_cap=tcap, act_cap=acap, show_normal_priority=False)
                 if _utf8_len(cand) <= budget:
                     lines.append(cand)
                     break

@@ -75,6 +75,9 @@ MIN_STALL_MINUTES: int = 3
 MAX_STALL_MINUTES: int = 720
 DEFAULT_STALL_SECONDS: int = DEFAULT_STALL_MINUTES * 60
 MAX_CONCURRENT_CAP: int = 4
+DEFAULT_RESERVED_SLOTS: int = 1
+VALID_PRIORITIES: tuple[str, ...] = ("normal", "high")
+DEFAULT_PRIORITY: str = "normal"
 DEFAULT_UNATTENDED_MINUTES: int = 120
 MAX_UNATTENDED_MINUTES: int = 10080
 DEFAULT_UNATTENDED_SECONDS: int = DEFAULT_UNATTENDED_MINUTES * 60
@@ -146,6 +149,58 @@ def effective_unattended_seconds(unattended_seconds: float, stall_seconds: float
         return 0.0
     s = max(0.0, float(stall_seconds))
     return max(u, 2.0 * s)
+
+
+def normalize_priority(value: object, *, default: str = DEFAULT_PRIORITY) -> str:
+    """Validate task priority (`'normal'` or `'high'`). Raises `ValueError` on invalid input."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        raise ValueError(f"priority must be one of {VALID_PRIORITIES}, got {value!r}.")
+    if not isinstance(value, str):
+        raise ValueError(f"priority must be one of {VALID_PRIORITIES}, got {value!r}.")
+    v = value.strip().lower()
+    if not v:
+        return default
+    if v not in VALID_PRIORITIES:
+        raise ValueError(f"priority must be one of {VALID_PRIORITIES}, got {value!r}.")
+    return v
+
+
+def normalize_priority_safe(value: object) -> str:
+    """Lossless fallback reader for status/spec records: `'high'` only when explicit, else `'normal'`."""
+    return "high" if isinstance(value, str) and value.strip().lower() == "high" else DEFAULT_PRIORITY
+
+
+def effective_reserved_slots(reserved: object, cap: int) -> int:
+    """Clamp reserved high-priority slot count strictly below `cap` (`0 <= reserved <= cap - 1`).
+
+    Guarantees normal jobs always have at least 1 eligible slot (`cap - reserved >= 1`), preventing
+    starvation or deadlock even when `cap == 1` or `ZTC_WF_RESERVED_SLOTS >= cap`.
+    """
+    c = max(1, min(int(cap), MAX_CONCURRENT_CAP))
+    if reserved is None or isinstance(reserved, bool):
+        return 0
+    try:
+        val = int(reserved)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0
+    return max(0, min(val, c - 1))
+
+
+def allowed_slot_indices(cap: int, reserved: object, priority: object) -> list[int]:
+    """Ordered slot indices a job with `priority` may acquire under `(cap, reserved)`.
+
+    - `'normal'`: `0 .. cap - reserved - 1` (at least `[0]`).
+    - `'high'`: all `0 .. cap - 1`, probing reserved slots `cap - reserved .. cap - 1` first so a
+      single high-priority job avoids consuming a normal slot while a reserved slot is idle.
+    """
+    c = max(1, min(int(cap), MAX_CONCURRENT_CAP))
+    r = effective_reserved_slots(reserved, c)
+    normal_cap = c - r
+    if normalize_priority_safe(priority) == "high":
+        return list(range(normal_cap, c)) + list(range(0, normal_cap))
+    return list(range(0, normal_cap))
 
 
 def _env_str(name: str, default: str) -> str:
@@ -236,6 +291,7 @@ class WorkfusionConfig:
     default_poll_wait_seconds: int = 0
     max_poll_wait_seconds: int = 600
     max_concurrent_jobs: int = MAX_CONCURRENT_CAP
+    reserved_slots: int = DEFAULT_RESERVED_SLOTS
     disable_slash_commands: bool = True
     skip_permissions: bool = False
     # Supervisor cross-checks after each job (verify.py): queue records live in <gq_root>/{pending,running,...}.
@@ -249,6 +305,13 @@ class WorkfusionConfig:
     def __post_init__(self) -> None:
         clamped = max(1, min(int(self.max_concurrent_jobs), MAX_CONCURRENT_CAP))
         object.__setattr__(self, "max_concurrent_jobs", clamped)
+        if isinstance(self.reserved_slots, bool):
+            raise ValueError(f"reserved_slots must be a non-negative integer, got {self.reserved_slots!r}.")
+        try:
+            raw_res = int(self.reserved_slots)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"reserved_slots must be a non-negative integer, got {self.reserved_slots!r}.") from exc
+        object.__setattr__(self, "reserved_slots", max(0, min(raw_res, clamped - 1)))
         stall = float(self.stall_seconds)
         if not math.isfinite(stall) or stall <= 0:
             raise ValueError(f"stall_seconds must be a finite positive number, got {self.stall_seconds!r}.")
@@ -374,6 +437,7 @@ class WorkfusionConfig:
             default_poll_wait_seconds=_env_int("ZTC_WF_POLL_DEFAULT_SEC", 0, 0, 600),
             max_poll_wait_seconds=_env_int("ZTC_WF_POLL_MAX_SEC", 600, 5, 3000),
             max_concurrent_jobs=_env_int("ZTC_WF_MAX_CONCURRENT", MAX_CONCURRENT_CAP, 1, MAX_CONCURRENT_CAP),
+            reserved_slots=_env_int("ZTC_WF_RESERVED_SLOTS", DEFAULT_RESERVED_SLOTS, 0, MAX_CONCURRENT_CAP),
             disable_slash_commands=_env_bool("ZTC_WF_DISABLE_SLASH_COMMANDS", True),
             skip_permissions=_env_bool("ZTC_WF_SKIP_PERMISSIONS", False),
             gq_root=_gq_root_from_env(),
