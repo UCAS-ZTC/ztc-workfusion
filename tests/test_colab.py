@@ -56,7 +56,7 @@ def _make_cfg(
     **overrides: Any,
 ) -> tuple[WorkfusionConfig, Path, Path]:
     ws = tmp_path / "ws"
-    ws.mkdir(exist_ok=True)
+    ws.mkdir(parents=True, exist_ok=True)
     fstate = fake_state or (tmp_path / "fake_colab_state.json")
     ccfg = cli_config or (tmp_path / "colab_cli_sessions.json")
     if not fstate.exists():
@@ -1255,6 +1255,256 @@ def test_runner_e2e_reaps_colab_runtime_on_success_and_failure(
         assert res["status"] in ("SUCCESS", "FAILED")
         # Either runner reaped it in finally, or tombstone stopped creation: zero leaked sessions!
         assert _load_state(fstate)["sessions"] == {}
+
+
+# ---------------------------------------------------------------------------- Opus 5.5 review regression tests
+
+
+def test_dead_creating_adopted_and_stopped_on_retry_new(tmp_path: Path) -> None:
+    """Finding #1: a dead `creating` record from a killed `colab new` is adopted & stopped on retry."""
+    cfg, fstate, _ = _make_cfg(tmp_path, colab_max_runtimes=1)
+    jid = "wf_20261208_120000_dc0001"
+    _register_job(cfg, jid, budget_cu=50.0)
+    ctx = _ctx(cfg, jid)
+
+    # Case A: leaked runtime appeared under its planned `wf-` name.
+    reg = colab._load_registry_unlocked(cfg.colab_runtimes_file)
+    reg["job_seq"][jid] = 1
+    reg["runtimes"]["wf-dc0001-1"] = {
+        "name": "wf-dc0001-1",
+        "reservation_id": "res-dead-1",
+        "job_id": jid,
+        "job_dir": str(_job_dir(cfg, jid)),
+        "accelerator": "T4",
+        "endpoint": None,
+        "state": "creating",
+        "pid": 99999991,
+        "pid_identity": "dead",
+        "reserved_at": time.time() - 30.0,
+        "pre_unmapped_endpoints": [],
+        "rate_cu_h": 1.32,
+        "cu_spent": 0.0,
+        "leases": [],
+    }
+    atomic_write_json(cfg.colab_runtimes_file, reg)
+    fst = _load_state(fstate)
+    fst["sessions"]["m-s-leakname1"] = {"name": "wf-dc0001-1", "endpoint": "m-s-leakname1", "accelerator": "T4"}
+    _save_state(fstate, fst)
+
+    # Retry `new` with max_runtimes=1 -> must stop leaked wf-dc0001-1 and succeed with wf-dc0001-2!
+    r2 = colab.create_runtime(cfg, ctx, accelerator="T4")
+    assert r2["session"] == "wf-dc0001-2"
+    assert set(v["name"] for v in _load_state(fstate)["sessions"].values()) == {"wf-dc0001-2"}
+    reg_after = read_json(cfg.colab_runtimes_file, default={})
+    assert reg_after["runtimes"]["wf-dc0001-1"]["state"] == "stopped"
+    colab.stop_runtime(cfg, ctx, r2["session"])
+
+    # Case B: leaked runtime appeared as an unnamed `[?]` (not in pre_unmapped_endpoints).
+    reg2 = read_json(cfg.colab_runtimes_file, default={})
+    reg2["job_seq"][jid] = 3
+    reg2["runtimes"]["wf-dc0001-3"] = {
+        "name": "wf-dc0001-3",
+        "reservation_id": "res-dead-3",
+        "job_id": jid,
+        "job_dir": str(_job_dir(cfg, jid)),
+        "accelerator": "T4",
+        "endpoint": None,
+        "state": "creating",
+        "pid": 99999992,
+        "pid_identity": "dead",
+        "reserved_at": time.time() - 30.0,
+        "pre_unmapped_endpoints": [{"endpoint": "m-s-userpre", "accelerator": "T4"}],
+        "rate_cu_h": 1.32,
+        "cu_spent": 0.0,
+        "leases": [],
+    }
+    atomic_write_json(cfg.colab_runtimes_file, reg2)
+    fst = _load_state(fstate)
+    fst["sessions"] = {
+        "m-s-userpre": {"name": "?", "endpoint": "m-s-userpre", "accelerator": "T4"},
+        "m-s-leakedq": {"name": "?", "endpoint": "m-s-leakedq", "accelerator": "T4"},
+    }
+    _save_state(fstate, fst)
+
+    r4 = colab.create_runtime(cfg, ctx, accelerator="T4")
+    assert r4["session"] == "wf-dc0001-4"
+    live_eps = set(_load_state(fstate)["sessions"].keys())
+    assert "m-s-leakedq" not in live_eps  # adopted and stopped!
+    assert "m-s-userpre" in live_eps      # pre-existing user `[?]` untouched!
+
+
+def test_reconcile_skips_wf_session_claimed_by_other_state_dir(tmp_path: Path) -> None:
+    """Finding #2: two state dirs sharing one Google account do not reap each other's live runtimes."""
+    fstate = tmp_path / "shared_fake.json"
+    ccfg = tmp_path / "shared_cli" / "sessions.json"
+    cfg_a, _, _ = _make_cfg(tmp_path / "a", fake_state=fstate, cli_config=ccfg)
+    cfg_b, _, _ = _make_cfg(tmp_path / "b", fake_state=fstate, cli_config=ccfg)
+    jid_a = "wf_20261208_120000_aa1111"
+    _register_job(cfg_a, jid_a)
+    ra = colab.create_runtime(cfg_a, _ctx(cfg_a, jid_a), accelerator="T4")
+
+    # State dir B reconciles -> MUST NOT kill state dir A's active runtime!
+    colab.reconcile_and_reap(cfg_b)
+    assert any(v["name"] == ra["session"] for v in _load_state(fstate)["sessions"].values())
+
+    # Once state dir A marks it stopped in its registry, B treats a lingering server VM as orphan & reaps it.
+    reg_a = read_json(cfg_a.colab_runtimes_file, default={})
+    reg_a["runtimes"][ra["session"]]["state"] = "stopped"
+    atomic_write_json(cfg_a.colab_runtimes_file, reg_a)
+    colab.reconcile_and_reap(cfg_b)
+    assert _load_state(fstate)["sessions"] == {}
+
+
+def test_parse_sessions_output_strict_rejects_partial_garbage() -> None:
+    """Finding #5: strict parser fails closed if any row fails to parse even when another row matches."""
+    partial = (
+        "[wf-ab12cd-1] m-s-abc123 | Hardware: T4 | Shape: Standard | Variant: GPU\n"
+        "[wf-ab12cd-2] m-s-def456 || UNEXPECTED NEW CLI FORMAT\n"
+    )
+    with pytest.raises(colab.ColabError, match="Could not parse"):
+        colab.parse_sessions_output(partial, strict=True)
+    # Non-strict mode (for `colab status` detail lines) still accepts valid rows.
+    parsed = colab.parse_sessions_output(partial, strict=False)
+    assert len(parsed) == 1 and parsed[0].name == "wf-ab12cd-1"
+
+
+def test_active_record_without_endpoint_adopts_unmapped_and_blocks_false_stop(tmp_path: Path) -> None:
+    """Finding #4: active record with endpoint=None checks new `[?]` before declaring gone."""
+    cfg, fstate, _ = _make_cfg(tmp_path)
+    jid = "wf_20261208_120000_e00001"
+    _register_job(cfg, jid)
+    r = colab.create_runtime(cfg, _ctx(cfg, jid), accelerator="T4")
+    sname = r["session"]
+
+    # Simulate endpoint=None in registry while server shows two new `[?]` entries.
+    reg = read_json(cfg.colab_runtimes_file, default={})
+    reg["runtimes"][sname]["endpoint"] = None
+    reg["runtimes"][sname]["pre_unmapped_endpoints"] = []
+    atomic_write_json(cfg.colab_runtimes_file, reg)
+    fst = _load_state(fstate)
+    fst["sessions"] = {
+        "m-s-unk1": {"name": "?", "endpoint": "m-s-unk1", "accelerator": "T4"},
+        "m-s-unk2": {"name": "?", "endpoint": "m-s-unk2", "accelerator": "T4"},
+    }
+    _save_state(fstate, fst)
+
+    # stop_confirmed MUST NOT falsely claim confirmed_gone!
+    sres = colab.stop_runtime(cfg, _ctx(cfg, jid), sname)
+    assert sres["confirmed_gone"] is False
+
+    # Reconcile promotes ambiguous missing-endpoint record to orphan_suspect instead of gone_on_server.
+    reg2 = read_json(cfg.colab_runtimes_file, default={})
+    reg2["runtimes"][sname]["state"] = "active"
+    reg2["runtimes"][sname]["endpoint"] = None
+    atomic_write_json(cfg.colab_runtimes_file, reg2)
+    colab.reconcile_and_reap(cfg)
+    reg3 = read_json(cfg.colab_runtimes_file, default={})
+    assert reg3["runtimes"][sname]["state"] == "orphan_suspect"
+
+
+def test_repush_existing_dir_removes_stale_files_and_pull_timeout_keeps_staging(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Findings #3 & #7: re-push replaces stale files atomically; pull extract timeout preserves staging."""
+    server_root = tmp_path / "server"
+    vm_root = tmp_path / "vm"
+    (server_root / "ds").mkdir(parents=True)
+    (server_root / "ds" / "keep.txt").write_text("v1", encoding="utf-8")
+    (server_root / "ds" / "stale.txt").write_text("old", encoding="utf-8")
+    (server_root / "out" / "res").mkdir(parents=True)
+    (server_root / "out" / "res" / "orig.txt").write_text("SAFE", encoding="utf-8")
+    ssh_builder = make_fake_ssh_builder(server_root)
+
+    with FakeJupyterServer(vm_root) as srv:
+        cfg, fstate, _ = _make_cfg(tmp_path)
+        st = _load_state(fstate)
+        st["vm_root"] = str(vm_root)
+        st["jupyter_url"] = srv.base_url
+        _save_state(fstate, st)
+        jid = "wf_20261208_120000_f30001"
+        _register_job(cfg, jid, write_scope=["gpu-box:/out"])
+        ctx = _ctx(cfg, jid)
+        r = colab.create_runtime(cfg, ctx, accelerator="T4")
+
+        # Initial push, then delete stale.txt & update keep.txt and re-push -> must succeed & remove stale.txt!
+        res1 = colab.push_stream(cfg, ctx, host="gpu-box", src="/ds", session=r["session"], dst="/content/in", ssh_builder=ssh_builder)
+        assert res1["sha256_verified"] is True
+        (server_root / "ds" / "stale.txt").unlink()
+        (server_root / "ds" / "keep.txt").write_text("v2", encoding="utf-8")
+        res2 = colab.push_stream(cfg, ctx, host="gpu-box", src="/ds", session=r["session"], dst="/content/in", ssh_builder=ssh_builder)
+        assert res2["sha256_verified"] is True
+        assert not (vm_root / "content" / "in" / "ds" / "stale.txt").exists()
+        assert (vm_root / "content" / "in" / "ds" / "keep.txt").read_text(encoding="utf-8") == "v2"
+
+        # Simulate timeout during server_extract_py -> staging tar preserved (not rm -rf'd) & orig intact!
+        (vm_root / "content" / "res").mkdir(parents=True)
+        (vm_root / "content" / "res" / "orig.txt").write_text("NEW", encoding="utf-8")
+        orig_rpe = colab._remote_python_exec
+
+        def _timeout_on_extract(host, script, args, **kw):
+            if "server_manifest_mismatch" in script:
+                err = colab.ColabError("SSH command timed out")
+                err.timed_out = True
+                raise err
+            return orig_rpe(host, script, args, **kw)
+
+        monkeypatch.setattr(colab, "_remote_python_exec", _timeout_on_extract)
+        with pytest.raises(colab.ColabError, match="left staging untouched"):
+            colab.pull_stream(
+                cfg, ctx, session=r["session"], src="/content/res",
+                host="gpu-box", dst="/out", overwrite=True, ssh_builder=ssh_builder,
+            )
+        assert (server_root / "out" / "res" / "orig.txt").read_text(encoding="utf-8") == "SAFE"
+        assert list((server_root / "out").glob("wf_pull_*.tar"))  # preserved!
+
+
+def test_idle_reaper_cas_skips_when_lease_added_during_busy_probe_and_refuses_stopping(tmp_path: Path) -> None:
+    """Finding #6: atomic CAS prevents idle reaper killing a runtime that acquires a lease mid-probe."""
+    cfg, fstate, _ = _make_cfg(tmp_path, colab_idle_min=5.0)
+    t0 = time.time()
+    jid = "wf_20261208_120000_ca5001"
+    _register_job(cfg, jid)
+    r = colab.create_runtime(cfg, _ctx(cfg, jid), accelerator="T4", now_fn=lambda: t0 - 600.0)
+    sname = r["session"]
+
+    lease_cm = colab._runtime_op_lease(cfg, sname, "exec")
+    entered = [False]
+
+    def _busy_then_lease(_cli: colab.ColabClient, _s: str) -> Optional[bool]:
+        # Simulate a new op starting AFTER busy probe sees idle (right before Step 4 stop)!
+        lease_cm.__enter__()
+        entered[0] = True
+        return False
+
+    try:
+        colab.reconcile_and_reap(cfg, busy_check_fn=_busy_then_lease, now_fn=lambda: t0)
+        assert entered[0] is True
+        assert any(v["name"] == sname for v in _load_state(fstate)["sessions"].values())
+    finally:
+        if entered[0]:
+            lease_cm.__exit__(None, None, None)
+
+    # _runtime_op_lease refuses when runtime state is `stopping`!
+    reg = read_json(cfg.colab_runtimes_file, default={})
+    reg["runtimes"][sname]["state"] = "stopping"
+    atomic_write_json(cfg.colab_runtimes_file, reg)
+    with pytest.raises(colab.ColabError, match="not active"):
+        with colab._runtime_op_lease(cfg, sname, "push"):
+            pass
+
+
+def test_detached_worker_env_job_dir_forces_worker_mode(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Finding #13: broken Toolhelp32 parent chain still forces worker mode via live ZTC_WF_JOB_DIR."""
+    cfg, _, _ = _make_cfg(tmp_path)
+    j1 = "wf_20261208_120000_d70001"
+    j2 = "wf_20261208_120000_d70002"
+    _register_job(cfg, j1)  # holds live runner.lock
+    _register_job(cfg, j2)
+    monkeypatch.setenv("ZTC_WF_JOB_DIR", str(_job_dir(cfg, j1)))
+    ctx = colab.resolve_caller_context(cfg, requested_job_id=j2, ancestors=[99999, 1])
+    assert ctx.is_worker is True and ctx.via_ancestry is False and ctx.job_id == j1
 
 
 # ---------------------------------------------------------------------------- public repo hygiene scan

@@ -858,14 +858,17 @@ def run_job(job_dir: Path) -> None:
     finally:
         if colab_watchdog is not None:
             colab_watchdog.stop(timeout=3.0)
-        if is_terminal_value(read_status(files).get("status")):
-            _reap_colab_quiet(spec, rt, files, "runner_finally")
+        is_term_final = is_terminal_value(read_status(files).get("status"))
+        if is_term_final:
             _remove_park_state(files)
             _clear_recover_stamp(files)
             entry = _queue_entry(spec)
             if entry is not None:
                 _unlink_quiet(entry)
         locks.release_all()
+        if is_term_final:
+            # Release slot/session/runner locks first so queued jobs do not wait on pending Colab stops.
+            _reap_colab_quiet(spec, rt, files, "runner_finally")
 
 
 def _cancel_reason(files: JobFiles) -> Optional[str]:

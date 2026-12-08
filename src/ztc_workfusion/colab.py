@@ -1192,16 +1192,24 @@ def parse_usage_output(stdout: str) -> UsageInfo:
     return UsageInfo(balance_cu=bal, burn_rate_cu_h=rate, active_assignments=count)
 
 
-def parse_sessions_output(stdout: str) -> list[LiveSession]:
+def parse_sessions_output(stdout: str, *, strict: bool = True) -> list[LiveSession]:
+    """Parse `colab sessions` (strict=True) or `colab status` (strict=False) stdout.
+
+    In strict mode, ANY unexpected non-empty line fails closed (raises `ColabError`) so a partial
+    CLI format change can never silently drop rows and trick the reaper into marking live VMs gone.
+    """
     clean = strip_ansi(stdout or "")
     sessions: list[LiveSession] = []
     saw_empty = False
+    unparsed: list[str] = []
     for raw_ln in clean.splitlines():
         ln = raw_ln.strip()
         if not ln:
             continue
         if _NO_SESSIONS_RE.search(ln):
             saw_empty = True
+            continue
+        if ln.startswith("[colab] Pruned "):
             continue
         m = _SESSION_LINE_RE.match(ln)
         if m:
@@ -1214,16 +1222,11 @@ def parse_sessions_output(stdout: str) -> list[LiveSession]:
             sessions.append(
                 LiveSession(name=name, endpoint=endpoint, accelerator=accel, shape=shape, variant=variant, status=st)
             )
-    if not sessions and not saw_empty and clean.strip():
-        # Ignore benign prune-only notice followed by nothing? No: fail closed on unparseable output
-        # so a degraded CLI response never tricks the reaper into treating all runtimes as gone.
-        non_info = [
-            ln.strip() for ln in clean.splitlines()
-            if ln.strip() and not ln.strip().startswith("[colab] Pruned ")
-        ]
-        if non_info:
-            snippet = sanitize_diagnostic(" | ".join(non_info), limit=200)
-            raise ColabError(f"Could not parse `colab sessions` output: {snippet}")
+            continue
+        unparsed.append(ln)
+    if unparsed and (strict or (not sessions and not saw_empty)):
+        snippet = sanitize_diagnostic(" | ".join(unparsed[:4]), limit=220)
+        raise ColabError(f"Could not parse `colab sessions` output line(s): {snippet}")
     return sessions
 
 
@@ -1359,7 +1362,7 @@ class ColabClient:
         if rc != 0:
             detail = sanitize_diagnostic(err or out, limit=220)
             raise ColabError(f"colab sessions failed (exit {rc}): {detail or 'unknown error'}")
-        return parse_sessions_output(out)
+        return parse_sessions_output(out, strict=True)
 
     def status(
         self, session: Optional[str] = None, *, timeout: float = 30.0, tick_cb: Optional[TickCallback] = None
@@ -1377,8 +1380,7 @@ class ColabClient:
                 return []
             detail = sanitize_diagnostic(err or out, limit=220)
             raise ColabError(f"colab status failed (exit {rc}): {detail or 'unknown error'}")
-        return parse_sessions_output(out)
-
+        return parse_sessions_output(out, strict=False)
     def create(
         self,
         name: str,
@@ -1510,6 +1512,8 @@ class ColabClient:
         name: str,
         *,
         endpoint: Optional[str] = None,
+        pre_unmapped_endpoints: Optional[list[dict[str, Any]]] = None,
+        accelerator: Optional[str] = None,
         timeout: float = 40.0,
         retries: int = 1,
     ) -> StopResult:
@@ -1561,6 +1565,21 @@ class ColabClient:
                 (s.name == name and name != "?") or (endpoint and s.endpoint == endpoint)
                 for s in live
             )
+            if not still_present and not endpoint and pre_unmapped_endpoints is not None:
+                # Without a recorded endpoint, do not declare gone if a new unmapped `[?]` appeared.
+                new_u = _find_new_unmapped(live, pre_unmapped_endpoints, accelerator or "T4")
+                if len(new_u) == 1:
+                    endpoint = new_u[0].endpoint
+                    if endpoint not in targets:
+                        targets.append(endpoint)
+                    still_present = True
+                elif len(new_u) > 1:
+                    return StopResult(
+                        stopped=False,
+                        confirmed_gone=False,
+                        already_gone=False,
+                        error=f"cannot confirm stop without endpoint ({len(new_u)} new unmapped [?] sessions)",
+                    )
             if not still_present:
                 return StopResult(stopped=True, confirmed_gone=True, already_gone=saw_not_found, error=None)
             last_err = "runtime still present on server after stop"
@@ -1814,6 +1833,38 @@ def resolve_caller_context(
                         via_ancestry=True,
                     )
 
+    # Detached worker fallback: if ZTC_WF_JOB_DIR points to a non-terminal job whose runner lock is alive,
+    # force worker mode even when the Toolhelp32 parent chain was broken (e.g. `cmd /c start`).
+    env_jdir_raw = os.environ.get("ZTC_WF_JOB_DIR", "").strip()
+    if env_jdir_raw:
+        with contextlib.suppress(OSError):
+            env_jd = Path(env_jdir_raw).expanduser().resolve()
+            if env_jd.is_dir():
+                env_files = JobFiles(env_jd)
+                env_st = read_status(env_files)
+                env_jid = str(env_st.get("job_id") or env_jd.name)
+                if (
+                    env_st
+                    and JOB_ID_RE.match(env_jid)
+                    and not is_terminal_value(env_st.get("status"))
+                    and runner_alive(env_files)
+                ):
+                    env_sp = read_json(env_files.spec, default=None)
+                    auth_sd = config.state_dir
+                    if (
+                        isinstance(env_sp, dict)
+                        and isinstance(env_sp.get("runtime"), dict)
+                        and env_sp["runtime"].get("state_dir")
+                    ):
+                        auth_sd = Path(str(env_sp["runtime"]["state_dir"]))
+                    return CallerContext(
+                        is_worker=True,
+                        job_id=env_jid,
+                        job_dir=env_jd,
+                        state_dir=auth_sd,
+                        via_ancestry=False,
+                    )
+
     # No live runner ancestor -> coordinator / direct CLI mode.
     jid_raw = (requested_job_id or "").strip() or os.environ.get("ZTC_WF_JOB_ID", "").strip()
     if not jid_raw:
@@ -1927,6 +1978,76 @@ def _sync_job_mirror_unlocked(reg: dict[str, Any], job_id: str, job_dir: Optiona
         atomic_write_json(jd / "colab_runtimes.json", payload)
     except OSError as exc:
         logger.debug("Could not sync %s/colab_runtimes.json: %s", jd, exc)
+
+
+def _claims_paths(cli_config: Optional[str | Path]) -> tuple[Path, Path]:
+    base = default_colab_sessions_file(cli_config).parent
+    return base / "wf_claims.json", base / "wf_claims.lock"
+
+
+def _norm_state_dir(p: Path | str) -> str:
+    try:
+        return os.path.normcase(os.path.normpath(str(Path(p).expanduser().resolve())))
+    except OSError:
+        return os.path.normcase(os.path.normpath(str(p)))
+
+
+def _record_account_claim(cli_config: Optional[str | Path], session_name: str, state_dir: Path, job_id: str) -> None:
+    """Record a cross-state-dir ownership claim next to `sessions.json` (call outside `colab_runtimes.lock`)."""
+    if not is_wf_session_name(session_name):
+        return
+    cpath, clock_p = _claims_paths(cli_config)
+    with contextlib.suppress(OSError, TimeoutError):
+        cpath.parent.mkdir(parents=True, exist_ok=True)
+        with FileLock(clock_p):
+            data = read_json(cpath, default=None)
+            claims = dict(data) if isinstance(data, dict) else {}
+            claims[session_name] = {
+                "state_dir": str(state_dir.expanduser().resolve()),
+                "job_id": job_id,
+                "updated_at": round(time.time(), 2),
+            }
+            atomic_write_json(cpath, claims)
+
+
+def _release_account_claim(cli_config: Optional[str | Path], session_name: str, state_dir: Path) -> None:
+    """Clear a cross-state-dir ownership claim owned by `state_dir` (call outside `colab_runtimes.lock`)."""
+    cpath, clock_p = _claims_paths(cli_config)
+    if not cpath.exists():
+        return
+    my_norm = _norm_state_dir(state_dir)
+    with contextlib.suppress(OSError, TimeoutError):
+        with FileLock(clock_p):
+            data = read_json(cpath, default=None)
+            if not isinstance(data, dict) or session_name not in data:
+                return
+            ent = data.get(session_name)
+            if isinstance(ent, dict) and ent.get("state_dir") and _norm_state_dir(ent["state_dir"]) != my_norm:
+                return
+            data.pop(session_name, None)
+            atomic_write_json(cpath, data)
+
+
+def _claimed_by_other_state_dir(cli_config: Optional[str | Path], session_name: str, my_state_dir: Path) -> Optional[str]:
+    """Return the claiming `state_dir` path if another install actively tracks `session_name`, else None."""
+    cpath, _ = _claims_paths(cli_config)
+    data = read_json(cpath, default=None)
+    if not isinstance(data, dict):
+        return None
+    ent = data.get(session_name)
+    if not isinstance(ent, dict) or not ent.get("state_dir"):
+        return None
+    other_raw = str(ent["state_dir"])
+    if _norm_state_dir(other_raw) == _norm_state_dir(my_state_dir):
+        return None
+    other_reg_path = Path(other_raw) / "colab" / "runtimes.json"
+    other_reg = read_json(other_reg_path, default=None)
+    if not isinstance(other_reg, dict):
+        return None
+    rrec = (other_reg.get("runtimes") or {}).get(session_name) if isinstance(other_reg.get("runtimes"), dict) else None
+    if isinstance(rrec, dict) and rrec.get("state") in _ACTIVE_RECORD_STATES:
+        return other_raw
+    return None
 
 
 def utc_day_key(epoch: float) -> str:
@@ -2116,6 +2237,10 @@ def _runtime_op_lease(config: WorkfusionConfig, session_name: str, op: str) -> I
                 rec = reg["runtimes"].get(session_name)
                 if not isinstance(rec, dict):
                     return
+                if add and rec.get("state") != "active":
+                    raise ColabError(
+                        f"Runtime '{session_name}' is not active (state={rec.get('state')!r}); refusing to start '{op}'."
+                    )
                 leases = _prune_dead_leases(rec, now)
                 updated = False
                 for ls in leases:
@@ -2307,6 +2432,83 @@ def create_runtime(
         # Re-read live sessions & usage outside colab_runtimes.lock first.
         live_before = client.list_sessions(timeout=30.0)
         usage_before = client.usage(timeout=30.0)
+        # Reconcile any dead `creating` reservations against `live_before` BEFORE taking our
+        # new `pre_unmapped` snapshot (so a half-created runtime from a killed `colab new` is
+        # adopted & stopped rather than silently orphaned as `failed` or swallowed into `pre_unmapped`).
+        dead_creating_stops: list[tuple[str, Optional[str], str, list[dict[str, Any]]]] = []
+        with _ordered_lock(cfg.colab_runtimes_lock, _LOCK_LEVEL_RUNTIMES, timeout=15.0):
+            reg_dc = _load_registry_unlocked(cfg.colab_runtimes_file)
+            touched_dc: set[tuple[str, Optional[str]]] = set()
+            dirty_dc = False
+            for rname, rrec in reg_dc["runtimes"].items():
+                if not isinstance(rrec, dict) or rrec.get("state") != "creating":
+                    continue
+                if _pid_matches(rrec.get("pid"), rrec.get("pid_identity")):
+                    continue
+                dirty_dc = True
+                r_acc = str(rrec.get("accelerator") or "T4")
+                r_pre_u = rrec.get("pre_unmapped_endpoints") if isinstance(rrec.get("pre_unmapped_endpoints"), list) else []
+                by_nm = next((s for s in live_before if s.name == rname), None)
+                if by_nm is not None:
+                    rrec["endpoint"] = by_nm.endpoint
+                    rrec["state"] = "stopping"
+                    rrec["stopping_pid"] = os.getpid()
+                    rrec["stop_reason"] = "creator_crashed_before_confirm"
+                    dead_creating_stops.append((rname, by_nm.endpoint, r_acc, list(r_pre_u)))
+                else:
+                    nu = _find_new_unmapped(live_before, r_pre_u, r_acc)
+                    if len(nu) == 1:
+                        rrec["endpoint"] = nu[0].endpoint
+                        rrec["state"] = "stopping"
+                        rrec["stopping_pid"] = os.getpid()
+                        rrec["stop_reason"] = "creator_crashed_adopted"
+                        dead_creating_stops.append((rname, nu[0].endpoint, r_acc, list(r_pre_u)))
+                    elif len(nu) > 1:
+                        rrec["state"] = "orphan_suspect"
+                        rrec["suspect_endpoints"] = [s.endpoint for s in nu]
+                        rrec["stop_reason"] = "creator_crashed_ambiguous_unmapped"
+                    else:
+                        rrec["state"] = "failed"
+                        rrec["stop_reason"] = "creator_crashed_no_runtime"
+                if rrec.get("job_id"):
+                    touched_dc.add((str(rrec["job_id"]), rrec.get("job_dir")))
+            if dirty_dc:
+                _save_registry_unlocked(cfg.colab_runtimes_file, reg_dc)
+                for jid_dc, jd_dc in touched_dc:
+                    _sync_job_mirror_unlocked(reg_dc, jid_dc, jd_dc)
+
+        if dead_creating_stops:
+            for d_name, d_ep, d_acc, d_pre_u in dead_creating_stops:
+                dsres = client.stop_confirmed(
+                    d_name,
+                    endpoint=d_ep,
+                    pre_unmapped_endpoints=d_pre_u if not d_ep else None,
+                    accelerator=d_acc,
+                    timeout=min(40.0, timeout),
+                    retries=1,
+                )
+                now_dc = clock()
+                with _ordered_lock(cfg.colab_runtimes_lock, _LOCK_LEVEL_RUNTIMES, timeout=15.0):
+                    reg_dc2 = _load_registry_unlocked(cfg.colab_runtimes_file)
+                    drec = reg_dc2["runtimes"].get(d_name)
+                    if isinstance(drec, dict):
+                        drec.pop("stopping_pid", None)
+                        if dsres.confirmed_gone:
+                            drec["state"] = "stopped"
+                            drec["stopped_at"] = round(now_dc, 2)
+                            drec["leases"] = []
+                        else:
+                            drec["state"] = "stop_pending"
+                            drec["stop_reason"] = f"creator_crashed (pending: {dsres.error or 'unconfirmed'})"
+                        _save_registry_unlocked(cfg.colab_runtimes_file, reg_dc2)
+                        if drec.get("job_id"):
+                            _sync_job_mirror_unlocked(reg_dc2, str(drec["job_id"]), drec.get("job_dir"))
+                if dsres.confirmed_gone:
+                    _release_account_claim(policy.cli_config, d_name, cfg.state_dir)
+            # Refresh live snapshot & usage after reaping leaked half-created runtimes.
+            live_before = client.list_sessions(timeout=30.0)
+            usage_before = client.usage(timeout=30.0)
+
         pre_unmapped = [
             {"endpoint": s.endpoint, "accelerator": s.accelerator}
             for s in live_before if s.is_unmapped
@@ -2343,12 +2545,9 @@ def create_runtime(
                 if rst in ("active", "stopping", "stop_pending"):
                     tracked_active_names.add(rname)
                 elif rst == "creating":
-                    if _pid_matches(rrec.get("pid"), rrec.get("pid_identity")):
-                        tracked_active_names.add(rname)
-                    else:
-                        # Creator died earlier without cleanup; keep record as dead_creating for adoption below.
-                        rrec["state"] = "orphan_suspect" if rrec.get("endpoint") else "failed"
-                        rrec["stop_reason"] = "creator_crashed_before_confirm"
+                    # Any dead `creating` record present now died mid-check; keep it `creating`
+                    # and count it against `max_runtimes` so reconciler/next create adopts it.
+                    tracked_active_names.add(rname)
             union_wf = tracked_active_names | live_wf_names
             if len(union_wf) >= policy.max_runtimes:
                 _save_registry_unlocked(cfg.colab_runtimes_file, reg)
@@ -2423,6 +2622,8 @@ def create_runtime(
             }
             _save_registry_unlocked(cfg.colab_runtimes_file, reg)
             _sync_job_mirror_unlocked(reg, ctx.job_id, ctx.job_dir)
+
+        _record_account_claim(policy.cli_config, session_name, cfg.state_dir, ctx.job_id)
 
         # Phase 2: invoke `colab new` outside `colab_runtimes.lock`.
         create_ok = False
@@ -2521,7 +2722,16 @@ def create_runtime(
             save_failed = True
 
         if must_abort_reason is not None:
-            sres = client.stop_confirmed(session_name, endpoint=endpoint, timeout=40.0, retries=1)
+            sres = client.stop_confirmed(
+                session_name,
+                endpoint=endpoint,
+                pre_unmapped_endpoints=pre_unmapped if not endpoint else None,
+                accelerator=acc,
+                timeout=40.0,
+                retries=1,
+            )
+            if sres.confirmed_gone:
+                _release_account_claim(policy.cli_config, session_name, cfg.state_dir)
             if not save_failed:
                 with contextlib.suppress(Exception):
                     with _ordered_lock(cfg.colab_runtimes_lock, _LOCK_LEVEL_RUNTIMES, timeout=10.0):
@@ -2639,6 +2849,8 @@ def stop_runtime(
     endpoint = rec.get("endpoint") if isinstance(rec.get("endpoint"), str) else None
     # Mark `stopping` under lock BEFORE running subprocess.
     now0 = clock()
+    pre_u_stop: Optional[list[dict[str, Any]]] = None
+    acc_stop: str = "T4"
     with _ordered_lock(cfg.colab_runtimes_lock, _LOCK_LEVEL_RUNTIMES, timeout=15.0):
         reg = _load_registry_unlocked(cfg.colab_runtimes_file)
         _accrue_all_unlocked(reg, now0)
@@ -2646,12 +2858,24 @@ def stop_runtime(
         if isinstance(cur, dict):
             if cur.get("endpoint"):
                 endpoint = str(cur["endpoint"])
+            elif isinstance(cur.get("pre_unmapped_endpoints"), list):
+                pre_u_stop = list(cur["pre_unmapped_endpoints"])
+            acc_stop = str(cur.get("accelerator") or "T4")
             if cur.get("state") in ("active", "creating", "stop_pending", "orphan_suspect"):
                 cur["state"] = "stopping"
                 cur["stopping_pid"] = os.getpid()
             _save_registry_unlocked(cfg.colab_runtimes_file, reg)
 
-    sres = client.stop_confirmed(session_name, endpoint=endpoint, timeout=timeout, retries=1)
+    sres = client.stop_confirmed(
+        session_name,
+        endpoint=endpoint,
+        pre_unmapped_endpoints=pre_u_stop if not endpoint else None,
+        accelerator=acc_stop,
+        timeout=timeout,
+        retries=1,
+    )
+    if sres.confirmed_gone:
+        _release_account_claim(policy.cli_config, session_name, cfg.state_dir)
     now1 = clock()
     with _ordered_lock(cfg.colab_runtimes_lock, _LOCK_LEVEL_RUNTIMES, timeout=15.0):
         reg = _load_registry_unlocked(cfg.colab_runtimes_file)
@@ -2776,7 +3000,16 @@ def reap_job_runtimes(
                                     if job_dir_str:
                                         _sync_job_mirror_unlocked(reg, job_id, job_dir_str)
                             continue
-            sres = client.stop_confirmed(name, endpoint=adopted_ep, timeout=per_runtime_timeout, retries=1)
+            sres = client.stop_confirmed(
+                name,
+                endpoint=adopted_ep,
+                pre_unmapped_endpoints=pre_u if not adopted_ep else None,
+                accelerator=acc,
+                timeout=per_runtime_timeout,
+                retries=1,
+            )
+            if sres.confirmed_gone:
+                _release_account_claim(policy.cli_config, name, config.state_dir)
         except Exception as exc:  # noqa: BLE001 - never fail terminal commit on Colab error
             sres = StopResult(stopped=False, confirmed_gone=False, error=sanitize_diagnostic(exc, limit=160))
 
@@ -3061,6 +3294,24 @@ def reconcile_and_reap(
                 rrec["state"] = "stop_pending"
                 rst = "stop_pending"
 
+            if matched_live is None and not ep:
+                # Without a recorded endpoint, check for new unmapped `[?]` before treating as missing.
+                pre_u = rrec.get("pre_unmapped_endpoints") if isinstance(rrec.get("pre_unmapped_endpoints"), list) else []
+                nu = _find_new_unmapped(live, pre_u, str(rrec.get("accelerator") or "T4"))
+                if len(nu) == 1:
+                    matched_live = nu[0]
+                    ep = nu[0].endpoint
+                    rrec["endpoint"] = ep
+                    active_tracked_eps.add(ep)
+                elif len(nu) > 1:
+                    rrec["state"] = "orphan_suspect"
+                    rrec["suspect_endpoints"] = [s.endpoint for s in nu]
+                    rrec["stop_reason"] = "missing_endpoint_ambiguous_unmapped"
+                    orphan_suspects.append(rname)
+                    if rrec.get("job_id"):
+                        touched_jobs.add((str(rrec["job_id"]), rrec.get("job_dir")))
+                    continue
+
             if matched_live is None:
                 # Require 2 consecutive successful listings showing absence before declaring gone
                 # (immediately confirm if already stop_pending).
@@ -3146,11 +3397,13 @@ def reconcile_and_reap(
                 if idle_m >= policy.idle_min:
                     to_check_idle.append((rname, ep))
 
-        # Live `wf-` sessions completely unknown to our registry -> orphan!
-        # NEVER touch non-`wf-` sessions (user's manual runtimes) or unmapped `[?]` not in registry!
+        # Live `wf-` sessions completely unknown to our registry -> candidate orphan!
+        # NEVER touch non-`wf-` sessions (user's manual runtimes), unmapped `[?]` not in registry,
+        # or `wf-` sessions actively claimed by another state directory sharing this account.
+        unknown_wf_candidates: list[tuple[str, str]] = []
         for s in live:
             if s.is_wf and s.name not in reg["runtimes"]:
-                to_stop.append((s.name, s.endpoint, "orphan_unknown_session"))
+                unknown_wf_candidates.append((s.name, s.endpoint))
 
         # Visibility warning (never stop!) if a non-`wf-` session appears while any colab job is active.
         has_active_wf = any(
@@ -3169,6 +3422,11 @@ def reconcile_and_reap(
         for jid, jdir_s in touched_jobs:
             _sync_job_mirror_unlocked(reg, jid, jdir_s)
         _save_registry_unlocked(config.colab_runtimes_file, reg)
+
+    for u_name, u_ep in unknown_wf_candidates:
+        owner_sd = _claimed_by_other_state_dir(policy.cli_config, u_name, config.state_dir)
+        if owner_sd is None:
+            to_stop.append((u_name, u_ep, "orphan_unknown_session"))
 
     # Step 2: attempt recovery of dead parked runners holding active runtimes (outside all runtimes locks).
     if dead_parked_to_recover and recover_parked_fn is not None:
@@ -3221,7 +3479,57 @@ def reconcile_and_reap(
             jdir_now = store.job_dir(jid_now) if jid_now else None
             if jdir_now is not None and runner_alive(JobFiles(jdir_now)):
                 continue
-        sres = cli.stop_confirmed(rname, endpoint=ep, timeout=stop_timeout, retries=1)
+        # Atomic CAS immediately before stop: prevents killing a runtime that just received
+        # a fresh op lease, activity, or park transition (especially for `idle_timeout`).
+        pre_u_arg: Optional[list[dict[str, Any]]] = None
+        acc_arg: str = "T4"
+        if reason != "orphan_unknown_session":
+            skip_stop = False
+            with _ordered_lock(config.colab_runtimes_lock, _LOCK_LEVEL_RUNTIMES, timeout=15.0):
+                reg_cas = _load_registry_unlocked(config.colab_runtimes_file)
+                rcas = reg_cas["runtimes"].get(rname)
+                if isinstance(rcas, dict):
+                    rst_cas = rcas.get("state")
+                    if rst_cas == "stopped":
+                        skip_stop = True
+                    elif reason == "idle_timeout":
+                        now_cas = clock()
+                        live_ls = _prune_dead_leases(rcas, now_cas)
+                        rcas["leases"] = live_ls
+                        idle_now = _runtime_idle_minutes(rcas, now_cas)
+                        jid_cas = str(rcas.get("job_id") or "")
+                        jd_cas = store.job_dir(jid_cas) if jid_cas else None
+                        parked_now = (
+                            jd_cas is not None and jd_cas.is_dir()
+                            and job_effectively_parked(JobFiles(jd_cas), read_status(JobFiles(jd_cas)))
+                        )
+                        if rst_cas != "active" or live_ls or idle_now < policy.idle_min or parked_now:
+                            skip_stop = True
+                        else:
+                            rcas["state"] = "stopping"
+                            rcas["stopping_pid"] = os.getpid()
+                    else:
+                        rcas["state"] = "stopping"
+                        rcas["stopping_pid"] = os.getpid()
+                    if not skip_stop:
+                        if rcas.get("endpoint") and not ep:
+                            ep = str(rcas["endpoint"])
+                        if not ep and isinstance(rcas.get("pre_unmapped_endpoints"), list):
+                            pre_u_arg = list(rcas["pre_unmapped_endpoints"])
+                        acc_arg = str(rcas.get("accelerator") or "T4")
+                        _save_registry_unlocked(config.colab_runtimes_file, reg_cas)
+            if skip_stop:
+                continue
+        sres = cli.stop_confirmed(
+            rname,
+            endpoint=ep,
+            pre_unmapped_endpoints=pre_u_arg if not ep else None,
+            accelerator=acc_arg,
+            timeout=stop_timeout,
+            retries=1,
+        )
+        if sres.confirmed_gone:
+            _release_account_claim(policy.cli_config, rname, config.state_dir)
         now_s = clock()
         with _ordered_lock(config.colab_runtimes_lock, _LOCK_LEVEL_RUNTIMES, timeout=15.0):
             reg = _load_registry_unlocked(config.colab_runtimes_file)
@@ -3397,6 +3705,7 @@ def poll_colab_status_if_stale(
                     )
                 if res["non_wf_warning"]:
                     warn_parts.append(res["non_wf_warning"])
+                budget_warns = _check_budget_warnings(0.0, 0.0, float(res["daily_spent_cu"]), config.colab_daily_cu)
                 err_text = "; ".join(warn_parts) if warn_parts else None
                 record: dict[str, Any] = {
                     "balance_cu": round(usage.balance_cu, 2),
@@ -3407,6 +3716,8 @@ def poll_colab_status_if_stale(
                     "ok": not bool(res["orphan_suspects"]),
                     "error": sanitize_diagnostic(err_text, limit=300) if err_text else None,
                 }
+                if budget_warns:
+                    record["warnings"] = budget_warns
             except Exception as exc:  # noqa: BLE001
                 if abort_event is not None and abort_event.is_set():
                     return False, prev
@@ -3729,7 +4040,9 @@ def _remote_python_exec(
         cmd, timeout=timeout, stdin_bytes=script.encode("utf-8")
     )
     if timed_out:
-        raise ColabError(f"SSH command on {host} timed out after {timeout:.0f}s.")
+        err = ColabError(f"SSH command on {host} timed out after {timeout:.0f}s.")
+        err.timed_out = True  # type: ignore[attr-defined]
+        raise err
     return (1 if rc is None else int(rc)), out_b.decode("utf-8", "replace"), err_b.decode("utf-8", "replace")
 
 
@@ -3850,9 +4163,14 @@ def push_stream(
     remote_tmp = f"/tmp/wf_xfer_{xfer_id}.tar"
 
     with _runtime_op_lease(cfg, session, "push") as renew_lease:
-        # 1. Source manifest on SSH server (read-only).
+        op_deadline = time.monotonic() + max(10.0, float(timeout))
+        # 1. Source manifest on SSH server (read-only; scales with `--timeout`).
         rc_m, out_m, err_m = _remote_python_exec(
-            canon_host, _MANIFEST_PY, [clean_src], ssh_builder=build_ssh, timeout=min(180.0, timeout)
+            canon_host,
+            _MANIFEST_PY,
+            [clean_src],
+            ssh_builder=build_ssh,
+            timeout=max(60.0, op_deadline - time.monotonic()),
         )
         kv_src = _parse_kv_lines(out_m)
         if rc_m != 0 or "WF_MANIFEST" not in kv_src:
@@ -3902,7 +4220,7 @@ def push_stream(
                             if cur_sz == expected_offset + len(raw_buf):
                                 uploaded_any = True
                                 return
-                            if cur_sz in (-1, expected_offset):
+                            if cur_sz == expected_offset or (expected_offset == 0 and cur_sz == -1):
                                 continue
                     if attempt == 0 and status in (None, 500, 502, 503, 504):
                         with contextlib.suppress(ColabError):
@@ -3911,7 +4229,7 @@ def push_stream(
                             if cur_sz == expected_offset + len(raw_buf):
                                 uploaded_any = True
                                 return
-                            if cur_sz == expected_offset:
+                            if cur_sz == expected_offset or (expected_offset == 0 and cur_sz == -1):
                                 continue
                     raise
 
@@ -4027,13 +4345,20 @@ def push_stream(
             transfer_elapsed = max(0.001, time.monotonic() - t0)
             stream_sha256 = stream_hasher.hexdigest()
 
-            # 3. Verify tar sha256, extract safely, and compute manifest sha256 on Colab runtime.
+            # 3. Verify tar sha256, extract into a fresh staging dir & swap cleanly into place
+            #    (so re-pushing into an existing directory never merges stale files), then verify manifest.
+            push_stage_dir = f"{clean_dst.rstrip('/')}/wf_push_stage_{xfer_id}"
+            push_bak_path = f"{clean_dst.rstrip('/')}/wf_push_bak_{xfer_id}"
             extract_code = (
-                "import hashlib, os, sys, tarfile\n"
+                "import hashlib, os, shutil, sys, tarfile\n"
                 f"tmp_tar = {remote_tmp!r}\n"
                 f"dst_dir = {clean_dst!r}\n"
+                f"stage_dir = {push_stage_dir!r}\n"
+                f"bak_path = {push_bak_path!r}\n"
                 f"base_name = {base_src!r}\n"
                 f"expect_tar = {stream_sha256!r}\n"
+                "swapped = False\n"
+                "moved_bak = False\n"
                 "try:\n"
                 "    ht = hashlib.sha256()\n"
                 "    with open(tmp_tar, 'rb') as fh:\n"
@@ -4048,7 +4373,9 @@ def push_stream(
                 "        print('WF_ERR=tar_sha_mismatch')\n"
                 "        sys.exit(4)\n"
                 "    os.makedirs(dst_dir, exist_ok=True)\n"
+                "    os.makedirs(stage_dir, exist_ok=True)\n"
                 "    real_dst = os.path.realpath(dst_dir)\n"
+                "    real_stage = os.path.realpath(stage_dir)\n"
                 "    with tarfile.open(tmp_tar, 'r:*') as tf:\n"
                 "        members = tf.getmembers()\n"
                 "        for m in members:\n"
@@ -4058,29 +4385,58 @@ def push_stream(
                 "            if m.issym() or m.islnk() or m.isdev() or m.isfifo():\n"
                 "                print('WF_ERR=unsafe_member_type')\n"
                 "                sys.exit(5)\n"
-                "            target = os.path.realpath(os.path.join(real_dst, m.name))\n"
-                "            if target != real_dst and not target.startswith(real_dst + os.sep):\n"
+                "            target = os.path.realpath(os.path.join(real_stage, m.name))\n"
+                "            if target != real_stage and not target.startswith(real_stage + os.sep):\n"
                 "                print('WF_ERR=member_escape')\n"
                 "                sys.exit(5)\n"
                 "        try:\n"
-                "            tf.extractall(real_dst, members=members, filter='data')\n"
+                "            tf.extractall(real_stage, members=members, filter='data')\n"
                 "        except TypeError:\n"
-                "            tf.extractall(real_dst, members=members)\n"
+                "            tf.extractall(real_stage, members=members)\n"
+                "    staged_item = os.path.join(real_stage, base_name)\n"
                 "    extracted = os.path.join(real_dst, base_name)\n"
+                "    if not os.path.exists(staged_item):\n"
+                "        print('WF_ERR=missing_extracted_root')\n"
+                "        sys.exit(5)\n"
+                "    if os.path.exists(extracted) or os.path.islink(extracted):\n"
+                "        os.replace(extracted, bak_path)\n"
+                "        moved_bak = True\n"
+                "    os.replace(staged_item, extracted)\n"
+                "    swapped = True\n"
                 "    sys.argv = ['m', extracted]\n"
                 + "\n".join("    " + ln for ln in _MANIFEST_PY.splitlines())
-                + "\nfinally:\n"
+                + "\n    if moved_bak and os.path.exists(bak_path):\n"
+                "        if os.path.isdir(bak_path) and not os.path.islink(bak_path):\n"
+                "            shutil.rmtree(bak_path, ignore_errors=True)\n"
+                "        else:\n"
+                "            os.remove(bak_path)\n"
+                "        moved_bak = False\n"
+                "except BaseException:\n"
+                "    if moved_bak and os.path.exists(bak_path):\n"
+                "        try:\n"
+                "            if swapped and os.path.exists(extracted):\n"
+                "                if os.path.isdir(extracted) and not os.path.islink(extracted):\n"
+                "                    shutil.rmtree(extracted, ignore_errors=True)\n"
+                "                else:\n"
+                "                    os.remove(extracted)\n"
+                "            os.replace(bak_path, extracted)\n"
+                "        except OSError:\n"
+                "            pass\n"
+                "    raise\n"
+                "finally:\n"
                 "    try:\n"
                 "        os.remove(tmp_tar)\n"
                 "    except OSError:\n"
                 "        pass\n"
+                "    shutil.rmtree(stage_dir, ignore_errors=True)\n"
             )
             renew_lease()
+            rem_ext = max(60.0, op_deadline - time.monotonic())
             ex = client.exec_code(
                 session,
                 code=extract_code,
-                timeout=min(180.0, max(30.0, timeout)),
-                wall_timeout=min(240.0, max(60.0, timeout)),
+                timeout=0.0,
+                wall_timeout=rem_ext,
             )
             kv_dst = _parse_kv_lines(ex.stdout)
             dst_tar_sha = kv_dst.get("WF_TAR_SHA")
@@ -4203,9 +4559,11 @@ def pull_stream(
     colab_split_dir = f"/tmp/wf_split_{xfer_id}"
     server_stage_tar = f"{canonical_dst.rstrip('/')}/wf_pull_{xfer_id}.tar"
     server_stage_dir = f"{canonical_dst.rstrip('/')}/wf_pull_stage_{xfer_id}"
+    server_bak_path = f"{canonical_dst.rstrip('/')}/wf_pull_bak_{xfer_id}"
     created_colab_tmp = False
     created_split = False
     created_server_stage = False
+    op_deadline = time.monotonic() + max(10.0, float(timeout))
 
     with _runtime_op_lease(cfg, session, "pull") as renew_lease:
         try:
@@ -4240,8 +4598,8 @@ def pull_stream(
             ex = client.exec_code(
                 session,
                 code=pack_code,
-                timeout=min(180.0, max(30.0, timeout)),
-                wall_timeout=min(240.0, max(60.0, timeout)),
+                timeout=0.0,
+                wall_timeout=max(60.0, op_deadline - time.monotonic()),
             )
             kv_src = _parse_kv_lines(ex.stdout)
             if ex.returncode != 0 or "WF_MANIFEST" not in kv_src or "WF_TAR_SHA" not in kv_src:
@@ -4327,7 +4685,12 @@ def pull_stream(
                         "        idx += 1\n"
                         "print(f'WF_PARTS={idx}')\n"
                     )
-                    sp_ex = client.exec_code(session, code=split_code, timeout=120.0, wall_timeout=180.0)
+                    sp_ex = client.exec_code(
+                        session,
+                        code=split_code,
+                        timeout=0.0,
+                        wall_timeout=max(60.0, deadline - time.monotonic()),
+                    )
                     sp_kv = _parse_kv_lines(sp_ex.stdout)
                     if sp_ex.returncode != 0 or "WF_PARTS" not in sp_kv:
                         raise ColabError(
@@ -4410,11 +4773,15 @@ def pull_stream(
                 )
 
             # 6. Server-side verify tar sha256, validate members, extract into staging dir,
-            #    refuse overwrite unless `overwrite=True`, atomic rename into place, verify manifest!
+            #    refuse overwrite unless `overwrite=True`, backup-rename old dest before atomic swap,
+            #    verify manifest BEFORE deleting backup (restore backup on failure)!
             server_extract_py = (
                 "import hashlib, os, shutil, sys, tarfile\n"
-                "stage_tar, stage_dir, dst_dir, base_name, expect_tar, ow_flag = sys.argv[1:7]\n"
+                "stage_tar, stage_dir, bak_path, dst_dir, base_name, expect_tar, expect_manifest, ow_flag = sys.argv[1:9]\n"
                 "overwrite = (ow_flag == '1')\n"
+                "moved_bak = False\n"
+                "swapped = False\n"
+                "final_path = os.path.join(dst_dir, base_name)\n"
                 "try:\n"
                 "    ht = hashlib.sha256()\n"
                 "    with open(stage_tar, 'rb') as fh:\n"
@@ -4428,8 +4795,7 @@ def pull_stream(
                 "    if got_tar != expect_tar:\n"
                 "        print('WF_ERR=server_tar_sha_mismatch')\n"
                 "        sys.exit(4)\n"
-                "    final_path = os.path.join(dst_dir, base_name)\n"
-                "    if os.path.exists(final_path) and not overwrite:\n"
+                "    if (os.path.exists(final_path) or os.path.islink(final_path)) and not overwrite:\n"
                 "        print('WF_ERR=destination_exists')\n"
                 "        sys.exit(6)\n"
                 "    os.makedirs(stage_dir, exist_ok=True)\n"
@@ -4460,15 +4826,35 @@ def pull_stream(
                 "    if not os.path.exists(staged_item):\n"
                 "        print('WF_ERR=missing_extracted_root')\n"
                 "        sys.exit(5)\n"
-                "    if os.path.exists(final_path) and overwrite:\n"
-                "        if os.path.isdir(final_path) and not os.path.islink(final_path):\n"
-                "            shutil.rmtree(final_path)\n"
-                "        else:\n"
-                "            os.remove(final_path)\n"
+                "    if (os.path.exists(final_path) or os.path.islink(final_path)) and overwrite:\n"
+                "        os.replace(final_path, bak_path)\n"
+                "        moved_bak = True\n"
                 "    os.replace(staged_item, final_path)\n"
+                "    swapped = True\n"
                 "    sys.argv = ['m', final_path]\n"
                 + "\n".join("    " + ln for ln in _MANIFEST_PY.splitlines())
-                + "\nfinally:\n"
+                + "\n    if h_all.hexdigest() != expect_manifest:\n"
+                "        print('WF_ERR=server_manifest_mismatch')\n"
+                "        raise RuntimeError('server_manifest_mismatch')\n"
+                "    if moved_bak and (os.path.exists(bak_path) or os.path.islink(bak_path)):\n"
+                "        if os.path.isdir(bak_path) and not os.path.islink(bak_path):\n"
+                "            shutil.rmtree(bak_path, ignore_errors=True)\n"
+                "        else:\n"
+                "            os.remove(bak_path)\n"
+                "        moved_bak = False\n"
+                "except BaseException:\n"
+                "    if moved_bak and (os.path.exists(bak_path) or os.path.islink(bak_path)):\n"
+                "        try:\n"
+                "            if swapped and (os.path.exists(final_path) or os.path.islink(final_path)):\n"
+                "                if os.path.isdir(final_path) and not os.path.islink(final_path):\n"
+                "                    shutil.rmtree(final_path, ignore_errors=True)\n"
+                "                else:\n"
+                "                    os.remove(final_path)\n"
+                "            os.replace(bak_path, final_path)\n"
+                "        except OSError:\n"
+                "            pass\n"
+                "    raise\n"
+                "finally:\n"
                 "    try:\n"
                 "        os.remove(stage_tar)\n"
                 "    except OSError:\n"
@@ -4476,13 +4862,32 @@ def pull_stream(
                 "    shutil.rmtree(stage_dir, ignore_errors=True)\n"
             )
             renew_lease()
-            rc_x, out_x, err_x = _remote_python_exec(
-                canon_host,
-                server_extract_py,
-                [server_stage_tar, server_stage_dir, canonical_dst, base_src, src_tar_sha, "1" if overwrite else "0"],
-                ssh_builder=build_ssh,
-                timeout=min(180.0, max(60.0, timeout)),
-            )
+            try:
+                rc_x, out_x, err_x = _remote_python_exec(
+                    canon_host,
+                    server_extract_py,
+                    [
+                        server_stage_tar,
+                        server_stage_dir,
+                        server_bak_path,
+                        canonical_dst,
+                        base_src,
+                        src_tar_sha,
+                        src_manifest,
+                        "1" if overwrite else "0",
+                    ],
+                    ssh_builder=build_ssh,
+                    timeout=max(60.0, op_deadline - time.monotonic()),
+                )
+            except ColabError as exc:
+                if getattr(exc, "timed_out", False):
+                    # Remote Python extract may still be running; do NOT `rm -rf` staging out from under it!
+                    created_server_stage = False
+                    raise ColabError(
+                        f"Server-side extract timed out on {canon_host} (left staging untouched to avoid racing "
+                        f"in-flight extract: {server_stage_dir}, {server_stage_tar}, backup={server_bak_path}): {exc}"
+                    ) from None
+                raise
             created_server_stage = False
             kv_dst = _parse_kv_lines(out_x)
             if kv_dst.get("WF_ERR") == "destination_exists":
@@ -4726,6 +5131,10 @@ def probe_colab_session_conditions(
             "                if not state_c or state_c == 'Z':\n"
             "                    continue\n"
             "                cmd = open(f'/proc/{pid}/cmdline', 'rb').read().replace(b'\\x00', b' ').decode('utf-8', 'replace')\n"
+            "                low = cmd.lower()\n"
+            "                _skip = ('ipykernel', 'jupyter', 'colab', 'dap_multiplexer', 'language_service', 'oom_monitor', 'sshd', 'drive', 'node ', 'tini', 'dumb-init')\n"
+            "                if any(k in low for k in _skip):\n"
+            "                    continue\n"
             "                if pat in cmd and 'WF_PARK_PROBE=' not in cmd:\n"
             "                    running = True\n"
             "                    seen_st = str(stime)\n"
