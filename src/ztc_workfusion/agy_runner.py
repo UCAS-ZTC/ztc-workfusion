@@ -130,6 +130,14 @@ def build_prompt_document(
     brief_template: Optional[str] = None,
     brief_template_override: bool = False,
     task_body_override: Optional[str] = None,
+    colab: bool = False,
+    colab_budget_cu: Optional[float] = None,
+    colab_daily_cu: Optional[float] = None,
+    colab_max_runtimes: Optional[int] = None,
+    colab_allowed: tuple[str, ...] = (),
+    colab_idle_min: Optional[float] = None,
+    colab_cli_prefix: Optional[str] = None,
+    state_dir: Optional[Path] = None,
 ) -> str:
     """UTF-8 task brief written to <job_dir>/prompt.md (avoids the Windows command-line limit).
 
@@ -277,43 +285,122 @@ def build_prompt_document(
         if active_guardrails else ""
     )
     policy = normalize_park_policy(park_policy, default="auto")
-    if policy == "auto" and ssh_hosts:
-        example_host = ssh_hosts[0]
-        gq_hint = (
-            f'`{{"host": "{example_host}", "gq_ids": ["job_id_1", "job_id_2"]}}` '
-            "(satisfied when every id reaches a terminal `gq` state: `done`, `failed`, or `cancelled`) or "
-            if gq_enabled else ""
-        )
-        gq_note = "" if gq_enabled else (
-            " (`ZTC_WF_GQ_ROOT` is not configured for this server, so use `path_exists` rather than `gq_ids`.)"
-        )
+    if policy == "auto" and (ssh_hosts or colab):
         park_header = "- Park policy: AUTO (use `outcome: \"parked\"` instead of waiting on long remote work)\n"
-        park_section = (
-            "\n## Parking on long remote work\n\n"
-            "When you have launched remote work expected to take longer than ~15 minutes and nothing useful "
-            "is left to do before it ends, do **NOT** wait in foreground loops (`gq wait`, `sleep`, repeated "
-            "polling). Instead, end this turn cleanly with `outcome: \"parked\"`, a valid `park` object, and "
-            "everything done so far in the report (`changes`, `server_jobs`, `checks`, `numbers`, `artifacts`, "
-            "`fuse_review`). The runner frees the concurrency slot while keeping your session locked, polls "
-            "the remote conditions read-only over SSH, and automatically resumes **this same conversation** "
-            "with your `resume_prompt` plus each condition's observed final state (including `gq` exit code "
-            "and log path when available, or a timeout notice if `max_hours` expires).\n\n"
-            f"- `wait_for` (1–{MAX_WAIT_FOR_ITEMS} total conditions; each item has `host` in your allowed "
-            f"ssh_hosts and **either** `gq_ids` or `path_exists`, never both): {gq_hint}"
-            f'`{{"host": "{example_host}", "path_exists": "/abs/path/to/done.sentinel"}}` '
-            f"(prefer an atomic sentinel file written at job completion, because file existence alone does "
-            f"not mean writing finished).{gq_note}\n"
-            "- `resume_prompt`: concise instructions for what to inspect and finish after wake-up.\n"
-            f"- `max_hours` (optional, `{MIN_PARK_HOURS}`–`{MAX_PARK_HOURS}`, default `{int(DEFAULT_PARK_HOURS)}`) "
-            f"and `poll_seconds` (optional, `{MIN_POLL_SECONDS}`–`{MAX_POLL_SECONDS}`, default `{DEFAULT_POLL_SECONDS}`).\n"
-            f"- **Never park on local processes** (every local process dies when your turn exits). "
-            f"Max {MAX_PARKS_PER_JOB} parks per job (the {MAX_PARKS_PER_JOB + 1}th request ends as `partial` "
-            "with a blocking flag). If the task asks only to submit remote work and stop without follow-up, "
-            "finish with `outcome: \"success\"` instead of `\"parked\"`.\n"
-        )
+        if ssh_hosts and not colab:
+            example_host = ssh_hosts[0]
+            gq_hint = (
+                f'`{{"host": "{example_host}", "gq_ids": ["job_id_1", "job_id_2"]}}` '
+                "(satisfied when every id reaches a terminal `gq` state: `done`, `failed`, or `cancelled`) or "
+                if gq_enabled else ""
+            )
+            gq_note = "" if gq_enabled else (
+                " (`ZTC_WF_GQ_ROOT` is not configured for this server, so use `path_exists` rather than `gq_ids`.)"
+            )
+            park_section = (
+                "\n## Parking on long remote work\n\n"
+                "When you have launched remote work expected to take longer than ~15 minutes and nothing useful "
+                "is left to do before it ends, do **NOT** wait in foreground loops (`gq wait`, `sleep`, repeated "
+                "polling). Instead, end this turn cleanly with `outcome: \"parked\"`, a valid `park` object, and "
+                "everything done so far in the report (`changes`, `server_jobs`, `checks`, `numbers`, `artifacts`, "
+                "`fuse_review`). The runner frees the concurrency slot while keeping your session locked, polls "
+                "the remote conditions read-only over SSH, and automatically resumes **this same conversation** "
+                "with your `resume_prompt` plus each condition's observed final state (including `gq` exit code "
+                "and log path when available, or a timeout notice if `max_hours` expires).\n\n"
+                f"- `wait_for` (1–{MAX_WAIT_FOR_ITEMS} total conditions; each item has `host` in your allowed "
+                f"ssh_hosts and **either** `gq_ids` or `path_exists`, never both): {gq_hint}"
+                f'`{{"host": "{example_host}", "path_exists": "/abs/path/to/done.sentinel"}}` '
+                f"(prefer an atomic sentinel file written at job completion, because file existence alone does "
+                f"not mean writing finished).{gq_note}\n"
+                "- `resume_prompt`: concise instructions for what to inspect and finish after wake-up.\n"
+                f"- `max_hours` (optional, `{MIN_PARK_HOURS}`–`{MAX_PARK_HOURS}`, default `{int(DEFAULT_PARK_HOURS)}`) "
+                f"and `poll_seconds` (optional, `{MIN_POLL_SECONDS}`–`{MAX_POLL_SECONDS}`, default `{DEFAULT_POLL_SECONDS}`).\n"
+                f"- **Never park on local processes** (every local process dies when your turn exits). "
+                f"Max {MAX_PARKS_PER_JOB} parks per job (the {MAX_PARKS_PER_JOB + 1}th request ends as `partial` "
+                "with a blocking flag). If the task asks only to submit remote work and stop without follow-up, "
+                "finish with `outcome: \"success\"` instead of `\"parked\"`.\n"
+            )
+        else:
+            ssh_part = ""
+            if ssh_hosts:
+                example_host = ssh_hosts[0]
+                gq_hint = (
+                    f'`{{"host": "{example_host}", "gq_ids": ["job_id_1", "job_id_2"]}}` or '
+                    if gq_enabled else ""
+                )
+                ssh_part = (
+                    f"SSH item ({gq_hint}"
+                    f'`{{"host": "{example_host}", "path_exists": "/abs/path/to/done.sentinel"}}`), OR '
+                )
+            park_section = (
+                "\n## Parking on long remote work\n\n"
+                "When you have launched remote work (SSH server or detached Colab training) expected to take longer "
+                "than ~15 minutes and nothing useful is left to do before it ends, do **NOT** wait in foreground loops "
+                "(`gq wait`, `sleep`, repeated polling). Instead, end this turn cleanly with `outcome: \"parked\"`, "
+                "a valid `park` object, and everything done so far in the report. The runner frees the concurrency slot "
+                "while keeping your session locked, keeps your Colab runtime(s) alive (within budget), polls conditions "
+                "read-only with zero tokens, and auto-resumes **this same conversation** with observed states and "
+                "Colab log tails (effective `max_hours` is capped by remaining Colab CU budget when runtimes are active).\n\n"
+                f"- `wait_for` (1–{MAX_WAIT_FOR_ITEMS} total conditions): {ssh_part}"
+                "Colab item "
+                '`{"colab": {"session": "wf-<short>-1", "path_exists": "/content/done.sentinel", '
+                '"process_gone": "<pid_or_pattern>", "log": "/content/train.log"}}` '
+                "(mutually exclusive with `host`; `session` must be owned by this job; specify at least one of "
+                "`path_exists` or `process_gone`; optional `log` tail is appended on wake; if the process exits "
+                "without creating `path_exists` or the runtime stops/is reaped, the job wakes immediately with "
+                "failure status).\n"
+                "- `resume_prompt`: concise instructions for what to inspect, pull, and finish after wake-up.\n"
+                f"- `max_hours` (optional, `{MIN_PARK_HOURS}`–`{MAX_PARK_HOURS}`, default `{int(DEFAULT_PARK_HOURS)}`) "
+                f"and `poll_seconds` (optional, `{MIN_POLL_SECONDS}`–`{MAX_POLL_SECONDS}`, default `{DEFAULT_POLL_SECONDS}`).\n"
+                f"- **Never park on local processes**. Max {MAX_PARKS_PER_JOB} parks per job.\n"
+            )
     else:
         park_header = ""
         park_section = ""
+
+    if colab:
+        allowed_str = ", ".join(colab_allowed) if colab_allowed else "T4, L4, G4, A100, H100"
+        bud_str = f"{colab_budget_cu:g}" if colab_budget_cu is not None else "20"
+        daily_str = f"{colab_daily_cu:g}" if colab_daily_cu is not None else "100"
+        max_rt_str = str(colab_max_runtimes) if colab_max_runtimes is not None else "2"
+        idle_str = f"{colab_idle_min:g}" if colab_idle_min is not None else "20"
+        cli_cmd = colab_cli_prefix or "ztc-wf"
+        sd_flag = f' --state-dir "{state_dir.as_posix()}"' if state_dir is not None else ""
+        colab_header = (
+            f"- Colab GPU backend: ENABLED (job cap `{bud_str}` CU | daily cap `{daily_str}` CU | "
+            f"max concurrent `{max_rt_str}` | allowed: `{allowed_str}` | idle reaper: `{idle_str}` min)\n"
+        )
+        colab_section = (
+            "\n## Google Colab supplementary GPU backend\n\n"
+            "Google Colab is enabled for this job as a supplementary GPU backend. **ALWAYS use ONLY `ztc-wf colab ...`** "
+            "(never invoke raw `colab new`, `colab stop --all`, or touch non-`wf-` runtimes opened by the user). "
+            "Your worker environment sets `ZTC_WF_JOB_ID`, `ZTC_WF_JOB_DIR`, and `ZTC_WF_STATE_DIR` automatically; "
+            f"invoke the wrapper via:\n"
+            f"`{cli_cmd} colab <subcommand> ...{sd_flag}`\n\n"
+            "- **Lifecycle commands**: `new --gpu T4|L4|G4|A100|H100 [--high-mem]` (names runtime `wf-<short>-<n>`, "
+            "registers ownership, enforces budget before allocation), `exec -s <S> [-f script.py | -c code] "
+            "[--timeout 60] [--wall-timeout 120]`, `upload -s <S> <local> /content/...`, "
+            "`download -s <S> /content/... <local_in_job_dir>`, `stop -s <S>`, `list`, `usage`.\n"
+            "- **Keep `exec` calls short & run long training detached**: launch training in the background on the VM "
+            "with an exit-code sentinel and record its PID so the idle reaper detects it:\n"
+            "  `nohup sh -c 'python /content/train.py > /content/train.log 2>&1; "
+            "echo $? > /content/wf_exit.code; touch /content/done.sentinel' >/dev/null 2>&1 & "
+            "echo $! >> /tmp/wf_pids.txt`\n"
+            "  Then poll briefly via short `exec` calls or finish with `outcome: \"parked\"` and a `colab` wait condition.\n"
+            "- **Streaming server <-> Colab data (ZERO PC disk)**: NEVER copy server datasets onto the PC. Use:\n"
+            "  - `push --host <host> --src <remote_path> --session <S> --dst /content/...` (streams via RAM, verifies SHA-256).\n"
+            "  - `pull --session <S> --src /content/... --host <host> --dst <remote_dir>` (streams via RAM, stages & verifies "
+            "SHA-256; `<remote_dir>` **must** be inside your `write_scope`).\n"
+            "  Do not print raw server dataset contents to `exec` stdout.\n"
+            "- **Credentials & hygiene**: never print, log, or copy OAuth tokens, refresh tokens, or runtime proxy tokens "
+            "(including to the server). `MSYS_NO_PATHCONV=1` is set automatically by the wrapper.\n"
+            "- **Cleanup**: call `stop -s <S>` as soon as you finish to save compute units. The runner and zero-token "
+            "reaper also automatically release all runtimes owned by this job on completion, failure, crash, or cancel "
+            "(a `PARKED` job keeps its runtimes while within budget; hitting the budget cap stops runtimes automatically).\n"
+        )
+    else:
+        colab_header = ""
+        colab_section = ""
     tmpl_header = (
         f"- Brief template: `{brief_template}`{' (workspace override)' if brief_template_override else ''}\n"
         if brief_template else ""
@@ -335,10 +422,12 @@ def build_prompt_document(
         f"{scope_header}"
         f"{tmpl_header}"
         f"{park_header}"
+        f"{colab_header}"
         f"{guard_line}\n"
         "## Hard rules (from the ztc-workfusion dispatcher; they override anything below)\n"
         f"{rules_md}\n"
-        f"{park_section}\n"
+        f"{park_section}"
+        f"{colab_section}\n"
         "Project rules: follow the workspace GEMINI.md (loaded automatically).\n\n"
         "## Task\n\n"
         f"{tmpl_override_note}"

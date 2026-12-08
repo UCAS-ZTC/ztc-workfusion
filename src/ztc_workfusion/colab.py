@@ -2717,10 +2717,7 @@ def reap_job_runtimes(
                 job_dir_str = str(rec["job_dir"])
             rst = str(rec.get("state") or "")
             if rst in ("active", "creating", "stopping", "stop_pending"):
-                if rst == "creating":
-                    rec["state"] = "stopping"
-                else:
-                    rec["state"] = "stopping"
+                rec["state"] = "stopping"
                 rec["stopping_pid"] = os.getpid()
                 ep = str(rec["endpoint"]) if isinstance(rec.get("endpoint"), str) and rec["endpoint"] else None
                 pre_u = rec.get("pre_unmapped_endpoints") if isinstance(rec.get("pre_unmapped_endpoints"), list) else []
@@ -3921,7 +3918,22 @@ def push_stream(
             )
             t_err.start()
 
-            cur_chunk = _read_exact_chunk(proc.stdout, csize)
+            tail_buf = b""
+
+            def _read_piece(n: int) -> bytes:
+                nonlocal tail_buf
+                assert proc.stdout is not None
+                if tail_buf:
+                    if len(tail_buf) >= n:
+                        out, tail_buf = tail_buf[:n], tail_buf[n:]
+                        return out
+                    more = _read_exact_chunk(proc.stdout, n - len(tail_buf))
+                    out = tail_buf + more
+                    tail_buf = b""
+                    return out
+                return _read_exact_chunk(proc.stdout, n)
+
+            cur_chunk = _read_piece(csize)
             if not cur_chunk:
                 proc.wait(timeout=10)
                 t_err.join(timeout=2.0)
@@ -3933,7 +3945,7 @@ def push_stream(
             while cur_chunk:
                 if time.monotonic() > deadline:
                     raise ColabError(f"push timed out after {timeout:.0f}s during transfer.")
-                nxt_chunk = _read_exact_chunk(proc.stdout, csize)
+                nxt_chunk = _read_piece(csize)
                 is_last = not nxt_chunk
                 if idx == 1 and is_last:
                     c_param: Optional[int] = None
@@ -3952,17 +3964,33 @@ def push_stream(
                     except ColabError as exc:
                         if getattr(exc, "http_status", None) != 413 or csize <= MIN_STREAM_CHUNK_BYTES:
                             raise
-                        csize = max(MIN_STREAM_CHUNK_BYTES, csize // 2)
-                        parts = [cur_chunk[i : i + csize] for i in range(0, len(cur_chunk), csize)]
-                        for pi, pb in enumerate(parts):
-                            part_last = is_last and (pi == len(parts) - 1)
-                            pc = -1 if part_last else idx
-                            _send_one_chunk(pb, pc, tar_bytes_sent)
-                            stream_hasher.update(pb)
-                            tar_bytes_sent += len(pb)
+                        pending_buf = cur_chunk
+                        while pending_buf:
+                            csize = max(MIN_STREAM_CHUNK_BYTES, csize // 2)
+                            sub = pending_buf[:csize]
+                            part_last = is_last and (len(sub) == len(pending_buf))
+                            pc = None if (idx == 1 and part_last) else (-1 if part_last else idx)
+                            try:
+                                _send_one_chunk(sub, pc, tar_bytes_sent)
+                            except ColabError as sub_exc:
+                                if (
+                                    idx == 1
+                                    and getattr(sub_exc, "http_status", None) == 413
+                                    and csize > MIN_STREAM_CHUNK_BYTES
+                                ):
+                                    continue
+                                raise
+                            stream_hasher.update(sub)
+                            tar_bytes_sent += len(sub)
                             chunks_sent += 1
                             idx += 1
-                        cur_chunk = nxt_chunk
+                            pending_buf = pending_buf[len(sub) :]
+                            break
+                        if pending_buf or nxt_chunk:
+                            tail_buf = pending_buf + nxt_chunk + tail_buf
+                            cur_chunk = _read_piece(csize)
+                        else:
+                            cur_chunk = b""
                         continue
                 else:
                     _send_one_chunk(cur_chunk, c_param, tar_bytes_sent)

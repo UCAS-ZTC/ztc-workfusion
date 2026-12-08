@@ -14,7 +14,9 @@ from typing import Literal, Optional
 from mcp.server.mcpserver import MCPServer
 
 import ztc_workfusion
+from .colab import colab_cli_available, colab_poll_loop
 from .config import (
+    DEFAULT_COLAB_BUDGET_CU,
     DEFAULT_STALL_MINUTES,
     MAX_CONCURRENT_CAP,
     MAX_RESERVED_SLOTS,
@@ -114,6 +116,7 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
         abort_event = threading.Event()
         hb_task: Optional[asyncio.Task[None]] = None
         poll_task: Optional[asyncio.Task[None]] = None
+        colab_task: Optional[asyncio.Task[None]] = None
         try:
             try:
                 hb = ServerHeartbeat(
@@ -156,11 +159,23 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
                         abort_event=abort_event,
                     )
                 )
+            if cfg.colab_poll_seconds > 0 and (
+                colab_cli_available(cfg) or cfg.colab_runtimes_file.exists()
+            ):
+                colab_task = asyncio.create_task(
+                    colab_poll_loop(
+                        cfg,
+                        interval_seconds=float(cfg.colab_poll_seconds),
+                        recover_parked_fn=manager.recover_parked_jobs,
+                        stop_event=stop_event,
+                        abort_event=abort_event,
+                    )
+                )
             yield
         finally:
             abort_event.set()
             stop_event.set()
-            bg_tasks = [t for t in (hb_task, poll_task) if t is not None]
+            bg_tasks = [t for t in (hb_task, poll_task, colab_task) if t is not None]
             for t in bg_tasks:
                 t.cancel()
             if bg_tasks:
@@ -195,6 +210,8 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
         brief_template: Optional[str] = None,
         priority: Literal["normal", "high"] = "normal",
         park_resume_model: Optional[Literal["gemini-4-neon-high", "gemini-4-neon-xhigh"]] = None,
+        colab: bool = False,
+        colab_budget_cu: float = DEFAULT_COLAB_BUDGET_CU,
     ) -> str:
         """Start an engineering job on Gemini 4 Neon (Antigravity CLI). Returns at once with job_id and wait_command.
 
@@ -249,6 +266,11 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
                 Each resume's requested and actual model is recorded in `park_resume_models`; if `agy`
                 cannot switch models when resuming a conversation, the runner detects it and falls back
                 to the job's original `model`.
+            colab: Enable Google Colab as a supplementary GPU backend for this job (default False).
+                When True, the worker brief instructs using ONLY `ztc-wf colab ...` (naming runtimes
+                `wf-<short>-<n>`, enforcing caps, zero-PC-disk streaming `push`/`pull`, detached training,
+                and optional `{"colab": ...}` park conditions); runtimes are reaped automatically on exit.
+            colab_budget_cu: Per-job Colab compute-unit cap when `colab=True` (default 20 CU).
         """
         try:
             res = await manager.submit_task(
@@ -257,7 +279,8 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
                 fuse_review=fuse_review, fuse_review_focus=fuse_review_focus,
                 write_scope=write_scope, allow_scope_overlap=allow_scope_overlap,
                 stall_minutes=stall_minutes, park_policy=park_policy, replace_parked=replace_parked,
-                brief_template=brief_template, priority=priority, park_resume_model=park_resume_model)
+                brief_template=brief_template, priority=priority, park_resume_model=park_resume_model,
+                colab=colab, colab_budget_cu=colab_budget_cu)
             return _dump(res)
         except (ValueError, OSError) as exc:
             return _dump({"error": str(exc)})

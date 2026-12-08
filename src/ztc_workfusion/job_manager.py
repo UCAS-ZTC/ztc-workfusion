@@ -19,9 +19,13 @@ import ztc_workfusion
 from . import claude_origin
 from .agy_runner import build_prompt_document, normalize_fuse_mode, probe_agy_version
 from .brief_templates import expand_brief_template
-from .config import (DEFAULT_PRIORITY, FUSE_MIN_TIMEOUT_S, LOCAL_ENV_STATE, MAX_STALL_MINUTES,
-                     MIN_STALL_MINUTES, PACKAGE_ROOT, WorkfusionConfig, clamp_stall_minutes,
-                     normalize_priority, normalize_priority_safe, read_mcp_timeout)
+from .colab import (colab_cli_available, colab_status_summary, freeze_policy_on_submit,
+                    job_cu_spent, job_has_active_runtimes, policy_to_runtime_dict,
+                    reap_job_runtimes)
+from .config import (DEFAULT_COLAB_BUDGET_CU, DEFAULT_PRIORITY, FUSE_MIN_TIMEOUT_S, LOCAL_ENV_STATE,
+                     MAX_STALL_MINUTES, MIN_STALL_MINUTES, PACKAGE_ROOT, WorkfusionConfig,
+                     clamp_stall_minutes, normalize_priority, normalize_priority_safe,
+                     read_mcp_timeout, validate_colab_budget_cu)
 from .diagnostics import DEFAULT_DIAG_MAX_BYTES, bound_diagnostics
 from .digest import (ALL_SCOPE_KEY, DEFAULT_DIGEST_MAX_BYTES, build_active_item,
                      build_finished_item, build_parked_item, is_job_seen, mark_digest_seen,
@@ -632,6 +636,8 @@ class JobManager:
         brief_template: Optional[str] = None,
         priority: str = DEFAULT_PRIORITY,
         park_resume_model: Optional[str] = None,
+        colab: bool = False,
+        colab_budget_cu: float = DEFAULT_COLAB_BUDGET_CU,
     ) -> dict[str, Any]:
         if not (task_title or "").strip() or not (task_spec or "").strip():
             raise ValueError("task_title and task_spec must be non-empty.")
@@ -645,6 +651,13 @@ class JobManager:
                 )
             chosen_park_resume_model = self.config.validate_model(park_resume_model)
         chosen_priority = normalize_priority(priority, default=DEFAULT_PRIORITY)
+        if not isinstance(colab, bool):
+            raise ValueError(f"colab must be a boolean, got {colab!r}.")
+        colab_enabled = colab
+        chosen_colab_budget = (
+            validate_colab_budget_cu(colab_budget_cu, default=DEFAULT_COLAB_BUDGET_CU)
+            if colab_enabled else None
+        )
         fuse_mode = normalize_fuse_mode(fuse_review)
         policy = normalize_park_policy(park_policy, default="auto")
         hosts = self.config.validate_ssh_hosts(ssh_hosts)
@@ -732,26 +745,40 @@ class JobManager:
                 jfiles = JobFiles(ws / ".workfusion" / "jobs" / jid)
                 jfiles.dir.mkdir(parents=True, exist_ok=False)
                 (jfiles.dir / "artifacts").mkdir()
+                prompt_kwargs: dict[str, Any] = dict(
+                    job_id=jid, task_title=task_title, task_spec=task_spec, model=chosen_model,
+                    job_dir=jfiles.dir, ssh_hosts=hosts, read_only=read_only,
+                    fuse_review=fuse_mode, fuse_review_focus=fuse_review_focus,
+                    fuse_mcp_name=self.config.fuse_mcp_name, max_fuse_review_calls=self.config.max_fuse_review_calls,
+                    active_guardrails=rules_res.active_names,
+                    write_scope=norm_scope,
+                    park_policy=policy,
+                    gq_enabled=bool(self.config.gq_root),
+                    brief_template=tmpl_name,
+                    brief_template_override=bool(resolved_tmpl and resolved_tmpl.is_override),
+                    task_body_override=resolved_tmpl.expanded if resolved_tmpl is not None else None,
+                )
+                if colab_enabled:
+                    prompt_kwargs.update(
+                        colab=True,
+                        colab_budget_cu=chosen_colab_budget,
+                        colab_daily_cu=self.config.colab_daily_cu,
+                        colab_max_runtimes=self.config.colab_max_runtimes,
+                        colab_allowed=self.config.colab_allowed,
+                        colab_idle_min=self.config.colab_idle_min,
+                        colab_cli_prefix=self._cli_prefix(),
+                        state_dir=self.config.state_dir,
+                    )
                 jfiles.prompt.write_text(
-                    build_prompt_document(
-                        job_id=jid, task_title=task_title, task_spec=task_spec, model=chosen_model,
-                        job_dir=jfiles.dir, ssh_hosts=hosts, read_only=read_only,
-                        fuse_review=fuse_mode, fuse_review_focus=fuse_review_focus,
-                        fuse_mcp_name=self.config.fuse_mcp_name, max_fuse_review_calls=self.config.max_fuse_review_calls,
-                        active_guardrails=rules_res.active_names,
-                        write_scope=norm_scope,
-                        park_policy=policy,
-                        gq_enabled=bool(self.config.gq_root),
-                        brief_template=tmpl_name,
-                        brief_template_override=bool(resolved_tmpl and resolved_tmpl.is_override),
-                        task_body_override=resolved_tmpl.expanded if resolved_tmpl is not None else None,
-                    ),
+                    build_prompt_document(**prompt_kwargs),
                     encoding="utf-8", newline="\n",
                 )
                 created_ns = time.time_ns()
                 now = round(created_ns / 1e9, 2)
                 rt_dict = self._runtime()
                 rt_dict["stall_seconds"] = job_stall_seconds
+                if colab_enabled:
+                    rt_dict["colab"] = policy_to_runtime_dict(self.config)
                 jspec: dict[str, Any] = {
                     "job_id": jid, "task_title": task_title.strip(), "model": chosen_model,
                     "priority": chosen_priority,
@@ -766,6 +793,9 @@ class JobManager:
                     "brief_template": tmpl_name,
                     "runtime": rt_dict,
                 }
+                if colab_enabled:
+                    jspec["colab"] = True
+                    jspec["colab_budget_cu"] = chosen_colab_budget
                 atomic_write_json(jfiles.spec, jspec)
                 st_init: dict[str, Any] = {
                     "job_id": jid, "status": JobStatus.QUEUED.value, "title": jspec["task_title"],
@@ -776,6 +806,10 @@ class JobManager:
                     "park_policy": policy,
                     "job_dir": str(jfiles.dir),
                 }
+                if colab_enabled:
+                    st_init["colab"] = True
+                    st_init["colab_budget_cu"] = chosen_colab_budget
+                    st_init["colab_cu_spent"] = 0.0
                 if tmpl_name is not None:
                     st_init["brief_template"] = tmpl_name
                 if chosen_park_resume_model is not None:
@@ -783,6 +817,8 @@ class JobManager:
                 if norm_scope is not None:
                     st_init["write_scope"] = list(norm_scope)
                 write_status(jfiles, st_init)
+                if colab_enabled and chosen_colab_budget is not None:
+                    freeze_policy_on_submit(self.config, jid, chosen_colab_budget)
                 self.store.register(
                     jid, jfiles.dir, jspec["task_title"],
                     claude_session=claude_session, write_scope=norm_scope, session_key=key,
@@ -870,6 +906,14 @@ class JobManager:
             res["write_scope"] = list(norm_scope)
         if claude_session is not None:
             res["claude_session"] = claude_session
+        if colab_enabled:
+            res["colab"] = True
+            res["colab_budget_cu"] = chosen_colab_budget
+            if not colab_cli_available(self.config):
+                warnings.append(
+                    "Colab CLI (`colab`) was not found on PATH (or is a disallowed shim). "
+                    "Install `google-colab-cli` or set ZTC_WF_COLAB_CLI."
+                )
         if warnings:
             res["warnings"] = warnings
         return res
@@ -953,9 +997,13 @@ class JobManager:
                 if tv is not None:
                     full["tool_version"] = tv
             for pk in ("park_count", "park_resumes", "parked_seconds_total", "park_rejection",
-                       "park_resume_model", "park_resume_models"):
+                       "park_resume_model", "park_resume_models", "colab", "colab_budget_cu", "colab_cu_spent"):
                 if pk not in full and st.get(pk) is not None:
                     full[pk] = st[pk]
+            if st.get("colab") is True or full.get("colab") is True:
+                live_cu = job_cu_spent(self.config.state_dir, job_id)
+                stored_cu = float(full.get("colab_cu_spent") or 0.0)
+                full["colab_cu_spent"] = round(max(stored_cu, live_cu), 4)
             cs = self._claude_session_for(job_id, st)
             if cs is not None:
                 full["claude_session"] = cs
@@ -1000,6 +1048,11 @@ class JobManager:
         ws_scope = self._write_scope_for(job_id, st)
         if ws_scope is not None:
             compact["write_scope"] = ws_scope
+        if st.get("colab") is True:
+            compact["colab"] = True
+            if st.get("colab_budget_cu") is not None:
+                compact["colab_budget_cu"] = st["colab_budget_cu"]
+            compact["colab_cu_spent"] = job_cu_spent(self.config.state_dir, job_id)
         if eff_parked:
             parked_obj = self._parked_dict_for(files, st)
             if parked_obj is not None:
@@ -1391,13 +1444,27 @@ class JobManager:
     def _commit_terminal(self, files: JobFiles, job_id: str, st: dict[str, Any]) -> None:
         """full_result.json first, then status.json (a reader that sees the terminal status finds the result).
         If the runner already wrote a terminal full_result (and died before status.json), adopt it."""
+        spec_obj = read_json(files.spec, default=None)
+        if (isinstance(spec_obj, dict) and spec_obj.get("colab") is True) or job_has_active_runtimes(
+            self.config.state_dir, job_id
+        ):
+            try:
+                reap_res = reap_job_runtimes(
+                    self.config,
+                    job_id,
+                    reason=f"external_terminal:{st.get('status')}",
+                    close_job=True,
+                    per_runtime_timeout=20.0,
+                )
+                st["colab_cu_spent"] = round(float(reap_res.get("cu_spent") or 0.0), 4)
+            except Exception:  # noqa: BLE001 - never block terminal status commit
+                st.setdefault("colab_cu_spent", job_cu_spent(self.config.state_dir, job_id))
         existing = read_json(files.full_result)
         if isinstance(existing, dict) and is_terminal_value(existing.get("status")):
             st.update(status=existing["status"], error=existing.get("error"))
         else:
-            write_full_result(files, read_json(files.spec) or {"job_id": job_id}, st, None, None)
+            write_full_result(files, spec_obj if isinstance(spec_obj, dict) else {"job_id": job_id}, st, None, None)
         write_status(files, st)
-        spec_obj = read_json(files.spec, default=None)
         skey = st.get("session_key") or (spec_obj.get("session_key") if isinstance(spec_obj, dict) else None)
         if isinstance(skey, str) and skey.strip():
             try:
@@ -1510,6 +1577,11 @@ class JobManager:
                     row["parked"] = crow
                     if crow.get("park_count"):
                         row["park_count"] = int(crow["park_count"])
+            if st.get("colab") is True:
+                row["colab"] = True
+                row["colab_cu_spent"] = round(
+                    max(float(st.get("colab_cu_spent") or 0.0), job_cu_spent(self.config.state_dir, jid)), 4
+                )
             ws_scope = self._write_scope_for(jid, st)
             if ws_scope is not None:
                 row["write_scope"] = ws_scope
@@ -2051,6 +2123,11 @@ class JobManager:
         res["saved_sessions"] = len(self.sessions.list_all())
         res["gpu_poll_seconds"] = self.config.gpu_poll_seconds
         res["gpu_status"] = gpu_status_summary(self.config.gpu_status_file)
+        res["colab_cli_available"] = colab_cli_available(self.config)
+        res["colab_quota_project_set"] = bool(self.config.colab_quota_project)
+        res["colab_poll_seconds"] = self.config.colab_poll_seconds
+        c_sum = colab_status_summary(self.config.colab_status_file)
+        res["colab_status"] = c_sum
         res["claude_session"] = await asyncio.to_thread(_probe_claude_session_health)
         res["servers"] = srv_info["servers"]
         res["live_servers"] = srv_info["live_count"]
@@ -2091,6 +2168,8 @@ class JobManager:
                 f"This MCP server is running version {ztc_workfusion.__version__} "
                 f"(on-disk version is {on_disk_ver}): {OUTDATED_SERVER_HINT}."
             )
+        if isinstance(c_sum, dict) and c_sum.get("error") and "orphan_suspect" in str(c_sum.get("error")):
+            warnings.append(f"Colab runtime warning: {c_sum['error']}")
         if warnings:
             res["warnings"] = warnings
         return res

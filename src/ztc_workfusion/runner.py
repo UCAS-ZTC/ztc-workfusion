@@ -33,6 +33,10 @@ from . import claude_origin
 from .agy_runner import (StreamTracker, build_agy_command, build_clean_worker_env,
                          build_stall_resume_prompt, classify_failure, extract_report,
                          probe_agy_version)
+from .colab import (ColabWatchdog, config_from_runner_rt, fetch_colab_wake_snapshots,
+                    job_cu_spent, job_has_active_runtimes, owned_sessions_for_job,
+                    probe_colab_session_conditions, reap_job_runtimes,
+                    remaining_budget_hours_for_job)
 from .config import (AGY_DEFAULT_MCP_TIMEOUT_S, ALLOWED_MODELS, BACKSTOP_CPU_THRESHOLD_S,
                      BACKSTOP_CPU_WINDOW_S, BACKSTOP_MAX_NUDGES, DEFAULT_AGY_MCP_CONFIG,
                      DEFAULT_STALL_SECONDS, DEFAULT_UNATTENDED_SECONDS, MAX_CONCURRENT_CAP,
@@ -72,6 +76,7 @@ _SUPERVISOR_LOG_LIMIT: int = 10
 # Indirection so tests can monkeypatch process CPU sampling / remote park probing cleanly.
 _sample_job_processes = sample_job_processes
 _probe_park_host = probe_host_conditions
+_probe_park_colab = probe_colab_session_conditions
 _PARK_TICK_SLICE_S: float = 0.5
 _PARK_MAX_CONSEC_TICK_ERRORS: int = 20
 _PARK_MAX_ERROR_WINDOW_S: float = 300.0
@@ -619,13 +624,59 @@ def _wait_for_locks(spec: dict[str, Any], files: JobFiles, sw: StatusWriter
     return session_lock, slot_lock, False, False
 
 
-def _spawn_agy(cmd: list[str], cwd: str, stderr_fh: Any) -> subprocess.Popen:
+def _reap_colab_quiet(
+    spec: dict[str, Any], rt: dict[str, Any], files: JobFiles, reason: str
+) -> Optional[float]:
+    """Best-effort, idempotent stop of all Colab runtimes owned by `spec['job_id']`.
+
+    Never raises. Returns rounded `colab_cu_spent` if the job had `colab=True` or any Colab runtime,
+    else `None` (instant no-op for non-Colab jobs).
+    """
+    jid = str(spec.get("job_id") or "")
+    if not jid:
+        return None
+    state_dir = Path(rt["state_dir"]) if rt.get("state_dir") else Path(rt["sessions_file"]).parent
+    is_colab_job = spec.get("colab") is True
+    if not is_colab_job and not job_has_active_runtimes(state_dir, jid):
+        return None
+    try:
+        cfg = config_from_runner_rt(rt)
+        res = reap_job_runtimes(cfg, jid, reason=reason, close_job=True, per_runtime_timeout=25.0)
+        if res.get("stopped") or res.get("pending") or res.get("orphan_suspects"):
+            _append_runner_log(
+                files,
+                f"colab reap ({reason}): stopped={res.get('stopped')} pending={res.get('pending')} "
+                f"suspects={res.get('orphan_suspects', [])} cu_spent={res.get('cu_spent')}",
+            )
+        return round(float(res.get("cu_spent") or 0.0), 4)
+    except Exception as exc:  # noqa: BLE001
+        _append_runner_log(files, f"colab reap error ({reason}): {type(exc).__name__}: {exc}")
+        try:
+            return job_cu_spent(state_dir, jid)
+        except Exception:  # noqa: BLE001
+            return 0.0 if is_colab_job else None
+
+
+def _spawn_agy(
+    cmd: list[str],
+    cwd: str,
+    stderr_fh: Any,
+    *,
+    extra_env: Optional[dict[str, str]] = None,
+    strip_prefixes: tuple[str, ...] = (),
+) -> subprocess.Popen:
+    env = build_clean_worker_env()
+    if strip_prefixes:
+        ups = tuple(p.upper() for p in strip_prefixes)
+        env = {k: v for k, v in env.items() if not k.upper().startswith(ups)}
+    if extra_env:
+        env.update(extra_env)
     kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.PIPE,
         "stderr": stderr_fh,
         "cwd": cwd,
-        "env": build_clean_worker_env(),
+        "env": env,
     }
     if os.name == "nt":  # suspended until it is inside the kill-on-close job (see _run_attempt)
         kwargs["creationflags"] = (subprocess.CREATE_NEW_PROCESS_GROUP | getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -671,6 +722,9 @@ def _commit_cancelled_park_without_run(
         extra["claude_session"] = updated_cs
     _remove_park_state(files)
     _clear_recover_stamp(files)
+    cu = _reap_colab_quiet(spec, rt, files, "job_terminal:CANCELLED_PARKED")
+    if cu is not None:
+        extra["colab_cu_spent"] = cu
     reason = _cancel_reason(files) or (f"Cancelled: {drained_note}" if drained_note else "Cancelled while parked.")
     committed = sw.commit(spec, None, None, status=JobStatus.CANCELLED.value, error=reason, **extra)
     if (committed and isinstance(pstate, dict) and pstate.get("session_upserted")
@@ -728,6 +782,14 @@ def run_job(job_dir: Path) -> None:
         return
 
     locks = _LockHolder()
+    colab_watchdog: Optional[ColabWatchdog] = None
+    if spec.get("colab") is True:
+        try:
+            colab_watchdog = ColabWatchdog(config_from_runner_rt(rt))
+            colab_watchdog.start()
+        except Exception as exc:  # noqa: BLE001
+            _append_runner_log(files, f"colab watchdog start skipped: {exc}")
+            colab_watchdog = None
     try:
         if is_park_recovery:
             pstate = read_json(files.park_state, default=None)
@@ -739,6 +801,8 @@ def run_job(job_dir: Path) -> None:
             if not _valid_park_state_snapshot(pstate, spec=spec):
                 _remove_park_state(files)
                 _clear_recover_stamp(files)
+                cu_fail = _reap_colab_quiet(spec, rt, files, "job_terminal:FAILED_PARK_RECOVERY")
+                fail_extra: dict[str, Any] = {"colab_cu_spent": cu_fail} if cu_fail is not None else {}
                 if sw.commit(
                     spec, None, None,
                     status=JobStatus.FAILED.value,
@@ -746,6 +810,7 @@ def run_job(job_dir: Path) -> None:
                         "Cannot recover PARKED job: runner died during PARKED->RUNNING transition or "
                         "park_state.json is missing/invalid (at-most-once resume guard)."
                     ),
+                    **fail_extra,
                 ):
                     _refresh_workstream_quiet(spec, rt, files)
                 return
@@ -782,19 +847,25 @@ def run_job(job_dir: Path) -> None:
             updated_cs = _refresh_claude_session_title(sw, spec, _jobs_index_dir_from_rt(rt))
             if updated_cs is not None:
                 extra["claude_session"] = updated_cs
+            cu_qc = _reap_colab_quiet(spec, rt, files, "job_terminal:CANCELLED_QUEUED")
+            if cu_qc is not None:
+                extra["colab_cu_spent"] = cu_qc
             if sw.commit(spec, None, None, status=JobStatus.CANCELLED.value,
                          error=_cancel_reason(files) or "Cancelled before start.", **extra):
                 _refresh_workstream_quiet(spec, rt, files)
             return
         _execute(spec, files, sw, rt, locks)
     finally:
-        locks.release_all()
+        if colab_watchdog is not None:
+            colab_watchdog.stop(timeout=3.0)
         if is_terminal_value(read_status(files).get("status")):
+            _reap_colab_quiet(spec, rt, files, "runner_finally")
             _remove_park_state(files)
             _clear_recover_stamp(files)
             entry = _queue_entry(spec)
             if entry is not None:
                 _unlink_quiet(entry)
+        locks.release_all()
 
 
 def _cancel_reason(files: JobFiles) -> Optional[str]:
@@ -1075,8 +1146,23 @@ def _run_attempt(
 
     try:
         with open(files.stderr, "ab") as stderr_fh:
+            worker_extra_env: Optional[dict[str, str]] = None
+            worker_strip: tuple[str, ...] = ()
+            if isinstance(spec, dict) and spec.get("colab") is True:
+                rt_s = spec.get("runtime") if isinstance(spec.get("runtime"), dict) else {}
+                sd_str = str(rt_s.get("state_dir") or (Path(rt_s["sessions_file"]).parent if rt_s.get("sessions_file") else ""))
+                worker_strip = ("ZTC_WF_COLAB_",)
+                worker_extra_env = {
+                    "ZTC_WF_JOB_ID": str(spec.get("job_id") or ""),
+                    "ZTC_WF_JOB_DIR": str(files.dir),
+                }
+                if sd_str:
+                    worker_extra_env["ZTC_WF_STATE_DIR"] = sd_str
             try:
-                proc = _spawn_agy(cmd, str(workspace), stderr_fh)
+                proc = _spawn_agy(
+                    cmd, str(workspace), stderr_fh,
+                    extra_env=worker_extra_env, strip_prefixes=worker_strip,
+                )
             except OSError as exc:
                 return stop, None, f"Could not start agy ({cmd[0]}): {exc}"
             in_job = job.assign(proc.pid)
@@ -2111,7 +2197,9 @@ def _valid_park_state_snapshot(data: Any, *, spec: Optional[dict[str, Any]] = No
     if not isinstance(conv, str) or not conv.strip():
         return False
     wf = data.get("wait_for")
-    if not isinstance(wf, list) or not wf or not all(isinstance(x, dict) and x.get("host") for x in wf):
+    if not isinstance(wf, list) or not wf or not all(
+        isinstance(x, dict) and (x.get("host") or isinstance(x.get("colab"), dict)) for x in wf
+    ):
         return False
     rp = data.get("resume_prompt")
     if not isinstance(rp, str) or not rp.strip():
@@ -2131,6 +2219,12 @@ def _valid_park_state_snapshot(data: Any, *, spec: Optional[dict[str, Any]] = No
         }
         if data.get("max_hours") is not None:
             cand["max_hours"] = data["max_hours"]
+        colab_en = spec.get("colab") is True
+        owned_c: Optional[list[str]] = None
+        if colab_en and spec.get("job_id"):
+            sd_raw = rt.get("state_dir") or (str(Path(rt["sessions_file"]).parent) if rt.get("sessions_file") else None)
+            if sd_raw:
+                owned_c = owned_sessions_for_job(Path(sd_raw), str(spec["job_id"]), include_stopped=True)
         norm, rej = validate_park_request(
             cand,
             ssh_hosts=spec.get("ssh_hosts") or (),
@@ -2138,6 +2232,8 @@ def _valid_park_state_snapshot(data: Any, *, spec: Optional[dict[str, Any]] = No
             park_policy="auto",
             park_count=0,
             conversation_id=conv,
+            colab_enabled=colab_en,
+            owned_colab_sessions=owned_c,
         )
         if rej is not None or norm is None:
             return False
@@ -2399,9 +2495,16 @@ def _poll_while_parked(
             _persist_park(force_status=True)
         return None
 
-    def _run_one_probe() -> tuple[bool, bool]:
-        """Run one remote poll across hosts. Returns `(aborted, all_met)`."""
+    def _run_one_probe() -> tuple[bool, bool, bool]:
+        """Run one remote poll across hosts & Colab sessions. Returns `(aborted, all_met, any_failed)`."""
         nonlocal stamp_cleared
+        has_colab_items = any(isinstance(x, dict) and isinstance(x.get("colab"), dict) for x in wait_for)
+        colab_fn = None
+        if has_colab_items:
+            colab_cfg = config_from_runner_rt(rt)
+            colab_fn = lambda sess, c_items, prev_st, to, tcb: _probe_park_colab(  # noqa: E731
+                colab_cfg, sess, c_items, prev_states=prev_st, timeout=to, tick_cb=tcb
+            )
         res = poll_wait_for(
             wait_for,
             gq_root=gq_root,
@@ -2409,26 +2512,35 @@ def _poll_while_parked(
             prev_host_errors=pstate.get("host_errors"),
             prev_host_error_since=pstate.get("host_error_since"),
             prev_missing_polls=pstate.get("missing_polls"),
+            prev_colab_errors=pstate.get("colab_errors"),
             probe_fn=_probe_park_host,
+            colab_probe_fn=colab_fn,
             tick_cb=_probe_tick,
         )
         if res["aborted"]:
-            return True, False
+            return True, False, False
         pstate["last_check"] = _now()
         pstate["states"] = res["states"]
         pstate["host_errors"] = res["host_errors"]
         pstate["host_error_since"] = res["host_error_since"]
         pstate["missing_polls"] = res["missing_polls"]
+        if res.get("colab_errors"):
+            pstate["colab_errors"] = res["colab_errors"]
+        else:
+            pstate.pop("colab_errors", None)
         pstate["poll_errors"] = int(pstate.get("poll_errors") or 0) + int(res["errors_this_poll"])
         if not stamp_cleared:
             _clear_recover_stamp(files)
             stamp_cleared = True
         if res["errors_this_poll"] > 0:
             _append_runner_log(files, f"park #{park_count} probe error(s): {res['host_errors']}")
-        if res["all_met"]:
+        any_failed = bool(res.get("any_failed"))
+        if any_failed:
+            pstate["wake_reason"] = "colab_failed"
+        elif res["all_met"]:
             pstate["wake_reason"] = "all_met"
         _persist_park(force_status=True)
-        return False, bool(res["all_met"])
+        return False, bool(res["all_met"]), any_failed
 
     while True:
         try:
@@ -2447,9 +2559,12 @@ def _poll_while_parked(
                 last_chk = pstate.get("last_check")
                 stale = last_chk is None or (now_ep - float(last_chk)) >= float(poll_seconds)
                 if stale:
-                    aborted, all_met = _run_one_probe()
+                    aborted, all_met, any_failed = _run_one_probe()
                     if aborted:
                         continue
+                    if any_failed:
+                        _append_runner_log(files, f"park #{park_count} colab condition failed at deadline")
+                        return "wake", "colab_failed"
                     if all_met:
                         _append_runner_log(files, f"park #{park_count} all conditions met at deadline")
                         return "wake", "all_met"
@@ -2459,10 +2574,13 @@ def _poll_while_parked(
                 return "wake", "timeout"
 
             if now_m >= next_poll_mono:
-                aborted, all_met = _run_one_probe()
+                aborted, all_met, any_failed = _run_one_probe()
                 last_hb = time.monotonic()
                 if aborted:
                     continue
+                if any_failed:
+                    _append_runner_log(files, f"park #{park_count} waking early: colab condition failed")
+                    return "wake", "colab_failed"
                 if all_met:
                     _append_runner_log(files, f"park #{park_count} all waited-on conditions met")
                     return "wake", "all_met"
@@ -2715,6 +2833,12 @@ def _execute(
         parked_seconds_total = round(parked_seconds_total + max(0.0, woke_at - float(pstate["since"])), 1)
         park_resumes += 1
 
+        colab_snaps: Optional[dict[str, dict[str, Any]]] = None
+        if any(isinstance(x, dict) and isinstance(x.get("colab"), dict) for x in pstate["wait_for"]):
+            try:
+                colab_snaps = fetch_colab_wake_snapshots(config_from_runner_rt(rt), list(pstate["wait_for"]))
+            except Exception as exc:  # noqa: BLE001
+                _append_runner_log(files, f"colab wake snapshot skipped: {exc}")
         resume_file = files.dir / f"park_resume_{park_resumes}.md"
         resume_doc = build_park_resume_document(
             job_id=spec["job_id"],
@@ -2732,6 +2856,7 @@ def _execute(
             wake_by=pstate.get("wake_by"),
             wake_note=pstate.get("wake_note"),
             wake_message=pstate.get("wake_message"),
+            colab_snapshots=colab_snaps,
         )
         write_err: Optional[OSError] = None
         for _w_try in range(5):
@@ -2982,6 +3107,8 @@ def _execute(
                     stop = {"kind": "cancel", "reason": reason, "nudge": None}
                     break
 
+                colab_en = spec.get("colab") is True
+                owned_c = owned_sessions_for_job(state_dir, str(spec["job_id"]), include_stopped=False) if colab_en else None
                 norm_park, rej = validate_park_request(
                     cand_report.get("park"),
                     ssh_hosts=spec.get("ssh_hosts") or (),
@@ -2989,6 +3116,8 @@ def _execute(
                     park_policy=park_policy,
                     park_count=park_count,
                     conversation_id=tracker.conversation_id,
+                    colab_enabled=colab_en,
+                    owned_colab_sessions=owned_c,
                 )
                 if rej is not None:
                     rej_code, rej_text = rej
@@ -3023,6 +3152,19 @@ def _execute(
                 next_park_count = park_count + 1
                 since_ep = _now()
                 until_ep = _park_deadline_epoch(since_ep, float(norm_park["max_hours"]))
+                if colab_en:
+                    rem_h = remaining_budget_hours_for_job(
+                        state_dir, str(spec["job_id"]), float(spec.get("colab_budget_cu") or 20.0)
+                    )
+                    if rem_h is not None:
+                        budget_until = round(since_ep + max(0.0, rem_h) * 3600.0, 2)
+                        if budget_until < until_ep:
+                            _append_runner_log(
+                                files,
+                                f"park #{next_park_count} deadline capped by remaining Colab budget "
+                                f"({rem_h:.2f}h remaining; requested max_hours={norm_park['max_hours']})",
+                            )
+                            until_ep = budget_until
                 turn_summary = str(cand_report.get("summary") or "")[:240]
 
                 # Build and write park_state.json FIRST (before mutating sessions.json or clearing tracker.result)
@@ -3370,6 +3512,11 @@ def _execute(
         commit_fields["claude_session"] = updated_cs
     _remove_park_state(files)
     _clear_recover_stamp(files)
+    # Reap all Colab runtimes owned by this job BEFORE committing terminal status (worker KillOnCloseJob
+    # is already terminated). Sets per-job tombstone so late creates cannot sneak through.
+    final_cu = _reap_colab_quiet(spec, rt, files, f"job_terminal:{status.value}")
+    if final_cu is not None:
+        commit_fields["colab_cu_spent"] = final_cu
     # Append idempotent notes_suggestions before terminal commit so a coordinator woken by `wait`
     # immediately sees the updated inbox count in `wf_digest`.
     if (not disk_terminal and not sw.externally_terminated
@@ -3630,6 +3777,12 @@ def write_full_result(files: JobFiles, spec: dict[str, Any], status: dict[str, A
         payload["last_stall"] = status["last_stall"]
     if status.get("supervisor_log"):
         payload["supervisor_log"] = status["supervisor_log"]
+    if spec.get("colab") is True:
+        payload["colab"] = True
+        if spec.get("colab_budget_cu") is not None:
+            payload["colab_budget_cu"] = spec["colab_budget_cu"]
+    if status.get("colab_cu_spent") is not None:
+        payload["colab_cu_spent"] = status["colab_cu_spent"]
     sv = spec.get("server_version") or status.get("server_version")
     if isinstance(sv, str) and sv.strip():
         payload["server_version"] = sv.strip()

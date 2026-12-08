@@ -16,6 +16,7 @@
   python -m ztc_workfusion.cli workstreams [KEY] [--since-days N] [--max-bytes 4000] [--rebuild] [--json]
   python -m ztc_workfusion.cli origins   [--backfill] [--state-dir DIR]  # list/backfill submitting Claude session
   python -m ztc_workfusion.cli servers   [--all] [--json] [--state-dir DIR]  # list live MCP servers & version status
+  python -m ztc_workfusion.cli colab     new|exec|upload|download|stop|list|usage|push|pull|status|reap ...
 
 `wait` is meant to run as a background Bash task: Claude Code re-invokes the coordinator when it
 exits, so waiting for a Gemini job costs no coordinator turns at all.
@@ -36,6 +37,26 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
+from .colab import (
+    DEFAULT_DOWNLOAD_MAX_MB,
+    DEFAULT_STREAM_CHUNK_BYTES,
+    ColabError,
+    ColabPolicyError,
+    create_runtime,
+    download_from_runtime,
+    exec_on_runtime,
+    format_colab_status_table,
+    list_runtimes_view,
+    poll_colab_status_if_stale,
+    pull_stream,
+    push_stream,
+    read_colab_status,
+    reconcile_and_reap,
+    resolve_caller_context,
+    stop_runtime,
+    upload_to_runtime,
+    usage_view,
+)
 from .config import WorkfusionConfig
 from .gpu_status import format_gpu_table
 from .job_manager import JobManager
@@ -135,9 +156,99 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_servers.add_argument("--all", dest="include_dead", action="store_true",
                            help="also include dead unpruned heartbeat files")
     p_servers.add_argument("--json", dest="as_json", action="store_true")
+
+    # ---- Google Colab supplementary GPU backend CLI (`ztc-wf colab ...`)
+    p_colab = sub.add_parser("colab", help="manage owned Google Colab runtimes and zero-PC-disk data streams")
+    c_sub = p_colab.add_subparsers(dest="colab_cmd", required=True)
+
+    pc_new = c_sub.add_parser("new", help="allocate an owned wf-<short>-<n> Colab runtime (enforces budget/caps)")
+    pc_acc = pc_new.add_mutually_exclusive_group()
+    pc_acc.add_argument("--gpu", default=None, help="GPU accelerator (e.g. T4, L4, G4, A100, H100; default T4)")
+    pc_acc.add_argument("--tpu", default=None, help="TPU accelerator (e.g. v5e1, v6e1)")
+    pc_acc.add_argument("--cpu", action="store_true", help="CPU-only runtime (must be in ZTC_WF_COLAB_ALLOWED)")
+    pc_new.add_argument("--high-mem", action="store_true", dest="high_mem")
+    pc_new.add_argument("--timeout", type=float, default=180.0)
+    pc_new.add_argument("--job-id", default=None)
+    pc_new.add_argument("--json", dest="as_json", action="store_true")
+
+    pc_exec = c_sub.add_parser("exec", help="execute Python code or file on an owned Colab runtime")
+    pc_exec.add_argument("-s", "--session", required=True)
+    pc_ex_src = pc_exec.add_mutually_exclusive_group()
+    pc_ex_src.add_argument("-f", "--file", default=None)
+    pc_ex_src.add_argument("-c", "--code", default=None)
+    pc_exec.add_argument("--timeout", type=float, default=60.0, help="idle timeout in seconds (0 = unlimited idle)")
+    pc_exec.add_argument("--wall-timeout", type=float, default=None, help="hard wall-clock timeout in seconds")
+    pc_exec.add_argument("--env", action="append", default=None, help="KEY=VALUE (repeatable; secret-like keys blocked)")
+    pc_exec.add_argument("--job-id", default=None)
+    pc_exec.add_argument("--json", dest="as_json", action="store_true")
+
+    pc_up = c_sub.add_parser("upload", help="upload a local file (e.g. script) to an owned Colab runtime")
+    pc_up.add_argument("-s", "--session", required=True)
+    pc_up.add_argument("local_path")
+    pc_up.add_argument("remote_path")
+    pc_up.add_argument("--timeout", type=float, default=300.0)
+    pc_up.add_argument("--job-id", default=None)
+    pc_up.add_argument("--json", dest="as_json", action="store_true")
+
+    pc_dl = c_sub.add_parser("download", help="download a small file from an owned Colab runtime")
+    pc_dl.add_argument("-s", "--session", required=True)
+    pc_dl.add_argument("remote_path")
+    pc_dl.add_argument("local_path")
+    pc_dl.add_argument("--max-mb", type=float, default=DEFAULT_DOWNLOAD_MAX_MB)
+    pc_dl.add_argument("--timeout", type=float, default=300.0)
+    pc_dl.add_argument("--job-id", default=None)
+    pc_dl.add_argument("--json", dest="as_json", action="store_true")
+
+    pc_stop = c_sub.add_parser("stop", help="stop an owned wf-... Colab runtime and confirm removal on server")
+    pc_stop.add_argument("-s", "--session", required=True)
+    pc_stop.add_argument("--reason", default="requested")
+    pc_stop.add_argument("--timeout", type=float, default=40.0)
+    pc_stop.add_argument("--job-id", default=None)
+    pc_stop.add_argument("--json", dest="as_json", action="store_true")
+
+    pc_list = c_sub.add_parser("list", help="list tracked and live Colab runtimes")
+    pc_list.add_argument("--no-live", dest="no_live", action="store_true", help="skip calling `colab sessions`")
+    pc_list.add_argument("--all", dest="include_stopped", action="store_true", help="include stopped/failed records")
+    pc_list.add_argument("--job-id", default=None)
+    pc_list.add_argument("--json", dest="as_json", action="store_true")
+
+    pc_usage = c_sub.add_parser("usage", help="show Colab CU balance, burn rate, and daily/job budget spend")
+    pc_usage.add_argument("--job-id", default=None)
+    pc_usage.add_argument("--json", dest="as_json", action="store_true")
+
+    pc_push = c_sub.add_parser("push", help="stream server -> PC RAM -> Colab (zero PC disk, SHA-256 verified)")
+    pc_push.add_argument("--host", required=True)
+    pc_push.add_argument("--src", required=True)
+    pc_push.add_argument("-s", "--session", required=True)
+    pc_push.add_argument("--dst", required=True)
+    pc_push.add_argument("--chunk-mb", type=float, default=DEFAULT_STREAM_CHUNK_BYTES / 1_048_576.0)
+    pc_push.add_argument("--timeout", type=float, default=600.0)
+    pc_push.add_argument("--job-id", default=None)
+    pc_push.add_argument("--json", dest="as_json", action="store_true")
+
+    pc_pull = c_sub.add_parser("pull", help="stream Colab -> PC RAM -> server (zero PC disk, write_scope + SHA-256)")
+    pc_pull.add_argument("-s", "--session", required=True)
+    pc_pull.add_argument("--src", required=True)
+    pc_pull.add_argument("--host", required=True)
+    pc_pull.add_argument("--dst", required=True)
+    pc_pull.add_argument("--chunk-mb", type=float, default=DEFAULT_STREAM_CHUNK_BYTES / 1_048_576.0)
+    pc_pull.add_argument("--overwrite", action="store_true")
+    pc_pull.add_argument("--timeout", type=float, default=600.0)
+    pc_pull.add_argument("--job-id", default=None)
+    pc_pull.add_argument("--json", dest="as_json", action="store_true")
+
+    pc_status = c_sub.add_parser("status", help="display or refresh <state_dir>/colab_status.json")
+    pc_status.add_argument("--refresh", action="store_true")
+    pc_status.add_argument("--json", dest="as_json", action="store_true")
+
+    pc_reap = c_sub.add_parser("reap", help="run zero-token orphan/budget/idle reconciliation once")
+    pc_reap.add_argument("--json", dest="as_json", action="store_true")
+
     # also accept --state-dir after the subcommand
     for p in (p_wait, p_supervise, p_status, p_list, p_cancel, p_resolve, p_audit, p_origins,
-              p_flag_fp, p_flag_stats, p_gpu, p_digest, p_recover, p_notes, p_ws, p_servers):
+              p_flag_fp, p_flag_stats, p_gpu, p_digest, p_recover, p_notes, p_ws, p_servers,
+              p_colab, pc_new, pc_exec, pc_up, pc_dl, pc_stop, pc_list, pc_usage, pc_push,
+              pc_pull, pc_status, pc_reap):
         p.add_argument("--state-dir", dest="state_dir_sub", default=None)
     args = parser.parse_args(argv)
 
@@ -364,7 +475,172 @@ def main(argv: Optional[list[str]] = None) -> int:
             sys.stdout.write(format_servers_table(info))
             sys.stdout.flush()
         return 0
+    if args.cmd == "colab":
+        return _handle_colab_cli(args, config, mgr)
     return 1
+
+
+def _handle_colab_cli(args: argparse.Namespace, config: WorkfusionConfig, mgr: JobManager) -> int:
+    subcmd = args.colab_cmd
+    as_json = bool(getattr(args, "as_json", False))
+    try:
+        if subcmd == "status":
+            if args.refresh:
+                _, rec = poll_colab_status_if_stale(
+                    config, force=True, recover_parked_fn=mgr.recover_parked_jobs
+                )
+            else:
+                rec = read_colab_status(config.colab_status_file)
+                if rec is None:
+                    _, rec = poll_colab_status_if_stale(
+                        config, force=True, recover_parked_fn=mgr.recover_parked_jobs
+                    )
+            assert rec is not None
+            if as_json:
+                _print(rec)
+            else:
+                sys.stdout.write(format_colab_status_table(rec))
+                sys.stdout.flush()
+            return 0 if rec.get("ok") else 1
+
+        if subcmd == "reap":
+            ctx = resolve_caller_context(config, require_job=False)
+            if ctx.is_worker:
+                raise ColabPolicyError("Refused: worker jobs cannot invoke global `colab reap`.")
+            res = reconcile_and_reap(config, recover_parked_fn=mgr.recover_parked_jobs)
+            out = {
+                "ok": not bool(res["orphan_suspects"]),
+                "reaped": res["reaped"],
+                "pending": res["pending"],
+                "orphan_suspects": res["orphan_suspects"],
+                "active": res["active_rows"],
+                "daily_spent_cu": res["daily_spent_cu"],
+            }
+            if res["non_wf_warning"]:
+                out["warning"] = res["non_wf_warning"]
+            _print(out)
+            return 0 if out["ok"] else 1
+
+        req_jid = getattr(args, "job_id", None)
+        need_job = subcmd in ("new", "pull")
+        ctx = resolve_caller_context(config, requested_job_id=req_jid, require_job=need_job)
+
+        if subcmd == "new":
+            if args.cpu:
+                accel = "CPU"
+            elif args.tpu:
+                accel = str(args.tpu).upper()
+            elif args.gpu:
+                accel = str(args.gpu).upper()
+            else:
+                accel = "T4"
+            res = create_runtime(
+                config, ctx, accelerator=accel, high_mem=bool(args.high_mem), timeout=float(args.timeout)
+            )
+            _print(res)
+            return 0
+
+        if subcmd == "exec":
+            code = args.code
+            fpath = args.file
+            if code is None and fpath is None:
+                if sys.stdin is not None and not sys.stdin.isatty():
+                    code = sys.stdin.read()
+                else:
+                    raise ColabPolicyError("No code provided: pass -f FILE, -c CODE, or pipe stdin.")
+            ex = exec_on_runtime(
+                config, ctx, args.session,
+                code=code, file=fpath, timeout=float(args.timeout),
+                wall_timeout=args.wall_timeout, env=args.env,
+            )
+            if as_json:
+                _print({
+                    "ok": ex.returncode == 0,
+                    "session": args.session,
+                    "returncode": ex.returncode,
+                    "timed_out": ex.timed_out,
+                    "interrupted": ex.interrupted,
+                    "stdout": ex.stdout,
+                    "stderr": ex.stderr,
+                })
+            else:
+                if ex.stdout:
+                    sys.stdout.write(ex.stdout)
+                    if not ex.stdout.endswith("\n"):
+                        sys.stdout.write("\n")
+                    sys.stdout.flush()
+                if ex.stderr:
+                    sys.stderr.write(ex.stderr)
+                    if not ex.stderr.endswith("\n"):
+                        sys.stderr.write("\n")
+                    sys.stderr.flush()
+            return 0 if ex.returncode == 0 else ex.returncode
+
+        if subcmd == "upload":
+            res = upload_to_runtime(
+                config, ctx, args.session, args.local_path, args.remote_path, timeout=float(args.timeout)
+            )
+            _print(res)
+            return 0 if res.get("ok") else 1
+
+        if subcmd == "download":
+            res = download_from_runtime(
+                config, ctx, args.session, args.remote_path, args.local_path,
+                max_mb=float(args.max_mb), timeout=float(args.timeout),
+            )
+            _print(res)
+            return 0 if res.get("ok") else 1
+
+        if subcmd == "stop":
+            res = stop_runtime(
+                config, ctx, args.session, reason=str(args.reason), timeout=float(args.timeout)
+            )
+            _print(res)
+            return 0 if res.get("ok") else 1
+
+        if subcmd == "list":
+            res = list_runtimes_view(
+                config, ctx, include_live=not bool(args.no_live), include_stopped=bool(args.include_stopped)
+            )
+            _print(res)
+            return 0
+
+        if subcmd == "usage":
+            res = usage_view(config, ctx)
+            _print(res)
+            return 0
+
+        if subcmd == "push":
+            cbytes = int(max(0.25, float(args.chunk_mb)) * 1_048_576)
+            res = push_stream(
+                config, ctx,
+                host=args.host, src=args.src, session=args.session, dst=args.dst,
+                chunk_bytes=cbytes, timeout=float(args.timeout),
+            )
+            _print(res)
+            return 0
+
+        if subcmd == "pull":
+            cbytes = int(max(0.25, float(args.chunk_mb)) * 1_048_576)
+            res = pull_stream(
+                config, ctx,
+                session=args.session, src=args.src, host=args.host, dst=args.dst,
+                chunk_bytes=cbytes, overwrite=bool(args.overwrite), timeout=float(args.timeout),
+            )
+            _print(res)
+            return 0
+
+        return 1
+    except ColabPolicyError as exc:
+        msg = str(exc)
+        sys.stderr.write(msg + "\n")
+        _print({"ok": False, "error": msg, "kind": "policy"})
+        return 2
+    except (ColabError, TimeoutError, OSError) as exc:
+        msg = str(exc)
+        sys.stderr.write(msg + "\n")
+        _print({"ok": False, "error": msg, "kind": "runtime"})
+        return 1
 
 
 if __name__ == "__main__":
