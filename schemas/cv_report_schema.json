@@ -236,13 +236,13 @@
       "properties": {
         "wait_for": {
           "type": "array",
-          "description": "Remote wait conditions (1 to 50 total conditions). Each item specifies `host` and either `gq_ids` or `path_exists` (never both).",
+          "description": "Remote wait conditions (1 to 50 total conditions). Each item specifies EITHER (`host` plus exactly one of `gq_ids` or `path_exists`) OR `colab` (mutually exclusive with `host`).",
           "items": {
             "type": "object",
             "properties": {
               "host": {
                 "type": "string",
-                "description": "Allowed SSH host alias from this job's ssh_hosts (never local/localhost)."
+                "description": "Allowed SSH host alias from this job's ssh_hosts (never local/localhost). Mutually exclusive with `colab`."
               },
               "gq_ids": {
                 "type": "array",
@@ -254,11 +254,37 @@
               "path_exists": {
                 "type": "string",
                 "description": "Shell-safe remote absolute POSIX path (e.g. a sentinel file) that must exist."
+              },
+              "colab": {
+                "type": "object",
+                "description": "Google Colab runtime wait condition (only when job was submitted with colab=True; mutually exclusive with `host`). Specify `session` plus at least one of `path_exists` or `process_gone`.",
+                "properties": {
+                  "session": {
+                    "type": "string",
+                    "description": "Owned Colab session name (`wf-...`)."
+                  },
+                  "path_exists": {
+                    "type": "string",
+                    "description": "Absolute POSIX path on the Colab runtime (e.g. `/content/done.sentinel`)."
+                  },
+                  "process_gone": {
+                    "type": "string",
+                    "description": "Optional PID (digits) or fixed substring matched against `/proc/<pid>/cmdline`; satisfied when no matching process is running."
+                  },
+                  "log": {
+                    "type": "string",
+                    "description": "Optional absolute POSIX log path on the Colab runtime whose sanitized tail is appended on wake."
+                  },
+                  "grace_after_path_min": {
+                    "type": "number",
+                    "description": "Optional minutes to wait if `path_exists` is true while `process_gone` is still false (default 30)."
+                  }
+                },
+                "required": [
+                  "session"
+                ]
               }
-            },
-            "required": [
-              "host"
-            ]
+            }
           }
         },
         "resume_prompt": {

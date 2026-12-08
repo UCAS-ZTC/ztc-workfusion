@@ -88,6 +88,26 @@ BACKSTOP_CPU_THRESHOLD_S: float = 1.0
 DEFAULT_GPU_POLL_SEC: int = 60
 MAX_GPU_POLL_SEC: int = 86400
 
+# Optional Google Colab supplementary GPU backend (v1.1.0+).
+DEFAULT_COLAB_BUDGET_CU: float = 20.0
+MAX_COLAB_BUDGET_CU: float = 10000.0
+DEFAULT_COLAB_DAILY_CU: float = 100.0
+MAX_COLAB_DAILY_CU: float = 100000.0
+DEFAULT_COLAB_MAX_RUNTIMES: int = 2
+MAX_COLAB_RUNTIMES_CAP: int = 20
+KNOWN_COLAB_GPU_ACCELERATORS: tuple[str, ...] = ("T4", "L4", "G4", "A100", "H100")
+KNOWN_COLAB_TPU_ACCELERATORS: tuple[str, ...] = ("V5E1", "V6E1")
+KNOWN_COLAB_ACCELERATORS: frozenset[str] = frozenset(
+    KNOWN_COLAB_GPU_ACCELERATORS + KNOWN_COLAB_TPU_ACCELERATORS + ("CPU",)
+)
+DEFAULT_COLAB_ALLOWED: tuple[str, ...] = ("T4", "L4", "G4", "A100", "H100")
+DEFAULT_COLAB_IDLE_MIN: float = 20.0
+MAX_COLAB_IDLE_MIN: float = 1440.0
+DEFAULT_COLAB_POLL_SEC: int = 120
+MAX_COLAB_POLL_SEC: int = 86400
+VALID_COLAB_AUTH: tuple[str, ...] = ("oauth2", "adc")
+_DISALLOWED_WIN_SHIM_EXTS: frozenset[str] = frozenset({".bat", ".cmd", ".com", ".vbs", ".js", ".ps1"})
+
 
 def read_mcp_servers(mcp_config: Path) -> Optional[dict[str, dict[str, object]]]:
     """Read `mcpServers` from agy's MCP registry (tolerates UTF-8 BOM). None if unreadable."""
@@ -229,12 +249,127 @@ def _env_int(name: str, default: int, minimum: int, maximum: int) -> int:
     return max(minimum, min(val, maximum))
 
 
+def _env_float(name: str, default: float, minimum: float, maximum: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        val = float(raw.strip())
+    except ValueError:
+        return default
+    if not math.isfinite(val):
+        return default
+    return max(minimum, min(val, maximum))
+
+
 def _env_tuple(name: str, default: tuple[str, ...]) -> tuple[str, ...]:
     raw = os.environ.get(name, "").strip()
     if not raw:
         return default
     items = tuple(x.strip() for x in raw.split(",") if x.strip())
     return items or default
+
+
+def normalize_colab_allowed(items: tuple[str, ...] | list[str]) -> tuple[str, ...]:
+    """Normalize accelerator names to uppercase unique known identifiers."""
+    out: list[str] = []
+    for raw in items:
+        s = str(raw or "").strip().upper()
+        if s == "NONE":
+            s = "CPU"
+        if s in KNOWN_COLAB_ACCELERATORS and s not in out:
+            out.append(s)
+    return tuple(out)
+
+
+def validate_colab_budget_cu(value: object, *, default: float = DEFAULT_COLAB_BUDGET_CU) -> float:
+    """Validate finite positive non-bool per-job Colab CU budget."""
+    if value is None:
+        return float(default)
+    if isinstance(value, bool):
+        raise ValueError(f"colab_budget_cu must be a positive number, got {value!r}.")
+    try:
+        val = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid colab_budget_cu value: {value!r}.") from exc
+    if not math.isfinite(val) or val <= 0.0 or val > MAX_COLAB_BUDGET_CU:
+        raise ValueError(
+            f"colab_budget_cu must be finite and in (0, {MAX_COLAB_BUDGET_CU:g}], got {value!r}."
+        )
+    return round(val, 4)
+
+
+def resolve_default_colab_cli(raw: Optional[str] = None) -> Optional[str]:
+    """Resolve `colab` CLI to an absolute path, excluding CWD on Windows and rejecting .bat/.cmd shims.
+
+    Returns `None` if unavailable or disallowed (fail closed; never returns a bare executable name).
+    """
+    spec = (raw if raw is not None else os.environ.get("ZTC_WF_COLAB_CLI", "")).strip()
+    if spec.lower() in {"off", "none", "-"}:
+        return None
+    if spec:
+        has_sep = ("/" in spec) or ("\\" in spec) or (os.name == "nt" and len(spec) >= 2 and spec[1] == ":")
+        if has_sep:
+            cand = Path(spec).expanduser()
+            if os.name == "nt" and cand.suffix.lower() in _DISALLOWED_WIN_SHIM_EXTS:
+                return None
+            try:
+                if cand.is_file():
+                    return str(cand.resolve())
+            except OSError:
+                return None
+            return None
+        name = spec
+    else:
+        name = "colab"
+
+    if os.name == "nt" and Path(name).suffix.lower() in _DISALLOWED_WIN_SHIM_EXTS:
+        return None
+
+    path_env = os.environ.get("PATH", "")
+    if not path_env:
+        return None
+    try:
+        cwd_norm = os.path.normcase(os.path.normpath(os.getcwd()))
+    except OSError:
+        cwd_norm = ""
+
+    suffixes = ("",) if (os.name != "nt" or Path(name).suffix) else (".exe",)
+    for entry in path_env.split(os.pathsep):
+        d = entry.strip().strip('"')
+        if not d or d == ".":
+            continue
+        if os.name == "nt":
+            try:
+                d_norm = os.path.normcase(os.path.normpath(os.path.abspath(d)))
+            except OSError:
+                continue
+            if cwd_norm and d_norm == cwd_norm:
+                continue
+        for ext in suffixes:
+            cand = Path(d) / f"{name}{ext}"
+            if os.name == "nt" and cand.suffix.lower() in _DISALLOWED_WIN_SHIM_EXTS:
+                continue
+            try:
+                if cand.is_file() and (os.name == "nt" or os.access(cand, os.X_OK)):
+                    return str(cand.resolve())
+            except OSError:
+                continue
+    return None
+
+
+def _colab_auth_from_env() -> Optional[str]:
+    raw = os.environ.get("ZTC_WF_COLAB_AUTH", "").strip().lower()
+    if not raw or raw in {"off", "none", "-"}:
+        return None
+    return raw if raw in VALID_COLAB_AUTH else None
+
+
+def _colab_quota_project_from_env() -> Optional[str]:
+    raw = os.environ.get("ZTC_WF_COLAB_QUOTA_PROJECT", "").strip()
+    if not raw or raw.lower() in {"off", "none", "-"}:
+        return None
+    return raw
 
 
 # Server-side gq queue root for verification cross-checks; off (None) unless ZTC_WF_GQ_ROOT is set.
@@ -304,6 +439,20 @@ class WorkfusionConfig:
     rules_file: Optional[Path] = None
     # Background GPU/queue status poller interval in seconds (0 disables; also off when no default ssh host).
     gpu_poll_seconds: int = DEFAULT_GPU_POLL_SEC
+    # Optional Google Colab supplementary GPU backend settings (v1.1.0+).
+    colab_cli: Optional[str] = field(default_factory=resolve_default_colab_cli)
+    colab_cli_explicit: bool = False
+    colab_command_prefix: Optional[tuple[str, ...]] = None
+    colab_python: Optional[str] = None
+    colab_cli_config: Optional[Path] = None
+    colab_auth: Optional[str] = None
+    colab_quota_project: Optional[str] = field(default=None, repr=False)
+    colab_daily_cu: float = DEFAULT_COLAB_DAILY_CU
+    colab_max_runtimes: int = DEFAULT_COLAB_MAX_RUNTIMES
+    colab_allowed: tuple[str, ...] = DEFAULT_COLAB_ALLOWED
+    colab_idle_min: float = DEFAULT_COLAB_IDLE_MIN
+    colab_poll_seconds: int = DEFAULT_COLAB_POLL_SEC
+    allow_loopback_colab_url: bool = False
 
     def __post_init__(self) -> None:
         clamped = max(1, min(int(self.max_concurrent_jobs), MAX_CONCURRENT_CAP))
@@ -329,6 +478,32 @@ class WorkfusionConfig:
         if gp < 0:
             raise ValueError(f"gpu_poll_seconds must be a non-negative integer (0 = off), got {self.gpu_poll_seconds!r}.")
         object.__setattr__(self, "gpu_poll_seconds", min(gp, MAX_GPU_POLL_SEC))
+        cd = float(self.colab_daily_cu)
+        if not math.isfinite(cd) or cd < 0.0:
+            raise ValueError(f"colab_daily_cu must be a finite non-negative number, got {self.colab_daily_cu!r}.")
+        object.__setattr__(self, "colab_daily_cu", min(cd, MAX_COLAB_DAILY_CU))
+        cm = int(self.colab_max_runtimes)
+        if isinstance(self.colab_max_runtimes, bool) or cm < 0:
+            raise ValueError(
+                f"colab_max_runtimes must be a non-negative integer, got {self.colab_max_runtimes!r}."
+            )
+        object.__setattr__(self, "colab_max_runtimes", min(cm, MAX_COLAB_RUNTIMES_CAP))
+        object.__setattr__(self, "colab_allowed", normalize_colab_allowed(self.colab_allowed))
+        ci = float(self.colab_idle_min)
+        if not math.isfinite(ci) or ci < 0.0:
+            raise ValueError(f"colab_idle_min must be a finite non-negative number, got {self.colab_idle_min!r}.")
+        object.__setattr__(self, "colab_idle_min", min(ci, MAX_COLAB_IDLE_MIN))
+        cp = int(self.colab_poll_seconds)
+        if isinstance(self.colab_poll_seconds, bool) or cp < 0:
+            raise ValueError(
+                f"colab_poll_seconds must be a non-negative integer (0 = off), got {self.colab_poll_seconds!r}."
+            )
+        object.__setattr__(self, "colab_poll_seconds", min(cp, MAX_COLAB_POLL_SEC))
+        if self.colab_auth is not None:
+            auth_clean = str(self.colab_auth).strip().lower()
+            if auth_clean not in VALID_COLAB_AUTH:
+                raise ValueError(f"colab_auth must be one of {VALID_COLAB_AUTH}, got {self.colab_auth!r}.")
+            object.__setattr__(self, "colab_auth", auth_clean)
 
     # ---- derived paths -------------------------------------------------
     @property
@@ -370,6 +545,58 @@ class WorkfusionConfig:
     @property
     def servers_dir(self) -> Path:
         return self.state_dir / "servers"
+
+    @property
+    def colab_dir(self) -> Path:
+        return self.state_dir / "colab"
+
+    @property
+    def colab_runtimes_file(self) -> Path:
+        return self.colab_dir / "runtimes.json"
+
+    @property
+    def colab_policy_file(self) -> Path:
+        return self.colab_dir / "policy.json"
+
+    @property
+    def colab_runtimes_lock(self) -> Path:
+        return self.locks_dir / "colab_runtimes.lock"
+
+    @property
+    def colab_create_lock(self) -> Path:
+        return self.locks_dir / "colab_create.lock"
+
+    @property
+    def colab_status_file(self) -> Path:
+        return self.state_dir / "colab_status.json"
+
+    @property
+    def colab_status_lock(self) -> Path:
+        return self.locks_dir / "colab_status.lock"
+
+    def colab_argv(self) -> Optional[list[str]]:
+        """Base argv prefix for invoking the Colab CLI (None if unresolved or disallowed)."""
+        if self.colab_command_prefix:
+            return list(self.colab_command_prefix)
+        if not self.colab_cli:
+            return None
+        p = Path(self.colab_cli)
+        if os.name == "nt" and p.suffix.lower() in _DISALLOWED_WIN_SHIM_EXTS:
+            return None
+        if not p.is_absolute():
+            resolved = resolve_default_colab_cli(self.colab_cli)
+            if not resolved:
+                return None
+            p = Path(resolved)
+        if p.suffix.lower() == ".py":
+            return [self.python_exe, str(p)]
+        return [str(p)]
+
+    def colab_public_api_headers(self) -> dict[str, str]:
+        """Optional headers for hosted Colab REST API calls (never log returned values)."""
+        if self.colab_quota_project:
+            return {"x-goog-user-project": self.colab_quota_project}
+        return {}
 
     def agy_argv(self) -> list[str]:
         return list(self.agy_command_prefix) if self.agy_command_prefix else [self.agy_bin]
@@ -451,4 +678,18 @@ class WorkfusionConfig:
             verify_remote=_env_bool("ZTC_WF_VERIFY_REMOTE", True),
             rules_file=_optional_path_from_env("ZTC_WF_RULES_FILE"),
             gpu_poll_seconds=_env_int("ZTC_WF_GPU_POLL_SEC", DEFAULT_GPU_POLL_SEC, 0, MAX_GPU_POLL_SEC),
+            colab_cli=resolve_default_colab_cli(),
+            colab_cli_explicit=bool(os.environ.get("ZTC_WF_COLAB_CLI", "").strip()),
+            colab_python=(os.environ.get("ZTC_WF_COLAB_PYTHON", "").strip() or None),
+            colab_cli_config=_optional_path_from_env("ZTC_WF_COLAB_CLI_CONFIG"),
+            colab_auth=_colab_auth_from_env(),
+            colab_quota_project=_colab_quota_project_from_env(),
+            colab_daily_cu=_env_float("ZTC_WF_COLAB_DAILY_CU", DEFAULT_COLAB_DAILY_CU, 0.0, MAX_COLAB_DAILY_CU),
+            colab_max_runtimes=_env_int(
+                "ZTC_WF_COLAB_MAX_RUNTIMES", DEFAULT_COLAB_MAX_RUNTIMES, 0, MAX_COLAB_RUNTIMES_CAP
+            ),
+            colab_allowed=normalize_colab_allowed(_env_tuple("ZTC_WF_COLAB_ALLOWED", DEFAULT_COLAB_ALLOWED)),
+            colab_idle_min=_env_float("ZTC_WF_COLAB_IDLE_MIN", DEFAULT_COLAB_IDLE_MIN, 0.0, MAX_COLAB_IDLE_MIN),
+            colab_poll_seconds=_env_int("ZTC_WF_COLAB_POLL_SEC", DEFAULT_COLAB_POLL_SEC, 0, MAX_COLAB_POLL_SEC),
+            allow_loopback_colab_url=_env_bool("ZTC_WF_COLAB_ALLOW_LOOPBACK", False),
         )
