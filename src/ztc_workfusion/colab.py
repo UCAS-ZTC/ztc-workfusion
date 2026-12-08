@@ -173,7 +173,12 @@ _DENIED_PUSH_SUBPATHS = (
     (".config", "gcloud"),
     (".config", "colab-cli"),
     (".config", "gh"),
+    ("etc", "shadow"),
+    ("etc", "gshadow"),
+    ("etc", "sudoers"),
+    ("etc", "sudoers.d"),
 )
+_ALLOWED_ENV_TEMPLATES = frozenset({".env.example", ".env.sample", ".env.template"})
 _DENIED_PUSH_FILE_EXACT = frozenset({
     ".env",
     ".env.local",
@@ -567,7 +572,11 @@ def check_push_path_allowed(remote_path: str) -> None:
                 )
     if low_segs:
         leaf = low_segs[-1]
-        if leaf in _DENIED_PUSH_FILE_EXACT or leaf.startswith(("id_rsa.", "id_ed25519.", "id_ecdsa.", "id_dsa.")):
+        if (
+            leaf in _DENIED_PUSH_FILE_EXACT
+            or (leaf.startswith(".env.") and leaf not in _ALLOWED_ENV_TEMPLATES)
+            or leaf.startswith(("id_rsa.", "id_ed25519.", "id_ecdsa.", "id_dsa."))
+        ):
             raise ColabPolicyError(f"Refused to push credential file '{segs[-1]}' in '{remote_path}'.")
         _, ext = posixpath.splitext(leaf)
         if ext in _DENIED_PUSH_EXTS:
@@ -2452,7 +2461,10 @@ def create_runtime(
                 if usage_after.active_assignments == 1 and usage_after.burn_rate_cu_h > 0.01:
                     rate_cu_h = round(usage_after.burn_rate_cu_h, 4)
                     rate_source = "usage_single"
-                elif usage_after.burn_rate_cu_h > usage_before.burn_rate_cu_h + 0.01:
+                elif (
+                    usage_after.active_assignments == usage_before.active_assignments + 1
+                    and usage_after.burn_rate_cu_h > usage_before.burn_rate_cu_h + 0.01
+                ):
                     rate_cu_h = round(usage_after.burn_rate_cu_h - usage_before.burn_rate_cu_h, 4)
                     rate_source = "usage_delta"
         except BaseException:
@@ -4431,7 +4443,8 @@ def pull_stream(
                 "            if m.issym() or m.islnk() or m.isdev() or m.isfifo():\n"
                 "                print('WF_ERR=unsafe_member_type')\n"
                 "                sys.exit(5)\n"
-                "            top = m.name.lstrip('./').split('/', 1)[0]\n"
+                "            norm_m = m.name[2:] if m.name.startswith('./') else m.name\n"
+                "            top = norm_m.split('/', 1)[0]\n"
                 "            if top != base_name:\n"
                 "                print('WF_ERR=unexpected_top_member')\n"
                 "                sys.exit(5)\n"

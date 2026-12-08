@@ -17,3 +17,21 @@ def _ignore_machine_local_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -
     # Tests may themselves run under Claude Code, which exports its pid and session id.
     monkeypatch.delenv("CLAUDE_PID", raising=False)
     monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+    # Isolate tests from any real ~/.config/colab-cli sessions.json or operator Colab env vars.
+    monkeypatch.setenv("ZTC_WF_COLAB_CLI_CONFIG", str(tmp_path / "_no_colab_sessions.json"))
+    for _k in (
+        "ZTC_WF_COLAB_CLI",
+        "ZTC_WF_COLAB_PYTHON",
+        "ZTC_WF_COLAB_AUTH",
+        "ZTC_WF_COLAB_QUOTA_PROJECT",
+        "ZTC_WF_COLAB_DAILY_CU",
+        "ZTC_WF_COLAB_MAX_RUNTIMES",
+        "ZTC_WF_COLAB_ALLOWED",
+        "ZTC_WF_COLAB_IDLE_MIN",
+        "ZTC_WF_COLAB_POLL_SEC",
+        "ZTC_WF_COLAB_ALLOW_LOOPBACK",
+        "ZTC_WF_JOB_ID",
+        "ZTC_WF_JOB_DIR",
+        "ZTC_WF_STATE_DIR",
+    ):
+        monkeypatch.delenv(_k, raising=False)

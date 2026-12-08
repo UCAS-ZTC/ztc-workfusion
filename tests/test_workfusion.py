@@ -45,6 +45,7 @@ def _config(tmp_path: Path, **overrides) -> WorkfusionConfig:
         max_return_bytes=4096,
         verify_remote=False,  # never ssh to the real servers from tests
         agy_mcp_config=tmp_path / "mcp_config.json",  # never read the real agy registry from tests
+        colab_poll_seconds=0,  # never poll real colab in unrelated unit tests
     )
     defaults.update(overrides)
     return WorkfusionConfig(**defaults)
