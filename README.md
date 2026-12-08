@@ -96,6 +96,7 @@ ztc-workfusion 是一个本地 stdio MCP 服务器。Claude Code（协调人）�
 | 失败可销项与版本守卫 | 失败任务可用 `ztc-wf resolve` 销项，或由同一 `session_key` 后续成功轮次自动替代；记录 `agy_version` 并在版本偏离上次核对通过版本时告警 |
 | 写范围租约 | `wf_submit_task` 可声明 `write_scope`（本地路径或 `<host>:/abs/path`，支持目录前缀和 `*`/`?`/`**` 通配符）；提交时跨工作区检查活动任务重叠并默认拒绝（`allow_scope_overlap=true` 可覆盖）；结束时核对越界改动与写命令 |
 | 零 token GPU / 队列状态 | 后台轮询默认 SSH 主机的 `nvidia-smi` 与 `gq` 计数（`ZTC_WF_GPU_POLL_SEC`，默认 60 秒，跨进程文件锁 + 新鲜度检查确保每周期至多探测一次），原子写入 `<state_dir>/gpu_status.json`（含 `idle_since` 续传）；提供 `ztc-wf gpu` |
+| Google Colab 补充 GPU（可选，v1.1.0） | 封装官方 `google-colab-cli`（`ZTC_WF_COLAB_CLI`，默认从 PATH 解析 `colab`，Windows 排除 CWD 并拒绝 `.bat`/`.cmd` 等脚本垫片），通过 Python shim 禁用 `history/<name>.jsonl` 与 `colab.log` 落盘。仅当 `wf_submit_task(..., colab=True)`（默认 `False`）时向任务书注入规范；运行时统一命名 `wf-<任务短 id>-<n>`，登记到 `<job_dir>/colab_runtimes.json` 与全局 `<state_dir>/colab/runtimes.json`（加锁，另在 `sessions.json` 同目录维护跨 `state_dir` 的 `wf_claims.json` 防止多实例误杀）。支持单任务 `colab_budget_cu`（默认 20 CU）、全局 UTC 日预算 `ZTC_WF_COLAB_DAILY_CU`（默认 100）、并发上限 `ZTC_WF_COLAB_MAX_RUNTIMES`（默认 2）、白名单加速器 `ZTC_WF_COLAB_ALLOWED`（默认 `T4,L4,G4,A100,H100`）；终态/取消/崩溃自动回收、空闲超时回收（`ZTC_WF_COLAB_IDLE_MIN`，默认 20 分钟，`PARKED` 任务豁免空闲回收但仍受预算上限保护）、孤儿对账（仅回收 `wf-` 前缀且未被其他 `state_dir` 声明的会话，**绝不触碰**用户手工打开的非 `wf-` 或未追踪 `[?]` 运行时）；支持 `PARKED` 的 `colab` 只读轮询条件（含 3 态失败早醒与日志尾动态围栏）、零 PC 磁盘内存流式 `push`/`pull`（双端 SHA-256 校验、`pull` 强制校验 `write_scope`）与零 token `<state_dir>/colab_status.json` 轮询 |
 | 核对标记分级与统计 | 每条核对标记带 `code` 与 `severity`（`blocking` / `info`，`flags` 阻塞项在前）；自动识别 `mv` / `git mv` / `rename` / `rsync --remove-source-files` / `tar --remove-files` / Python 移动或回执说明的归档/删除路径并降级为 `info`；`ztc-wf flag-fp` / `flag-stats` 追踪误报率 |
 | 紧凑摘要（Digest） | `wf_digest` / `ztc-wf digest` 列出本对话（或全部）尚未读过的已结束任务与当前活动任务，按对话在 `<state_dir>/digest_seen.json` 去重并按 `max_bytes` 公平截断 |
 | 结构化回执 | 用 JSON Schema 强制回执格式：改了哪些文件（带 md5）、启动了哪些作业、做了哪些检查、数字和出处、需要协调人决定的事项 |
@@ -130,6 +131,7 @@ Claude Code ──MCP stdio──> ztc-workfusion server（无状态，只读写
 | `full_result.json` | 完整结果：`verification`、`report`、启动命令、用量、`resumes`、`last_stall`、`supervisor_log`、`agy_version` 等 |
 | `supervisor.json` | 协调人或无人值守兜底写入的监督决策队列（`wait` / `set_stall` / `nudge` / `unpark` / `cancel`，每条带唯一递增 `id`，严格只执行一次） |
 | `park_state.json` / `park_resume_<n>.md` | `PARKED` 崩溃恢复快照（重新启动 `agy` 前先删除，保证至多一次续接）；每次驻留唤醒生成的续接说明文件（含各条件观测结果与 `resume_prompt`，避免把模型文本放进命令行参数） |
+| `colab_runtimes.json` | 仅当任务使用 Google Colab 时生成：本任务名下 `wf-<短 id>-<n>` 运行时的只读镜像（权威注册表在 `<state_dir>/colab/runtimes.json`） |
 | `resolution.json` | 失败任务被人工销项或被同会话后续成功轮次自动替代时写入 |
 | `flag_verdicts.json` | 协调人通过 `ztc-wf flag-fp` 记录的核对标记误报判定（按标记 `code` 索引） |
 | `artifacts/` | Gemini 放长材料、审核文件、临时脚本的地方 |
@@ -155,6 +157,7 @@ Claude Code ──MCP stdio──> ztc-workfusion server（无状态，只读写
 | `tool_version` | 执行本任务的 detached runner 自身包版本（`ztc_workfusion.__version__`，runner 启动时写入；提交它的 MCP 服务版本 `server_version` 记录在 `spec.json` 中）。两者均同步写入 `full_result.json`，并在 `wf_poll_task` / `wf_list_jobs`（JSON 字段）与 `wf_digest`（紧凑 `srv=<ver>/tool=<ver>`）中展示；历史无此字段的任务自动省略 |
 | `claude_session` | 提交本任务的 Claude Code 对话信息 `{"session_id", "title", "pid", "detected_at"}`（未检测到时为 `null`）。提交时沿父进程链读取 `<config_dir>/sessions/<pid>.json` 与对话记录标题（优先取最后一条 `custom-title`，其次最后一条 `ai-title`，否则首条用户消息前 40 个字符），并同步写入 `spec.json` 与 `<state_dir>/jobs/<job_id>.json`；runner 运行期间最多每 5 分钟及任务结束时刷新一次 `title`（按文件路径、大小、修改时间缓存）。`wf_list_jobs`、`wf_poll_task`、`wait` 输出和 `status.json` 均会暴露该字段 |
 | `write_scope` | 可选写范围租约列表（本地路径或 `<host>:/abs/path`，只读任务为 `[]`，未声明的写任务省略）。同步写入 `spec.json`、`<state_dir>/jobs/<job_id>.json`、`full_result.json`，并在 `wf_poll_task` / `wf_list_jobs` 返回 |
+| `colab_cu_spent` | 仅 `colab=True` 任务在查询/终态时返回：本任务累计估算消耗的计算单元（CU，按实时费率 × 时长并在跨 UTC 午夜时分段累计；`colab=False` 任务完全省略以保持与 v1.0.2 向后兼容） |
 | `active_tool` / `waiting_for` | 正在执行的工具调用 / 正在等待的东西（会话锁、并发槽、结果核对） |
 | `tool_calls` / `tool_errors` | 工具调用次数 / 失败次数 |
 | `tokens` | 累计 token 数，取 agy 每个回复步骤 `usage` 中输入、输出和缓存读取之和 |
@@ -163,6 +166,7 @@ Claude Code ──MCP stdio──> ztc-workfusion server（无状态，只读写
 
 状态目录 `<ZTC_WF_STATE_DIR>` 下还会维护以下可选全局文件（不消耗任何模型额度）：
 - `gpu_status.json`：后台轮询器或 `ztc-wf gpu` 原子写入的默认主机 GPU 与 `gq` 队列状态 `{host, probed_at, ok, error, gpus:[{index, util, mem_used, mem_total, idle_since}], gq:{running, pending, ready, blocked, held}, idle_count}`。当且仅当 `util < 10%` 且 `mem_used < 1024 MiB` 时计为空闲，`idle_since` 在连续空闲期间沿用上一次记录的时间戳；多进程共用 `<state_dir>/locks/gpu_status.lock` 与新鲜度检查，每个轮询周期至多探测主机一次。
+- `colab_status.json` 与 `colab/`（可选，v1.1.0+）：当已安装 `google-colab-cli`（或存在历史注册表）且 `ZTC_WF_COLAB_POLL_SEC > 0` 时，MCP 后台轮询器（与 `ztc-wf colab status --refresh`）每 ~2 分钟加锁原子写入 `<state_dir>/colab_status.json`：`{balance_cu, burn_rate_cu_h, active: [{name, accelerator, job_id, since, idle_min}], daily_spent_cu, probed_at, ok, error}`（日消耗 ≥ 80% 时附加 `warnings`，零 token；不触碰非 `wf-` 运行时）。`<state_dir>/colab/runtimes.json` 保存权威租约、花费与已关闭任务墓碑；`<state_dir>/colab/policy.json` 冻结提交时的策略上限，防止 worker 通过环境变量抬高配额。另在 `colab-cli` `sessions.json` 同目录维护 `wf_claims.json`，防止共享同一 Google 账号的多个 `ZTC_WF_STATE_DIR` 实例互相回收对方的活动 `wf-` 运行时。**注意**：请将 `wf-` 会话名前缀预留给 ztc-workfusion，手工在浏览器/CLI 打开的会话请勿以 `wf-` 开头；升级到 v1.1.0 时建议在无存活 runner 时切换并重连 `/mcp`。
 - `digest_seen.json`：`wf_digest` / `ztc-wf digest` 记录的已读终态任务 ID，按 Claude `session_id` 分桶（`scope="all"` 使用 `_all`）。
 - `workstreams/<session_key slug>.md` 与 `.json`：按 `session_key` 独立加锁（`<state_dir>/locks/workstream_<slug>.lock`）原子维护的工作流摘要文件，无 `session_key` 的任务不生成。工作区侧另在 `<workspace>/.workfusion/notes_inbox.md` 维护去重的项目笔记收件箱（锁文件 `notes_inbox.lock`）。
 - `servers/<pid>.json`：每个运行中的 MCP 服务在其 lifespan 启动时原子写入的心跳文件（供外部状态面板只读判断各对话实际加载的 `ztc-workfusion` 版本，以及升级后是否需要 `/mcp` 重连；所有读写与清理失败均被隔离，绝不影响服务运行）：
@@ -316,7 +320,7 @@ wf_submit_task({
 
 | 工具 | 作用 |
 |---|---|
-| `wf_submit_task` | 提交任务，立即返回 `job_id` 和 `wait_command`（无墙钟超时，受停滞告警协议与 4+1 并发槽上限保护）。参数如下：<br>• `task_title`、`task_spec`：任务标题和任务书；<br>• `workspace_dir`：工作目录，默认取 `ZTC_WF_DEFAULT_WORKSPACE`；<br>• `model`：`gemini-4-neon-xhigh`（非琐碎工程任务）或 `gemini-4-neon-high`（默认，小型机械修改）；<br>• `session_key`：工作流名，用来续接对话；<br>• `read_only`：只读任务（`write_scope` 固定为 `[]`）；<br>• `ssh_hosts`：省略（`None`）时使用 `ZTC_WF_DEFAULT_SSH_HOSTS`；传 `[]` 表示纯本地任务（禁止 SSH）；其余主机须在 `ZTC_WF_ALLOWED_SSH_HOSTS` 内；<br>• `fuse_review`：`auto`（默认）、`required` 或 `off`；<br>• `fuse_review_focus`：审核重点；<br>• `write_scope`：可选写范围租约列表（本地路径或 `<host>:/abs/path`，目录覆盖其下所有路径，支持 `*` / `?` / `**` 通配符；本地 Windows 路径按大小写不敏感与 `/` 归一化）。若与任意工作区中 `QUEUED` / `RUNNING` 任务的 `write_scope` 重叠则默认拒绝并列出冲突任务 ID、标题与重叠项；非只读任务未声明时会在 `warnings` 中提示；<br>• `allow_scope_overlap`：默认 `false`，设为 `true` 可显式覆盖写范围重叠拒绝；<br>• `stall_minutes`：可选单任务停滞告警阈值（分钟），省略时取 `ZTC_WF_STALL_MIN`（默认 **30**），自动截断到 **3–720**（发生截断时在 `warnings` 中提示），写入 `spec.json` / `status.json` 并在 `wf_poll_task` / `wf_list_jobs` / `wf_digest` 返回；MCP 活动调用宽限（`timeoutSeconds + 120` 秒）仍叠加在其上；<br>• `park_policy`：`"auto"`（默认，允许代理用 `outcome="parked"` 释放并发槽等待远程作业并自动续接）或 `"off"`（从任务书中移除驻留说明并拒绝驻留请求）；<br>• `replace_parked`：默认 `false`；当同一 `session_key` 上已有 `PARKED` 任务时默认拒绝提交并给出任务 ID，设为 `true` 会先取消该驻留任务再提交新轮次；<br>• `brief_template`：可选任务书模板名（内置 `experiment` / `readout` / `code_change` / `survey`，或 `<workspace>/.workfusion/briefs/<name>.md` 覆盖/自定义，同名以工作区为准）；将 `task_spec` 原样字面插入唯一 `{{TASK}}` 槽位，未知模板或缺少/重复 `{{TASK}}` 时直接报错；省略时行为不变；<br>• `priority`：`"normal"`（默认，使用普通槽位 `0..cap-1`）或 `"high"`（优先探测额外预留槽位 `cap..cap+reserved-1`，其次使用普通槽位 `0..cap-1`）；驻留唤醒重新抢槽沿用原优先级；<br>• `park_resume_model`：可选驻留唤醒续接轮次使用的模型（须在允许模型列表内，省略时沿用 `model`）；逐次记录到 `park_resume_models`，若 `agy` 不支持续接切模型则自动检测并回退 `model` |
+| `wf_submit_task` | 提交任务，立即返回 `job_id` 和 `wait_command`（无墙钟超时，受停滞告警协议与 4+1 并发槽上限保护）。参数如下：<br>• `task_title`、`task_spec`：任务标题和任务书；<br>• `workspace_dir`：工作目录，默认取 `ZTC_WF_DEFAULT_WORKSPACE`；<br>• `model`：`gemini-4-neon-xhigh`（非琐碎工程任务）或 `gemini-4-neon-high`（默认，小型机械修改）；<br>• `session_key`：工作流名，用来续接对话；<br>• `read_only`：只读任务（`write_scope` 固定为 `[]`）；<br>• `ssh_hosts`：省略（`None`）时使用 `ZTC_WF_DEFAULT_SSH_HOSTS`；传 `[]` 表示纯本地任务（禁止 SSH）；其余主机须在 `ZTC_WF_ALLOWED_SSH_HOSTS` 内；<br>• `fuse_review`：`auto`（默认）、`required` 或 `off`；<br>• `fuse_review_focus`：审核重点；<br>• `write_scope`：可选写范围租约列表（本地路径或 `<host>:/abs/path`，目录覆盖其下所有路径，支持 `*` / `?` / `**` 通配符；本地 Windows 路径按大小写不敏感与 `/` 归一化）。若与任意工作区中 `QUEUED` / `RUNNING` 任务的 `write_scope` 重叠则默认拒绝并列出冲突任务 ID、标题与重叠项；非只读任务未声明时会在 `warnings` 中提示；<br>• `allow_scope_overlap`：默认 `false`，设为 `true` 可显式覆盖写范围重叠拒绝；<br>• `stall_minutes`：可选单任务停滞告警阈值（分钟），省略时取 `ZTC_WF_STALL_MIN`（默认 **30**），自动截断到 **3–720**（发生截断时在 `warnings` 中提示），写入 `spec.json` / `status.json` 并在 `wf_poll_task` / `wf_list_jobs` / `wf_digest` 返回；MCP 活动调用宽限（`timeoutSeconds + 120` 秒）仍叠加在其上；<br>• `park_policy`：`"auto"`（默认，允许代理用 `outcome="parked"` 释放并发槽等待远程作业并自动续接）或 `"off"`（从任务书中移除驻留说明并拒绝驻留请求）；<br>• `replace_parked`：默认 `false`；当同一 `session_key` 上已有 `PARKED` 任务时默认拒绝提交并给出任务 ID，设为 `true` 会先取消该驻留任务再提交新轮次；<br>• `brief_template`：可选任务书模板名（内置 `experiment` / `readout` / `code_change` / `survey`，或 `<workspace>/.workfusion/briefs/<name>.md` 覆盖/自定义，同名以工作区为准）；将 `task_spec` 原样字面插入唯一 `{{TASK}}` 槽位，未知模板或缺少/重复 `{{TASK}}` 时直接报错；省略时行为不变；<br>• `priority`：`"normal"`（默认，使用普通槽位 `0..cap-1`）或 `"high"`（优先探测额外预留槽位 `cap..cap+reserved-1`，其次使用普通槽位 `0..cap-1`）；驻留唤醒重新抢槽沿用原优先级；<br>• `park_resume_model`：可选驻留唤醒续接轮次使用的模型（须在允许模型列表内，省略时沿用 `model`）；逐次记录到 `park_resume_models`，若 `agy` 不支持续接切模型则自动检测并回退 `model`；<br>• `colab`：默认 `false`；设为 `true` 时允许该任务通过 `ztc-wf colab ...` 使用 Google Colab 补充 GPU（并在任务书中附带 Colab 操作与 `nohup` 后台运行说明；`false` 时 `spec.json`、`status.json`、`prompt.md` 与 v1.0.2 完全一致）；<br>• `colab_budget_cu`：默认 `20`（CU），仅在 `colab=true` 时生效的单任务计算单元上限（超过上限或剩余不足以覆盖 5 分钟最低准入窗口时拒绝 `new`，运行/驻留中超限时由回收器自动停止运行时） |
 | `wf_supervise_task` | 对活动任务下发监督决策（写入 `supervisor.json`，严格执行一次）：`action` 为 `wait`（确认并继续等待 `minutes` 分钟，默认 30，到期仍无进展发新 id 告警）、`set_stall`（**无需存在未处理告警**，排队/运行/`PARKED` 随时可调，将本任务后续停滞阈值改为 `minutes` 分钟，截断到 3–720，记录 `runner.log` 及 `status.json` 的 `stall_minutes` / `stall_minutes_changed_at`；若当前告警处于 `open` 且新阈值尚未超出，则自动确认/关闭告警）、`nudge`（终止本地 `agy` 进程树并续接同一对话，可附 `message` 注入续接提示词；`PARKED` 下拒绝）、`unpark`（立即唤醒 `PARKED` 任务并注明条件尚未满足，可附 `message`/`note`；若驻留 runner 已退出会自动拉起恢复）或 `cancel`（取消任务）。终态任务会明确拒绝 |
 | `wf_poll_task` | 查看状态或最终结果（默认立即返回，最多等 600 秒；含 `claude_session`、`server_version` / `tool_version`（如有）、`write_scope`（如有）、`stall_minutes` / `stall_minutes_changed_at`（如有），运行中含 `stall_alert` / `supervisor_log`，终态若已销项则附带 `resolution`）。一般用不到，优先用后台 `wait_command` |
 | `wf_cancel_task` | 取消任务：结束本地的 agy / PowerShell / ssh 进程树。**agent 已经在服务器上启动的作业不会停**，结果里的 `launch_commands` 会列出它们 |
@@ -348,7 +352,23 @@ python -m ztc_workfusion.cli notes      [--workspace DIR] [--accept ID... --to F
 python -m ztc_workfusion.cli workstreams [KEY] [--since-days 7] [--max-bytes 4000] [--rebuild] [--json]
 python -m ztc_workfusion.cli origins    [--backfill] [--state-dir DIR]     # 列出/回填各任务对应的 Claude 对话
 python -m ztc_workfusion.cli servers    [--all] [--json] [--state-dir DIR] # 列出存活 MCP 服务、版本、陈旧状态与重连提示
+python -m ztc_workfusion.cli colab      new|exec|upload|download|stop|list|usage|push|pull|status|reap ...  # 管理本任务名下 Colab 运行时与零 PC 磁盘流式传输
 ```
+`colab` 子命令常用形式（`--json` 放在子命令之后；退出码 `0` 成功 / `1` 运行时或网络错误 / `2` 策略、预算、归属或 `write_scope` 拒绝）：
+```bash
+ztc-wf colab new      --gpu T4 [--high-mem] [--job-id ID] [--json]
+ztc-wf colab exec     -s wf-<short>-1 (-c CODE | -f script.py) [--timeout 60] [--wall-timeout 120] [--env K=V] [--json]
+ztc-wf colab upload   -s wf-<short>-1 <local_file> /content/<dst> [--json]
+ztc-wf colab download -s wf-<short>-1 /content/<src> <local_file> [--max-mb 50] [--json]   # worker 模式下目标须在 job_dir 内
+ztc-wf colab push     --host gpu-box --src /path/on/server -s wf-<short>-1 --dst /content/in [--timeout 600] [--json]
+ztc-wf colab pull     -s wf-<short>-1 --src /content/out --host gpu-box --dst /path/in/write_scope [--overwrite] [--timeout 600] [--json]
+ztc-wf colab stop     -s wf-<short>-1 [--job-id ID] [--json]
+ztc-wf colab list     [--all] [--no-live] [--job-id ID] [--json]
+ztc-wf colab usage    [--job-id ID] [--json]
+ztc-wf colab status   [--refresh] [--json]
+ztc-wf colab reap     [--job-id ID] [--json]
+```
+> **零 PC 磁盘流式传输与安全边界（`push` / `pull`）**：`push` 通过 `ssh -o BatchMode=yes <host> tar -cf - ...` 直接经 PC **内存**（默认 4 MiB 分块，遇 HTTP 413 自动减半）以 Jupyter Contents API 分块 `PUT`（`chunk=1..N,-1`）写入 Colab `/tmp`（或自动回退 `/content`），在临时目录安全解压并原子替换目标后校验双端 tar 与目录清单 SHA-256（同时拒绝推送 `.ssh`、`.aws`、`.gnupg`、`/etc/shadow`、`.env*`、`*.pem`/`*.key` 等凭证路径）。`pull` 通过纯内存 64 KiB 流读取 Colab `/files/`（不可用时自动回退分片 `contents_split`）直写服务器临时暂存文件，校验 `write_scope`（含 `os.path.realpath` 规范化防父目录符号链接逃逸与通配符逐成员校验）、禁止在未传 `--overwrite` 时覆盖已有目标（覆盖时先将旧目标改名备份、校验清单通过后再删备份，失败自动回滚）。**说明**：数据从不写入 PC 普通文件或临时目录，但操作系统虚拟内存分页（pagefile）属于内核行为，无法由用户态 Python 保证禁用；同时因 Windows 上 worker 与 `colab.exe` 位于同一操作系统用户（`~/.local/bin` 下含 `uv.exe` 等工具不能从 PATH 移除），worker 限制依赖冻结 `policy.json`、剥离 `ZTC_WF_COLAB_*` 环境变量、Toolhelp32 进程祖先链（及存活 `ZTC_WF_JOB_DIR` 回退）绑定与非 `wf-` 运行时可见性告警，属于防误用/防越权护栏而非 OS 沙箱。
 安装后也可以用 `ztc-wf` 代替 `python -m ztc_workfusion.cli`。`servers` 读取 `<state_dir>/servers/<pid>.json` 与磁盘包版本（优先 `<state_dir>/../src/ztc_workfusion/__init__.py`，否则当前代码同级 `__init__.py`），默认仅列存活服务（`PID`、`VERSION`、`STARTED`、`STALE` `yes`/`no`、`CLAUDE SESSION`），对版本低于磁盘版本的存活服务给出 `reconnect /mcp in that conversation` 提示；`--all` 一并显示尚未清理的已退出文件，`--json` 输出结构化 JSON。`wait` 的退出码：`0` 表示任务已结束；`2` 表示没有这个任务；`3` 表示等待超时（任务仍在活动）；`4` 表示出现 `id > --seen-alert` 的未处理停滞告警（`event: "stall_alert"`，任务**仍在运行**，输出含 `alert` 诊断、`decide_with` 决策命令和带 `--seen-alert <id>` 的 `then_wait` 命令）；`5` 表示任务处于 `PARKED` 状态（**仅**在显式传入 `--return-on-park` 时返回，打印紧凑驻留摘要与 `unpark` / `cancel` / `then_wait` 命令；默认会继续等待，且在 `PARKED` 轮询期间自动暂停扣减 `--timeout-min` 预算，避免长驻留提前超时）。`recover` 扫描 `runner.lock` 已空闲的 `PARKED` 任务并重新拉起 runner 继续轮询（不会重跑已完成轮次；同一任务在 MCP 启动时也会自动执行，并带防抖与最多 5 次连续崩溃保护）。`supervise` 对终态任务（或排队中执行 `nudge`、`PARKED` 执行 `wait`/`nudge`、非 `PARKED` 执行 `unpark`）会拒绝并返回退出码 `2`。`resolve` 仅允许用于失败的终态任务（非 `SUCCESS` 终态，或 `SUCCESS` 但 `report.outcome` 为 `failed` / `blocked`），成功返回 0，否则输出原因并返回 2。`flag-fp` 对未知任务或未知 `code` 返回退出码 `2`；重复标记同一 `(job_id, code)` 会幂等更新备注。`flag-stats` 同时兼容没有 `flag_details` 的历史任务（按旧版文案规则推断 `code`）。`gpu` 在探测成功时返回 `0`、SSH/`nvidia-smi` 失败时返回 `1`（仍写入 `ok:false`）、未配置或越权主机返回 `2`。`digest` 在未检测到 Claude 对话时自动回退到 `_all` 并注明原因。`origins` 逐行打印 `<job_id> -> <session_id> | <title>`（无记录时显示 `(none)`，绝不输出对话正文）；加上 `--backfill` 会逐行流式扫描 `<config_dir>/projects/*/*.jsonl`，为缺少 `claude_session` 的历史任务补写来源（优先选 `job_id` 最早与单词 `QUEUED` 同行出现的对话记录，否则选最早提及该 `job_id` 的时间戳对应的对话记录）。
 
 ## 结果和回执
@@ -412,7 +432,7 @@ python -m ztc_workfusion.cli servers    [--all] [--json] [--state-dir DIR] # 列
 | 字段 | 内容 |
 |---|---|
 | `outcome` | success / partial / blocked / failed / parked（`parked` 仅在 `park_policy="auto"` 且提供合法 `park` 时进入驻留） |
-| `park` | 可选（仅 `outcome="parked"` 时生效）：`{wait_for: [{host, gq_ids} \| {host, path_exists}], resume_prompt, max_hours?, poll_seconds?}` |
+| `park` | 可选（仅 `outcome="parked"` 时生效）：`{wait_for: [{host, gq_ids} \| {host, path_exists} \| {colab: {session, path_exists?, process_gone?, log?, grace_after_path_min?}}], resume_prompt, max_hours?, poll_seconds?}`（`colab` 条件仅限 `colab=true` 且 `session` 归属本任务，允许 `ssh_hosts=[]`；进程异常退出且缺少哨兵文件时连续 2 次确认即以 `colab_failed` 提前唤醒，并附带动态反引号围栏包裹的脱敏日志尾部；驻留截止时间受剩余 `colab_budget_cu` 自动封顶） |
 | `summary` | 不超过 300 字符的摘要 |
 | `changes` | 每个改过的文件：主机、路径、改了什么；`md5` 为**可选**（核对会自动计算并记录实际 md5，不要手抄，省略或从命令输出原样粘贴） |
 | `server_jobs` | 启动的每个作业：id、类型、状态、日志路径 |
@@ -574,6 +594,14 @@ python -m ztc_workfusion.cli servers    [--all] [--json] [--state-dir DIR] # 列
 | `ZTC_WF_AGY_MCP_CONFIG` | `~/.gemini/config/mcp_config.json` | agy 的 MCP 注册文件（健康检查从这里读审核超时） |
 | `ZTC_WF_GQ_ROOT` | 空（关闭） | 服务器上 gq 队列的根目录（例如 `<GQ_ROOT>`）；未设置或设为 `off` / `none` / `-` 时关闭队列核对与 GPU 探测中的 gq 计数 |
 | `ZTC_WF_GPU_POLL_SEC` | 60 | MCP 后台轮询默认 SSH 主机 GPU 与 `gq` 状态的间隔（秒，0–86400；`0` 关闭；未配置默认主机时自动关闭） |
+| `ZTC_WF_COLAB_CLI` | PATH 中的 `colab`（Windows 排除 CWD 并拒绝 `.bat`/`.cmd`） | `google-colab-cli` 可执行文件路径（也可配合 `ZTC_WF_COLAB_PYTHON` 指定其 venv Python 以启用无历史/无日志落盘 shim） |
+| `ZTC_WF_COLAB_DAILY_CU` | 100 | 全局 UTC 每日 Colab 计算单元上限（取估算累计与当日余额净降幅两者较大值；注意手工浏览器消耗也会计入余额降幅并在达 80% 时写入 `colab_status.json` 的 `warnings`） |
+| `ZTC_WF_COLAB_MAX_RUNTIMES` | 2 | 全局最大并发 `wf-` Colab 运行时数（上限 20） |
+| `ZTC_WF_COLAB_ALLOWED` | `T4,L4,G4,A100,H100` | 允许申请的加速器白名单（逗号分隔；建议按需收窄如 `T4,L4` 控制开销；也支持 `CPU`、`V2-8`、`V5E-1`、`V6E-1`） |
+| `ZTC_WF_COLAB_IDLE_MIN` | 20 | `RUNNING` 任务无活动且无运行中进程/在途传输租约时的空闲回收分钟数（`0` 关闭；`PARKED` 任务豁免空闲回收） |
+| `ZTC_WF_COLAB_POLL_SEC` | 120 | MCP 后台对账回收与刷新 `colab_status.json` 的间隔秒数（`0` 关闭；遇认证失效指数退避至 30 分钟） |
+| `ZTC_WF_COLAB_CLI_CONFIG` / `ZTC_WF_COLAB_AUTH` | `~/.config/colab-cli/sessions.json` / 自动 | 透传给 `colab --config` / `--auth` 的可选路径与认证模式 |
+| `ZTC_WF_COLAB_QUOTA_PROJECT` | 空 | 可选 Google 公共 API 配额项目 ID（如 `my-quota-project`，切勿提交真实值，建议写在 `local.env`）；`repr()` 隐藏、`wf_health_check` 仅暴露布尔值 `colab_quota_project_set`，用于 `colab_public_api_headers()`（`x-goog-user-project`）及诊断输出自动脱敏 |
 | `ZTC_WF_VERIFY_REMOTE` | 1 | 核对时是否 ssh 到服务器（md5、队列、日志） |
 | `ZTC_WF_RULES_FILE` | 空（自动查找 `<workspace>/.workfusion/rules.json`） | 可选的研究护栏 JSON 文件路径（不入库；设 `off`/`none`/`-` 可关闭） |
 | `ZTC_WF_LOCAL_ENV` | `<repo>/local.env` | 本机配置文件路径（不入库；文件里的值只在环境变量未设置时生效；设 `off`/`none`/`-` 可关闭） |
@@ -641,6 +669,7 @@ python -m ztc_workfusion.cli servers    [--all] [--json] [--state-dir DIR] # 列
 - agy 会截短事件流里很长的命令行，所以越权检查只能看到长命令的开头。它写好并运行过的脚本会读全文检查。
 - `read_only` 不是沙箱。
 - 目前只支持 Windows 宿主（Job 对象、PowerShell）。
+- **`agy.exe` (`cli-1.5.26`) 本地代理不转发 WebSocket**：实测 `agy.exe` 为 `run_command` 子进程注入的临时本地 HTTPS 代理会放行普通 HTTPS（`colab new` / `sessions` / `usage` / `stop`、Jupyter REST `POST /api/kernels`、分块 `PUT /api/contents/` 与 `GET /files/`），但会对 `wss://` WebSocket 升级返回 `HTTP 403 Forbidden: WebSocket upgrades are not allowed.`。因此 `google-colab-cli` 的 `colab exec` / `colab ssh` 在 `agy.exe` 外部（协调人 shell、detached `runner.py` 与 MCP `server.py` 后台轮询）可正常工作，但在 `agy.exe` 的子命令终端内会报 403（shim 会原样打印脱敏后的 `[wf-ws-error]` 诊断，绝不绕过代理）。
 - 还没有实测过的场景：持续数小时的多轮训练工作流、在原地修改已有项目代码并同步到服务器、开发板上的任务。建议先用 `fuse_review="required"` 跑这类任务，并抽查结果。
 
 ## 目录结构
@@ -657,6 +686,7 @@ src/ztc_workfusion/
   workstreams.py   零 token 每工作流 `.md`/`.json` 摘要生成、独立锁原子更新、裁剪查看与全量 `--rebuild`
   scope.py         写范围租约解析、路径归一化、通配符/前缀重叠判定与包含校验
   gpu_status.py    零 token 远程 GPU / gq 探测、idle_since 续传与跨进程加锁轮询
+  colab.py         可选 Google Colab GPU 后端：CLI 封装与无日志 shim、纯 stdlib Jupyter HTTPS 客户端、租约/预算/跨实例声明、终态/空闲/孤儿回收、`colab_status.json` 轮询、零 PC 磁盘流式 `push`/`pull` 与 `PARKED` 只读探测
   digest.py        按对话去重的紧凑任务摘要与公平字节截断
   diagnostics.py   零 token 停滞诊断：Job 进程 CPU/IO 增量采样、agy_cli.log 尾部、ssh/scp 远程命令解析
   claude_origin.py 识别提交任务的 Claude Code 对话（父进程链 sessions/<pid>.json、大文件尾部流式读标题、历史回填）
@@ -665,7 +695,7 @@ src/ztc_workfusion/
   number_source.py 结构化数字源只读回读（json_key / jsonl / 单行 AST 校验正则 / csv，隔离 python3 -I -S 与 nonce 流式输出）
   guardrails.py    可选研究护栏（test_set / no_bulk_pull / append_only）与引号感知命令解析
   jobstore.py / session_store.py / fsutil.py / process_utils.py / models.py / config.py
-  cli.py           wait / supervise / recover / status / list / cancel / resolve / audit / flag-fp / flag-stats / gpu / digest / notes / workstreams / origins / servers 命令行
+  cli.py           wait / supervise / recover / status / list / cancel / resolve / audit / flag-fp / flag-stats / gpu / digest / notes / workstreams / origins / servers / colab 命令行
 schemas/cv_report_schema.json   回执 JSON Schema
 config/agy_worker_settings.json agy 无头设置（always-proceed 等）
 config/rules.example.json       研究护栏配置示例（占位符）
