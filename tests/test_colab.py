@@ -248,6 +248,10 @@ def test_jupyter_http_blocks_redirects_and_disallowed_hosts(tmp_path: Path) -> N
         colab.validate_runtime_url("https://abc-123.prod.colab.googleusercontent.com/", allow_loopback=False)
         == "https://abc-123.prod.colab.googleusercontent.com"
     )
+    assert (
+        colab.validate_runtime_url("https://8080-gpu-t4-s-demo.us-west1.prod.r.colab.dev/", allow_loopback=False)
+        == "https://8080-gpu-t4-s-demo.us-west1.prod.r.colab.dev"
+    )
 
     with FakeJupyterServer(tmp_path / "vm", expected_token="FAKE-PROXY-TOKEN-1") as srv:
         srv.redirect_location = "https://evil.example.com/steal"

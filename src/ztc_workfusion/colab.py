@@ -146,6 +146,7 @@ _AUTH_BACKOFF_MAX_S: float = 1800.0
 _ACTIVE_RECORD_STATES = frozenset({"creating", "active", "stopping", "stop_pending", "orphan_suspect"})
 _ALLOWED_COLAB_DST_ROOTS = ("/content", "/tmp")
 _ALLOWED_PROXY_HOST_SUFFIXES = (
+    ".colab.dev",
     ".googleusercontent.com",
     ".colab.research.google.com",
     ".googleapis.com",
@@ -341,6 +342,8 @@ def sanitize_diagnostic(text: Any, *, limit: int = 240, extra_secrets: Iterable[
     s = _CTRL_STRICT_RE.sub(" ", s)
     s = " ".join(s.split())
     if len(s) > limit:
+        if "Traceback (most recent call last)" in s:
+            return "…" + s[-(max(1, limit - 1)) :]
         return s[: max(1, limit - 1)] + "…"
     return s
 
@@ -627,6 +630,21 @@ _NO_HISTORY_SHIM = (
     "_c.setup_logging = _null_log\n"
     "_cli.setup_logging = _null_log\n"
     "_au.run_background_check = lambda *a, **k: None\n"
+    "try:\n"
+    "    import websocket as _ws\n"
+    "    _orig_wsa_init = _ws.WebSocketApp.__init__\n"
+    "    def _wf_wsa_init(self, url, *a, **k):\n"
+    "        if k.get('on_error') is None:\n"
+    "            def _on_err(_app, exc):\n"
+    "                sys.stderr.write(f'[wf-ws-error] {type(exc).__name__}: {str(exc)[:240]}\\n')\n"
+    "                sys.stderr.flush()\n"
+    "            k['on_error'] = _on_err\n"
+    "        return _orig_wsa_init(self, url, *a, **k)\n"
+    "    _ws.WebSocketApp.__init__ = _wf_wsa_init\n"
+    "except Exception:\n"
+    "    pass\n"
+    "if hasattr(_cli, 'app'):\n"
+    "    _cli.app.pretty_exceptions_enable = False\n"
     "_cli.main()\n"
 )
 
@@ -1616,7 +1634,8 @@ class ColabClient:
                 timeout=timeout,
                 quota_project=self.config.colab_quota_project,
             )
-        except ColabError:
+        except ColabError as exc:
+            logger.warning("Rejected Colab runtime proxy URL for %s: %s", session_name, exc)
             return None
 
 
@@ -4025,6 +4044,20 @@ def _validate_ssh_host_for_transfer(
     raise ColabPolicyError("No allowed SSH hosts configured (set ZTC_WF_ALLOWED_SSH_HOSTS).")
 
 
+_REMOTE_PY_CANDIDATES = (
+    "python3",
+    "python3.14", "python3.13", "python3.12", "python3.11",
+    "python3.10", "python3.9", "python3.8",
+    "/usr/local/bin/python3", "/usr/bin/python3",
+    "/opt/conda/bin/python3",
+    '"$HOME"/miniconda3/bin/python3',
+    '"$HOME"/miniforge3/bin/python3',
+    '"$HOME"/mambaforge/bin/python3',
+    '"$HOME"/anaconda3/bin/python3',
+    '"$HOME"/.local/bin/python3',
+)
+
+
 def _remote_python_exec(
     host: str,
     script: str,
@@ -4034,7 +4067,14 @@ def _remote_python_exec(
     timeout: float = 120.0,
 ) -> tuple[int, str, str]:
     q_args = " ".join(_q_remote(a) for a in args)
-    remote_cmd = f"python3 - {q_args}"
+    remote_cmd = (
+        'py=""; for c in ' + " ".join(_REMOTE_PY_CANDIDATES) + '; do '
+        'p="$(command -v "$c" 2>/dev/null || true)"; '
+        'if [ -n "$p" ] && [ -f "$p" ] && [ -x "$p" ]; then py="$p"; break; fi; '
+        'done; '
+        '[ -n "$py" ] || { echo "python3 not found on remote host" >&2; exit 127; }; '
+        f'exec "$py" - {q_args}'
+    )
     cmd = ssh_builder(host, remote_cmd)
     rc, out_b, err_b, timed_out, _ = _run_subprocess(
         cmd, timeout=timeout, stdin_bytes=script.encode("utf-8")

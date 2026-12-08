@@ -551,9 +551,12 @@ def _handle_fake_ssh(root_str: str, host: str, remote_cmd: str) -> int:
     root.mkdir(parents=True, exist_ok=True)
     cmd = remote_cmd.strip()
 
-    # 1. `python3 - <args...>`
-    if cmd.startswith("python3 -"):
-        rest = cmd[len("python3 -"):].strip()
+    # 1. `python3 - <args...>` or `...; exec "$py" - <args...>`
+    if cmd.startswith("python3 -") or 'exec "$py" -' in cmd:
+        if cmd.startswith("python3 -"):
+            rest = cmd[len("python3 -"):].strip()
+        else:
+            rest = cmd.split('exec "$py" -', 1)[1].strip()
         args = shlex.split(rest) if rest else []
         # Expand "$HOME"/... if emitted by _q_remote
         args = [a.replace("$HOME", "/home/tester") for a in args]
