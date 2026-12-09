@@ -115,8 +115,15 @@ def _map_posix_to_local(root: Path, p: str) -> Path:
     return root / Path(*[part for part in rel.split("/") if part and part != "."])
 
 
-def _run_script_in_virtual_root(root: Path, script: str, args: list[str], *, env_extra: Optional[dict[str, str]] = None) -> tuple[int, str, str]:
-    """Execute a POSIX-path Python script against a local virtual root directory on Windows/POSIX."""
+def _run_script_in_virtual_root_raw(
+    root: Path,
+    script: str,
+    args: list[str],
+    *,
+    env_extra: Optional[dict[str, str]] = None,
+    stdin_bytes: Optional[bytes] = None,
+) -> tuple[int, bytes, bytes]:
+    """Execute a POSIX-path Python script against a local virtual root directory on Windows/POSIX (raw bytes I/O)."""
     root_abs = root.resolve()
     root_abs.mkdir(parents=True, exist_ok=True)
     home_local = root_abs / "home" / "tester"
@@ -201,14 +208,47 @@ def _vrealpath(p, **kw):
     return _orig_realpath(p, **kw)
 os.path.realpath = _vrealpath
 
-for _fn_name in ("exists", "isfile", "isdir", "islink", "getsize"):
+for _fn_name in ("exists", "lexists", "isfile", "isdir", "islink", "getsize"):
     _orig = getattr(os.path, _fn_name)
     setattr(os.path, _fn_name, (lambda o: (lambda p: o(_to_local(p))))(_orig))
+
+_orig_normpath = os.path.normpath
+os.path.normpath = lambda p: posixpath.normpath(p) if (isinstance(p, str) and _is_vposix(p)) else _orig_normpath(p)
+_orig_dirname = os.path.dirname
+os.path.dirname = lambda p: posixpath.dirname(p) if (isinstance(p, str) and _is_vposix(p)) else _orig_dirname(p)
+_orig_basename = os.path.basename
+os.path.basename = lambda p: posixpath.basename(p) if (isinstance(p, str) and _is_vposix(p)) else _orig_basename(p)
+_orig_isabs = os.path.isabs
+os.path.isabs = lambda p: True if (isinstance(p, str) and _is_vposix(p)) else _orig_isabs(p)
 
 _orig_lstat = os.lstat
 os.lstat = lambda p, *a, **kw: _orig_lstat(_to_local(p), *a, **kw)
 _orig_stat = os.stat
 os.stat = lambda p, *a, **kw: _orig_stat(_to_local(p), *a, **kw)
+_orig_os_open = os.open
+os.open = lambda p, flags, *a, **kw: _orig_os_open(_to_local(p), flags | getattr(os, "O_BINARY", 0), *a, **kw)
+_orig_chmod = os.chmod
+os.chmod = lambda p, mode, *a, **kw: _orig_chmod(_to_local(p), mode, *a, **kw)
+_orig_readlink = os.readlink
+def _vreadlink(p, *a, **kw):
+    res = _orig_readlink(_to_local(p), *a, **kw)
+    if isinstance(res, str):
+        clean_r = res[4:] if res.startswith("\\\\?\\") else res
+        rl = clean_r.lower() if os.name == "nt" else clean_r
+        bl = _ROOT.lower() if os.name == "nt" else _ROOT
+        if rl == bl:
+            return "/"
+        if rl.startswith(bl + _orig_sep):
+            return "/" + clean_r[len(_ROOT) + 1:].replace("\\", "/")
+        if not (len(clean_r) >= 2 and clean_r[1] == ":" and clean_r[0].isalpha()):
+            return clean_r.replace("\\", "/")
+    return res
+os.readlink = _vreadlink
+_orig_symlink = os.symlink
+def _vsymlink(src, dst, *a, **kw):
+    src_m = _to_local(src) if (isinstance(src, str) and _is_vposix(src)) else src
+    return _orig_symlink(src_m, _to_local(dst), *a, **kw)
+os.symlink = _vsymlink
 _orig_makedirs = os.makedirs
 os.makedirs = lambda p, *a, **kw: _orig_makedirs(_to_local(p), *a, **kw)
 _orig_remove = os.remove
@@ -227,6 +267,16 @@ def _vwalk(top, *a, **kw):
 os.walk = _vwalk
 _orig_rmtree = shutil.rmtree
 shutil.rmtree = lambda p, *a, **kw: _orig_rmtree(_to_local(p), *a, **kw)
+_orig_disk_usage = shutil.disk_usage
+def _vdisk_usage(p):
+    ov = os.environ.get("WF_FAKE_DISK_FREE_BYTES")
+    if ov is not None:
+        du = _orig_disk_usage(_to_local(p))
+        free_b = int(ov)
+        tot_b = max(du.total, free_b)
+        return shutil._ntuple_diskusage(tot_b, max(0, tot_b - free_b), free_b)
+    return _orig_disk_usage(_to_local(p))
+shutil.disk_usage = _vdisk_usage
 _orig_join = os.path.join
 def _vjoin(a, *p):
     if isinstance(a, str) and _is_vposix(a):
@@ -283,10 +333,8 @@ exec(compile(_code, "<virtual>", "exec"), {"__name__": "__main__"})
     try:
         proc = subprocess.run(
             [sys.executable, "-c", bootstrap] + list(args),
+            input=stdin_bytes,
             capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             env=env,
             timeout=60,
         )
@@ -296,6 +344,12 @@ exec(compile(_code, "<virtual>", "exec"), {"__name__": "__main__"})
             script_file.unlink()
         except OSError:
             pass
+
+
+def _run_script_in_virtual_root(root: Path, script: str, args: list[str], *, env_extra: Optional[dict[str, str]] = None) -> tuple[int, str, str]:
+    """Execute a POSIX-path Python script against a local virtual root directory on Windows/POSIX."""
+    rc, out_b, err_b = _run_script_in_virtual_root_raw(root, script, args, env_extra=env_extra)
+    return rc, out_b.decode("utf-8", "replace"), err_b.decode("utf-8", "replace")
 
 
 # ---------------------------------------------------------------------------- Fake loopback Jupyter server
@@ -551,19 +605,47 @@ def _handle_fake_ssh(root_str: str, host: str, remote_cmd: str) -> int:
     root.mkdir(parents=True, exist_ok=True)
     cmd = remote_cmd.strip()
 
-    # 1. `python3 - <args...>` or `...; exec "$py" - <args...>`
-    if cmd.startswith("python3 -") or 'exec "$py" -' in cmd:
+    # 1. `python3 - <args...>` or `...; exec "$py" [-I] - <args...>` (incl. binary `--wf-tar-stream`)
+    m_exec_dash = re.search(r'exec "\$py"(?: -I)? -(?:\s+(.*))?$', cmd)
+    if cmd.startswith("python3 -") or m_exec_dash is not None:
         if cmd.startswith("python3 -"):
             rest = cmd[len("python3 -"):].strip()
         else:
-            rest = cmd.split('exec "$py" -', 1)[1].strip()
+            rest = (m_exec_dash.group(1) or "").strip() if m_exec_dash else ""
         args = shlex.split(rest) if rest else []
         # Expand "$HOME"/... if emitted by _q_remote
         args = [a.replace("$HOME", "/home/tester") for a in args]
         code = sys.stdin.buffer.read().decode("utf-8", "replace")
-        rc, out, err = _run_script_in_virtual_root(root, code, args)
-        sys.stdout.buffer.write(out.encode("utf-8"))
-        sys.stderr.buffer.write(err.encode("utf-8"))
+        rc, out_b, err_b = _run_script_in_virtual_root_raw(root, code, args)
+        sys.stdout.buffer.write(out_b)
+        sys.stdout.buffer.flush()
+        sys.stderr.buffer.write(err_b)
+        sys.stderr.buffer.flush()
+        return rc
+
+    # 1b. Framed stdin receiver: `exec "$py" [-I] -c ...` (v1.4 drive-pull 4-byte length-prefixed script + binary stream)
+    if re.search(r'exec "\$py"(?: -I)? -c ', cmd) and "<wf_dpull>" in cmd:
+        import struct
+        hdr = sys.stdin.buffer.read(4)
+        if len(hdr) != 4:
+            sys.stderr.write("fake_ssh: truncated framed bootstrap header\n")
+            return 2
+        slen = struct.unpack(">I", hdr)[0]
+        sbuf = bytearray()
+        while len(sbuf) < slen:
+            p = sys.stdin.buffer.read(slen - len(sbuf))
+            if not p:
+                sys.stderr.write("fake_ssh: truncated framed bootstrap script\n")
+                return 2
+            sbuf.extend(p)
+        payload = sys.stdin.buffer.read()
+        rc, out_b, err_b = _run_script_in_virtual_root_raw(
+            root, sbuf.decode("utf-8", "replace"), [], stdin_bytes=payload
+        )
+        sys.stdout.buffer.write(out_b)
+        sys.stdout.buffer.flush()
+        sys.stderr.buffer.write(err_b)
+        sys.stderr.buffer.flush()
         return rc
 
     # 2. `tar -cf - -C <parent> -- <base>`

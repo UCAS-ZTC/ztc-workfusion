@@ -811,17 +811,18 @@ def test_drive_cache_put_deletes_on_md5_mismatch_and_refuses_symlinks(tmp_path: 
         non_folder = [f for f in srv.files.values() if f.get("mimeType") != colab_drive.CACHE_FOLDER_MIME]
         assert non_folder == []
 
-    # Symlink refusal
+    # v1.4 Fix 6b: valid symlinks dereference by default; dangling symlinks are refused with path listing.
     ds_sym = srv_root / "ds_sym"
     ds_sym.mkdir()
     (ds_sym / "real.txt").write_text("x", encoding="utf-8")
     try:
         os.symlink(ds_sym / "real.txt", ds_sym / "link.txt")
+        os.symlink(ds_sym / "missing.txt", ds_sym / "broken.txt")
     except OSError:
         pytest.skip("os.symlink requires privilege on Windows")
     with FakeDriveServer() as srv:
         cfg, _, _ = _make_cfg(tmp_path, drive=srv)
-        with pytest.raises(colab.ColabPolicyError, match="symlink_refused"):
+        with pytest.raises(colab.ColabPolicyError, match="dangling symlink"):
             colab_drive.cache_put(
                 cfg, _ctx(cfg, None, is_worker=False),
                 host="gpu-box", src="/ds_sym",
@@ -829,6 +830,16 @@ def test_drive_cache_put_deletes_on_md5_mismatch_and_refuses_symlinks(tmp_path: 
                 token_provider=srv.mint_token,
                 ssh_builder=ssh_builder,
             )
+        # Removing the broken link lets the valid symlink dereference cleanly.
+        (ds_sym / "broken.txt").unlink()
+        ok_deref = colab_drive.cache_put(
+            cfg, _ctx(cfg, None, is_worker=False),
+            host="gpu-box", src="/ds_sym",
+            chunk_bytes=256 * 1024,
+            token_provider=srv.mint_token,
+            ssh_builder=ssh_builder,
+        )
+        assert ok_deref["ok"] is True and ok_deref["src_files"] == 2
 
 
 def test_drive_cache_cap_reservations_hmac_rebuild_verify_and_rm_isolation(tmp_path: Path) -> None:
@@ -1244,7 +1255,7 @@ def test_drive_nonzero_ssh_tar_and_fetch_abusive_and_302_blocked(tmp_path: Path)
     real_ssh = make_fake_ssh_builder(srv_root)
 
     def _failing_tar_ssh(host: str, cmd: str) -> list[str]:
-        if cmd.startswith("tar -cf -"):
+        if cmd.startswith("tar -cf -") or "--wf-tar-stream" in cmd:
             return [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'PARTIAL' * 5000); sys.stdout.buffer.flush(); sys.stderr.write('tar read error\\n'); sys.exit(2)"]
         return real_ssh(host, cmd)
 
@@ -1378,7 +1389,7 @@ def test_opus_review_regressions_h1_h3_m1_m3_m4_m5_m6_junction(tmp_path: Path, m
         # H3: Source mutated between pre-manifest and tar -> rejected & uploaded Drive file deleted!
         mut_dir = _make_dataset(srv_root, "ds_mut", {"m.bin": b"BEFORE" * 5000})
         def _mutating_ssh(host: str, cmd: str) -> list[str]:
-            if cmd.startswith("tar -cf -"):
+            if cmd.startswith("tar -cf -") or "--wf-tar-stream" in cmd:
                 (mut_dir / "m.bin").write_bytes(b"AFTER!" * 5000)
             return ssh_builder(host, cmd)
         with pytest.raises(colab.ColabError, match="changed during upload"):
@@ -1394,7 +1405,7 @@ def test_opus_review_regressions_h1_h3_m1_m3_m4_m5_m6_junction(tmp_path: Path, m
         rt_root = tmp_path / "rt_h1"
         fc = _RemappingExecClient(rt_root, base_argv=list(cfg_r.colab_command_prefix or ()))
         def _slow_tar_ssh(host: str, cmd: str) -> list[str]:
-            if cmd.startswith("tar -cf -") and "ds_slow" in cmd:
+            if (cmd.startswith("tar -cf -") or "--wf-tar-stream" in cmd) and "ds_slow" in cmd:
                 time.sleep(0.8)
             return ssh_builder(host, cmd)
         _make_dataset(srv_root, "ds_slow", {"s.bin": os.urandom(32 * 1024)})
