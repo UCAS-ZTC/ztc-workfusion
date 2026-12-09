@@ -75,7 +75,11 @@ def build_instructions(cfg: WorkfusionConfig) -> str:
         "When a worker launches long remote work (> ~15 min), it may park (`outcome='parked'`, non-terminal "
         "status `PARKED`, unless `park_policy='off'`): the runner releases the concurrency slot, keeps the "
         "session lock, polls remote `gq_ids` / `path_exists` read-only over SSH without stall alerts, and "
-        "auto-resumes the same conversation when done (or at `max_hours`). `wait` keeps waiting across parks "
+        "auto-resumes the same conversation when done (or at `max_hours`). Similarly, when a turn hits "
+        "`QUOTA_EXCEEDED` (and `park_policy != 'off'`), the runner automatically enters a `PARKED` quota-wait "
+        "(slot released, session lock kept), polls `agy usage` read-only every 5 min (shared cache, no emails "
+        "logged), and resumes the same conversation when Gemini quota > 0 or at the parsed reset time (up to "
+        "24 h, throttled to <= 1 quota-resume/min globally). `wait` keeps waiting across parks "
         "and extends its timeout automatically (pass `--return-on-park` to exit 5 with a parked summary); use "
         "`wf_supervise_task(action='unpark')` to resume early, `wf_cancel_task` to cancel, `replace_parked=True` "
         "to cancel-and-replace a parked job on the same `session_key`, or `ztc-wf recover` (also automatic on "
@@ -90,8 +94,14 @@ def build_instructions(cfg: WorkfusionConfig) -> str:
         "default 120 min, effective per job = max(unattended, 2 * stall_minutes), 0 = off) nudges only if "
         "an alert stays open with no decision AND non-agy child processes used < 1 CPU-second in the last 30 min "
         "(2 backstop nudges with no progress -> STALLED; never acts while a child process is working); "
-        "(4) to continue the same line of work, submit again with the same "
-        "session_key (the agent keeps its context; a later successful turn auto-resolves earlier failed turns of "
+        "(4) when a job fails (`FAILED`, `STALLED`, `CANCELLED`, `QUOTA_EXCEEDED`, `CIRCUIT_BROKEN`, `TIMEOUT`, "
+        "`AUTH_REQUIRED`) or finishes with non-clean `SUCCESS` (`outcome` partial/blocked/failed, non-empty "
+        "`needs_decision`, or unverdicted blocking verification flags), PREFER `wf_supervise_task(job_id, "
+        "action='continue', message=...)` over starting a new job: it reopens the SAME `job_id` and SAME `agy` "
+        "conversation with a short continue note (much cheaper than re-sending the brief), archives prior attempts "
+        "under `<job_dir>/attempts/<n>/`, and auto-resolves prior failures once a continued attempt achieves clean "
+        "SUCCESS. For follow-up work after clean SUCCESS, submit a new job with the same `session_key` "
+        "(the agent keeps its context; a later successful turn auto-resolves earlier failed turns of "
         "that session). After handling a failed job manually, run `ztc-wf resolve <job_id> [--note TEXT]` to clear "
         "the failure. Jobs survive MCP restarts; wf_list_jobs shows them (including `resolution` when present). "
         "Results are bounded to ~4 KB; full_result_file has everything. "
@@ -312,43 +322,63 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
     @mcp.tool()
     async def wf_supervise_task(
         job_id: str,
-        action: Literal["wait", "set_stall", "nudge", "cancel", "unpark"],
+        action: Literal["wait", "set_stall", "nudge", "cancel", "unpark", "continue"],
         minutes: float = 30,
         note: Optional[str] = None,
         message: Optional[str] = None,
         alert_id: Optional[int] = None,
+        message_file: Optional[str] = None,
+        model: Optional[Literal["gemini-4-neon-high", "gemini-4-neon-xhigh"]] = None,
+        allow_scope_overlap: bool = False,
     ) -> str:
-        """Apply a supervisor decision to an active job (after `wait` exits with code 4 on a stall alert,
-        anytime while queued/running/parked for `set_stall` / `cancel`, or while `PARKED` for `unpark`).
+        """Apply a supervisor action to an active or failed/incomplete job.
 
-        Writes a uniquely numbered decision to `<job_dir>/supervisor.json` (applied once by the runner):
-        - `wait`: acknowledge the alert and keep agy running untouched for `minutes` (re-alerts with a new id if
-          still no progress when the window expires; any progress clears the alert).
-        - `set_stall`: change the job's stall threshold to `minutes` (clamped to 3-720) from then on. Does NOT
-          require an open alert; records `stall_minutes` and `stall_minutes_changed_at` in `status.json` and logs
-          the change in `runner.log`. If an alert is currently `open` and the new threshold is not yet exceeded,
-          acknowledges/closes it automatically.
+        Active-job actions (written to `<job_dir>/supervisor.json` and applied once by the runner):
+        - `wait`: acknowledge an open stall alert and keep agy running untouched for `minutes`.
+        - `set_stall`: change the job's stall threshold to `minutes` (clamped to 3-720) anytime while
+          queued/running/parked; closes an open alert when the new threshold is not yet exceeded.
         - `nudge`: stop the agy process tree and resume the same conversation with a continuation prompt quoting
           `message` when provided (counts toward `resumes`).
-        - `unpark`: resume a `PARKED` job now without waiting for remote conditions (conditions are reported as
-          not yet met; quotes `message`/`note` in the continuation brief; respawns a dead parked runner if needed).
-        - `cancel`: cancel the job (same effect as `wf_cancel_task`).
-        For `wait`/`nudge`, ties the decision to `alert_id` (defaulting to the currently open/acked alert) so a
-        late decision is ignored as stale if the job already recovered. Refuses terminal jobs clearly.
+        - `unpark`: resume a `PARKED` job (remote wait or automatic quota-wait) immediately.
+        - `cancel`: cancel the active job (same effect as `wf_cancel_task`).
+
+        Failed/incomplete-job action (PREFER this over submitting a fresh job after failures):
+        - `continue`: reopen a terminal failed/stalled/cancelled/quota-exceeded/circuit-broken/timeout/auth-required
+          job — OR a `SUCCESS` job with non-clean result (`outcome` partial/blocked/failed, non-empty
+          `needs_decision`, or unverdicted blocking verification flags) — under the SAME `job_id` and SAME
+          `agy` conversation. Archives prior attempt files under `<job_dir>/attempts/<n>/`, writes a short
+          `<job_dir>/continue_<attempt>.md` (no full brief or 12-rule preamble), enforces `write_scope` and
+          `session_key` exclusivity, caps continues at `ZTC_WF_MAX_CONTINUES` (default 5), and auto-resolves
+          prior failures on clean SUCCESS. Refuses `QUEUED`/`RUNNING` (use `nudge`), `PARKED` (use `unpark`),
+          clean `SUCCESS` (submit a new job with same `session_key`), or unknown `conversation_id`.
 
         Args:
-            job_id: Active job id.
-            action: 'wait', 'set_stall', 'nudge', 'cancel', or 'unpark'.
-            minutes: For action='wait', minutes to suppress re-alerting (0 < minutes <= 1440, default 30).
-                For action='set_stall', new stall threshold in minutes (clamped to 3-720, default 30).
-            note: Optional short rationale logged in `status.json` `supervisor_log`.
-            message: Optional instruction appended to the worker's continuation prompt on `nudge` or `unpark`.
-            alert_id: Optional stall alert id this decision responds to (guards against acting on a cleared alert;
-                unused for `set_stall`, `unpark`, and `cancel`).
+            job_id: Target job id.
+            action: 'wait', 'set_stall', 'nudge', 'cancel', 'unpark', or 'continue'.
+            minutes: For `wait`, minutes to suppress re-alerting (0 < minutes <= 1440, default 30).
+                For `set_stall`, new stall threshold in minutes (clamped to 3-720, default 30).
+            note: Optional short rationale logged in `status.json` `supervisor_log` / attempt history.
+            message: Instruction for `nudge`/`unpark`, or required inline instruction for `continue`
+                (up to 16,000 chars; mutually exclusive with `message_file`).
+            alert_id: Optional stall alert id for `wait`/`nudge` (unused for other actions).
+            message_file: For `continue` only: path to a UTF-8 file (<= 128 KiB, inside `workspace_dir` or
+                `job_dir` via MCP) containing continuation instructions (mutually exclusive with `message`).
+            model: For `continue` only: optional allowed model override (`gemini-4-neon-high` or
+                `gemini-4-neon-xhigh`); falls back to original model if `agy` rejects switching.
+            allow_scope_overlap: For `continue` only: override refusal when `write_scope` overlaps an active job.
         """
         _, payload = await manager.supervise_task(
-            job_id=job_id, action=action, minutes=minutes, note=note, message=message,
-            by="coordinator", alert_id=alert_id,
+            job_id=job_id,
+            action=action,
+            minutes=minutes,
+            note=note,
+            message=message,
+            by="coordinator",
+            alert_id=alert_id,
+            message_file=message_file,
+            model=model,
+            allow_scope_overlap=allow_scope_overlap,
+            restrict_message_file=True,
         )
         return _dump(payload)
 

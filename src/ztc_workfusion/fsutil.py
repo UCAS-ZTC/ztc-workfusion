@@ -116,12 +116,30 @@ def read_json(path: Path, default: Any = None) -> Any:
     return default
 
 
+_INPROC_LOCKS_GUARD = threading.Lock()
+_INPROC_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _inproc_lock_for(path: Path) -> threading.Lock:
+    try:
+        key = os.path.normcase(os.path.abspath(str(path)))
+    except OSError:
+        key = str(path)
+    with _INPROC_LOCKS_GUARD:
+        lk = _INPROC_LOCKS.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            _INPROC_LOCKS[key] = lk
+        return lk
+
+
 class FileLock:
-    """Exclusive, non-reentrant lock on a file (one byte), safe across processes."""
+    """Exclusive, non-reentrant lock on a file (one byte), safe across threads and processes."""
 
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
         self._fh = None
+        self._tlock: Optional[threading.Lock] = None
 
     @property
     def held(self) -> bool:
@@ -130,8 +148,15 @@ class FileLock:
     def try_acquire(self) -> bool:
         if self._fh is not None:
             return True
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        fh = open(self.path, "a+b")
+        tlock = _inproc_lock_for(self.path)
+        if not tlock.acquire(blocking=False):
+            return False
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            fh = open(self.path, "a+b")
+        except BaseException:
+            tlock.release()
+            raise
         try:
             if os.name == "nt":
                 fh.seek(0)
@@ -140,8 +165,10 @@ class FileLock:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             fh.close()
+            tlock.release()
             return False
         self._fh = fh
+        self._tlock = tlock
         return True
 
     def acquire(self, timeout: float = 30.0, poll: float = 0.05) -> bool:
@@ -155,18 +182,20 @@ class FileLock:
 
     def release(self) -> None:
         fh, self._fh = self._fh, None
-        if fh is None:
-            return
-        try:
-            if os.name == "nt":
-                fh.seek(0)
-                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-            else:  # pragma: no cover
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-        except OSError:
-            pass
-        finally:
-            fh.close()
+        tlock, self._tlock = self._tlock, None
+        if fh is not None:
+            try:
+                if os.name == "nt":
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:  # pragma: no cover
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            finally:
+                fh.close()
+        if tlock is not None:
+            tlock.release()
 
     def __enter__(self) -> "FileLock":
         if not self.acquire():

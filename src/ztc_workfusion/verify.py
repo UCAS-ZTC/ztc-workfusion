@@ -217,6 +217,7 @@ class Evidence:
     remote_script_cmds: dict[str, list[str]] = field(default_factory=dict)  # outer ssh cmds running each remote script
     tool_paths: list[tuple[str, str]] = field(default_factory=list)  # (tool_name, path) for non-note tools
     steps: list[dict[str, Any]] = field(default_factory=list)  # one row per finished tool call (audit)
+    corrupt_lines: int = 0  # malformed JSON lines skipped in stream.ndjson
 
 
 def _read_text(path: Path, cap: int = PIECE_CAP) -> Optional[str]:
@@ -235,12 +236,19 @@ def _is_local_path(p: str) -> bool:
     return bool(re.match(r"^[A-Za-z]:[/\\]", p))
 
 
-def load_evidence(stream_path: Path, brain_dir: Optional[Path] = None, fuse_name: str = "ztc-fuse") -> Evidence:
+def load_evidence(
+    stream_path: Path,
+    brain_dir: Optional[Path] = None,
+    fuse_name: str = "ztc-fuse",
+    *,
+    min_attempt: Optional[int] = None,
+) -> Evidence:
     ev = Evidence()
     outs: list[str] = []
     ins: list[str] = []
     seen: set[tuple[Any, Any, Any]] = set()
     attempt = 0
+    wf_attempt = 1
     rows: list[tuple[Any, str, dict[str, Any], Any, Any, str]] = []
     try:
         fh = open(stream_path, encoding="utf-8", errors="replace")
@@ -248,16 +256,27 @@ def load_evidence(stream_path: Path, brain_dir: Optional[Path] = None, fuse_name
         return ev
     with fh:
         for line in fh:
+            if not line.strip():
+                continue
             try:
                 e = json.loads(line)
             except json.JSONDecodeError:
+                ev.corrupt_lines += 1
                 continue
             if not isinstance(e, dict):
+                continue
+            if e.get("event") == "wf_attempt":
+                raw_att = e.get("attempt")
+                if isinstance(raw_att, int) and not isinstance(raw_att, bool) and raw_att >= 1:
+                    wf_attempt = raw_att
+                attempt += 1
                 continue
             if e.get("event") == "init":
                 attempt += 1
                 if e.get("conversation_id"):
                     ev.conversation_id = str(e["conversation_id"])
+            if min_attempt is not None and wf_attempt < int(min_attempt):
+                continue
             if e.get("event") != "step_update":
                 continue
             su = e.get("step_update") or {}
@@ -2443,7 +2462,8 @@ def verify_report(*, report: dict[str, Any], ev: Evidence, job_id: str, read_onl
                   rules_file: Optional[str] = None, brief_text: str = "",
                   write_scope: Optional[Iterable[str]] = None,
                   extra_flags: Optional[Iterable[tuple[str, str]]] = None,
-                  job_end_epoch: Optional[float] = None) -> dict[str, Any]:
+                  job_end_epoch: Optional[float] = None,
+                  current_ev: Optional[Evidence] = None) -> dict[str, Any]:
     details: list[dict[str, str]] = []
     checked: dict[str, Any] = {}
     hosts = list(ssh_hosts)
@@ -2815,7 +2835,7 @@ def verify_report(*, report: dict[str, Any], ev: Evidence, job_id: str, read_onl
         checked["server_jobs"] = f"{jobs_ok}/{jobs_total} queue records / logs consistent"
     if unchecked:
         checked["not_checkable"] = unchecked
-    all_launches = list(launches) + script_launches(ev)
+    all_launches = list(launches) + script_launches(current_ev if current_ev is not None else ev)
     if all_launches and not jobs:
         add_flag(
             "unreported_launch",
@@ -2891,7 +2911,8 @@ def format_audit(a: dict[str, Any], max_bytes: int = 12000) -> str:
     if a.get("error"):
         return f"AUDIT {a.get('job_id')}: {a['error']}\n"
     one = lambda x, n=500: " ".join(str(x).split())[:n]  # noqa: E731
-    out = [f"AUDIT {a['job_id']}  {a.get('status')}  \"{a.get('title')}\"  "
+    att_tag = f"  attempt={a['attempt']}" if isinstance(a.get("attempt"), int) and a["attempt"] > 1 else ""
+    out = [f"AUDIT {a['job_id']}  {a.get('status')}{att_tag}  \"{a.get('title')}\"  "
            f"(read_only={a.get('read_only')}, fuse_review={a.get('fuse_review_mode')})"]
     ver = a.get("verification") or {}
     sev_part = ""

@@ -39,23 +39,32 @@ from .colab import (ColabWatchdog, config_from_runner_rt, fetch_colab_wake_snaps
                     remaining_budget_hours_for_job)
 from .config import (AGY_DEFAULT_MCP_TIMEOUT_S, ALLOWED_MODELS, BACKSTOP_CPU_THRESHOLD_S,
                      BACKSTOP_CPU_WINDOW_S, BACKSTOP_MAX_NUDGES, DEFAULT_AGY_MCP_CONFIG,
+                     DEFAULT_QUOTA_MAX_HOURS, DEFAULT_QUOTA_POLL_SEC, DEFAULT_QUOTA_RESUME_GAP_SEC,
                      DEFAULT_STALL_SECONDS, DEFAULT_UNATTENDED_SECONDS, MAX_CONCURRENT_CAP,
-                     MAX_STALL_MINUTES, MCP_STALL_GRACE_S, allowed_slot_indices,
+                     MAX_QUOTA_MAX_HOURS, MAX_STALL_MINUTES, MCP_STALL_GRACE_S, allowed_slot_indices,
                      effective_reserved_slots, effective_unattended_seconds,
                      mcp_timeout_from_servers, normalize_priority_safe, read_mcp_servers)
 from .diagnostics import ProcessActivityTracker, collect_diagnostics
 from .fsutil import FileLock, atomic_write_json, read_json
-from .jobstore import (SUCCEEDED_REPORT_OUTCOMES, SUPERVISOR_ACTIONS, JobFiles, JobStore,
-                       append_supervisor_decision, has_active_park_state, is_failed_terminal_job,
-                       job_effectively_parked, pending_predecessor, read_status,
-                       read_supervisor_decisions, session_queue_entry, session_slug, utc_timestamp,
-                       write_resolution, write_status)
+from .jobstore import (FAILED_REPORT_OUTCOMES, SUCCEEDED_REPORT_OUTCOMES, SUPERVISOR_ACTIONS,
+                       JobFiles, JobStore, append_supervisor_decision, has_active_park_state,
+                       is_clean_success, is_failed_terminal_job, job_effectively_parked,
+                       pending_predecessor, read_status, read_supervisor_decisions,
+                       resolve_job_conversation_id, session_queue_entry, session_slug,
+                       utc_timestamp, write_resolution, write_status)
 from .models import JobStatus, is_terminal_value
 from .notes_inbox import append_notes_suggestions
 from .park import (MIN_POLL_SECONDS, build_park_resume_document, build_park_resume_pointer_prompt,
                    poll_wait_for, probe_host_conditions, summarize_wait_for, validate_park_request)
 from .process_utils import (CREATE_SUSPENDED, KillOnCloseJob, kill_process_tree, process_identity,
                             resume_process, sample_job_processes)
+from .quota import (MAX_QUOTA_BACKOFF_S, MAX_QUOTA_CONTRADICTIONS, MAX_QUOTA_RESUMES_PER_ATTEMPT,
+                    QUOTA_CONTRADICTION_WINDOW_S, QUOTA_PROGRESS_RESET_S,
+                    build_continue_pointer_prompt, build_conv_lost_recovery_document,
+                    build_quota_resume_document, build_quota_resume_pointer_prompt,
+                    cached_probe_agy_usage, format_quota_summary, model_usage_group,
+                    parse_quota_reset_epoch, probe_agy_usage, quota_gate_remaining, redact_emails,
+                    try_claim_quota_resume_gate)
 from .session_store import SessionStore
 from .verify import load_evidence, script_launches, verify_report
 from .workstreams import update_workstream
@@ -73,10 +82,14 @@ _DIAG_REFRESH_S: float = 60.0
 _BACKSTOP_LOG_INTERVAL_S: float = 300.0
 _TITLE_REFRESH_S: float = 300.0
 _SUPERVISOR_LOG_LIMIT: int = 10
-# Indirection so tests can monkeypatch process CPU sampling / remote park probing cleanly.
+# Indirection so tests can monkeypatch process CPU sampling / remote park / quota probing cleanly.
 _sample_job_processes = sample_job_processes
 _probe_park_host = probe_host_conditions
 _probe_park_colab = probe_colab_session_conditions
+_probe_agy_usage = probe_agy_usage
+_SAFE_PROMPT_FILENAME_RE = re.compile(
+    r"^(?:prompt\.md|continue_\d+\.md|quota_resume_\d+\.md|conv_lost_recovery\.md)$"
+)
 _PARK_TICK_SLICE_S: float = 0.5
 _PARK_MAX_CONSEC_TICK_ERRORS: int = 20
 _PARK_MAX_ERROR_WINDOW_S: float = 300.0
@@ -287,6 +300,12 @@ class StatusWriter:
             if self._externally_terminated:
                 return False
             self._data.update(fields)
+            if isinstance(self._data.get("error"), str) and self._data["error"]:
+                self._data["error"] = redact_emails(self._data["error"])
+            if isinstance(self._data.get("waiting_for"), str) and self._data["waiting_for"]:
+                self._data["waiting_for"] = redact_emails(self._data["waiting_for"])
+            if isinstance(self._data.get("recent_trace"), list) and self._data["recent_trace"]:
+                self._data["recent_trace"] = [redact_emails(x) for x in self._data["recent_trace"]]
             now = time.monotonic()
             if force or now - self._last_write >= 1.0:
                 if self._disk_is_terminal():
@@ -301,14 +320,24 @@ class StatusWriter:
             return True
 
     def commit(self, spec: dict[str, Any], tracker: Optional[StreamTracker], report: Optional[dict[str, Any]],
-               stderr_text: str = "", verification: Optional[dict[str, Any]] = None, **fields: Any) -> bool:
+               stderr_text: str = "", verification: Optional[dict[str, Any]] = None,
+               resolution_kwargs: Optional[dict[str, Any]] = None, **fields: Any) -> bool:
         with self._lock:
             if self._externally_terminated or self._disk_is_terminal():
                 return False
             self._data.update(fields)
+            if isinstance(self._data.get("error"), str) and self._data["error"]:
+                self._data["error"] = redact_emails(self._data["error"])
+            if isinstance(self._data.get("recent_trace"), list) and self._data["recent_trace"]:
+                self._data["recent_trace"] = [redact_emails(x) for x in self._data["recent_trace"]]
             self._data.update(finished_at=_now(), waiting_for=None, active_tool=None, parked=None)
             write_full_result(self._files, spec, self._data, tracker, report, stderr_text, verification)
             write_status(self._files, self._data)
+            if isinstance(resolution_kwargs, dict):
+                try:
+                    write_resolution(self._files, **resolution_kwargs)
+                except OSError:
+                    pass
             return True
 
     @property
@@ -375,11 +404,131 @@ def _refresh_claude_session_title(
     return updated
 
 
-def _queue_entry(spec: dict[str, Any]) -> Optional[Path]:
+def _queue_entry(spec: dict[str, Any], st: Optional[dict[str, Any]] = None) -> Optional[Path]:
     if not spec.get("session_key"):
         return None
-    return session_queue_entry(Path(spec["runtime"]["locks_dir"]), spec["session_key"],
-                               int(spec["created_ns"]), spec["job_id"])
+    qns = None
+    if isinstance(st, dict) and st.get("queue_created_ns") is not None:
+        try:
+            qns = int(st["queue_created_ns"])
+        except (TypeError, ValueError):
+            qns = None
+    if qns is None:
+        qns = int(spec["created_ns"])
+    return session_queue_entry(Path(spec["runtime"]["locks_dir"]), spec["session_key"], qns, spec["job_id"])
+
+
+def _all_queue_entries(spec: dict[str, Any], st: Optional[dict[str, Any]] = None) -> list[Path]:
+    if not spec.get("session_key"):
+        return []
+    locks_dir = Path(spec["runtime"]["locks_dir"])
+    key = spec["session_key"]
+    jid = spec["job_id"]
+    out: list[Path] = []
+    seen: set[str] = set()
+    for raw_ns in (
+        st.get("queue_created_ns") if isinstance(st, dict) else None,
+        spec.get("created_ns"),
+    ):
+        if raw_ns is None or isinstance(raw_ns, bool):
+            continue
+        try:
+            p = session_queue_entry(locks_dir, key, int(raw_ns), jid)
+        except (TypeError, ValueError):
+            continue
+        if str(p) not in seen:
+            seen.add(str(p))
+            out.append(p)
+    return out
+
+
+def _remove_continue_state(files: JobFiles) -> bool:
+    """Clear `continue_state.json` safely on Windows (mark inactive first if unlink hits sharing lock)."""
+    p = files.continue_state
+    if not p.exists():
+        return True
+    for _ in range(10):
+        try:
+            p.unlink()
+            return True
+        except FileNotFoundError:
+            return True
+        except PermissionError:
+            time.sleep(0.025)
+        except OSError:
+            break
+    try:
+        atomic_write_json(p, {"version": 1, "active": False})
+    except OSError:
+        pass
+    _unlink_quiet(p)
+    cur = read_json(p, default=None)
+    return not (isinstance(cur, dict) and cur.get("active") is True)
+
+
+def _valid_continue_state(data: Any, *, expected_attempt: int) -> bool:
+    if not isinstance(data, dict) or data.get("active") is not True:
+        return False
+    raw_att = data.get("attempt")
+    if not isinstance(raw_att, int) or isinstance(raw_att, bool) or raw_att != int(expected_attempt):
+        return False
+    conv = data.get("conversation_id")
+    if not isinstance(conv, str) or not conv.strip():
+        return False
+    cf = data.get("continue_file")
+    if not isinstance(cf, str) or not re.fullmatch(r"continue_\d+\.md", cf.strip()):
+        return False
+    return True
+
+
+def _finalize_attempts_list(
+    raw_attempts: Any,
+    attempt_num: int,
+    *,
+    status: str,
+    outcome: Optional[str] = None,
+    error: Optional[str] = None,
+    tool_calls: Optional[int] = None,
+    tokens: Optional[int] = None,
+    actual_model: Optional[str] = None,
+    model_fallback: bool = False,
+    executed: Optional[bool] = None,
+    conversation_lost: bool = False,
+    conversation_forked: bool = False,
+    ended_at: Optional[float] = None,
+) -> list[dict[str, Any]]:
+    """Update the matching `attempt == attempt_num` entry in `status.attempts` cleanly."""
+    if not isinstance(raw_attempts, list) or not raw_attempts:
+        return []
+    out = [dict(a) for a in raw_attempts if isinstance(a, dict)]
+    if not out:
+        return []
+    target = next((a for a in reversed(out) if a.get("attempt") == int(attempt_num)), None)
+    if target is None:
+        return out
+    target["status"] = status
+    target["ended_at"] = _now() if ended_at is None else ended_at
+    if outcome is not None:
+        target["outcome"] = outcome
+    if error:
+        target["error"] = redact_emails(error)[:300]
+    else:
+        target["error"] = None
+    if tool_calls is not None:
+        target["tool_calls"] = int(tool_calls)
+    if tokens is not None:
+        target["tokens"] = int(tokens)
+    if actual_model:
+        target["actual_model"] = str(actual_model)
+    if model_fallback:
+        target["model_fallback"] = True
+    if executed is not None:
+        target["executed"] = bool(executed)
+    if conversation_lost:
+        target["conversation_lost"] = True
+    if conversation_forked:
+        target["conversation_forked"] = True
+    return out
 
 
 class _LockHolder:
@@ -459,7 +608,7 @@ def _acquire_session_lock(
 
     Returns `(session_lock, cancelled, externally_terminated)`.
     """
-    entry = _queue_entry(spec)
+    entry = _queue_entry(spec, sw.data)
     if entry is None:
         return None, files.cancel.exists(), sw.externally_terminated
     if recreate_queue_entry and not entry.exists():
@@ -715,6 +864,15 @@ def _commit_cancelled_park_without_run(
             extra["parked_seconds_total"] = round(total_ps, 1)
         if pstate.get("resumes") is not None:
             extra["resumes"] = int(pstate["resumes"])
+        if pstate.get("quota_resumes"):
+            extra["quota_resumes"] = int(pstate["quota_resumes"])
+        if pstate.get("kind") == "quota":
+            total_qs = float(pstate.get("quota_seconds_total") or 0.0)
+            raw_since = pstate.get("since")
+            if isinstance(raw_since, (int, float)) and not isinstance(raw_since, bool) and math.isfinite(float(raw_since)):
+                total_qs += max(0.0, _now() - float(raw_since))
+            if total_qs > 0:
+                extra["quota_seconds_total"] = round(total_qs, 1)
         if pstate.get("conversation_id"):
             extra["conversation_id"] = str(pstate["conversation_id"])
     updated_cs = _refresh_claude_session_title(sw, spec, _jobs_index_dir_from_rt(rt))
@@ -726,6 +884,11 @@ def _commit_cancelled_park_without_run(
     if cu is not None:
         extra["colab_cu_spent"] = cu
     reason = _cancel_reason(files) or (f"Cancelled: {drained_note}" if drained_note else "Cancelled while parked.")
+    cur_att = int(sw.data.get("attempt") or 1)
+    raw_atts = pstate.get("attempts") if (isinstance(pstate, dict) and isinstance(pstate.get("attempts"), list)) else sw.data.get("attempts")
+    fin_att = _finalize_attempts_list(raw_atts, cur_att, status=JobStatus.CANCELLED.value, error=reason)
+    if fin_att:
+        extra["attempts"] = fin_att
     committed = sw.commit(spec, None, None, status=JobStatus.CANCELLED.value, error=reason, **extra)
     if (committed and isinstance(pstate, dict) and pstate.get("session_upserted")
             and spec.get("session_key") and pstate.get("conversation_id")):
@@ -748,13 +911,20 @@ def _commit_cancelled_park_without_run(
         _refresh_workstream_quiet(spec, rt, files)
 
 
-def run_job(job_dir: Path) -> None:
+def run_job(job_dir: Path, *, expected_attempt: Optional[int] = None) -> None:
     files = JobFiles(job_dir)
     spec = read_json(files.spec)
     if not isinstance(spec, dict):
         raise RuntimeError(f"spec.json missing or invalid in {job_dir}")
     rt = spec["runtime"]
     base = read_status(files) or {"job_id": spec["job_id"]}
+    cur_attempt = int(base.get("attempt") or 1)
+    if expected_attempt is not None and cur_attempt != int(expected_attempt):
+        _append_runner_log(
+            files,
+            f"attempt mismatch (expected={expected_attempt}, on_disk={cur_attempt}); exiting cleanly",
+        )
+        return
     if is_terminal_value(base.get("status")):
         _append_runner_log(files, f"status already terminal ({base.get('status')}); exiting cleanly")
         return
@@ -762,6 +932,8 @@ def run_job(job_dir: Path) -> None:
     # At start of run_job, WE just acquired runner.lock, so any pre-existing RUNNING + active park_state
     # means the *previous* runner died in the 2-write crash window (`runner_is_alive=False`).
     is_park_recovery = job_effectively_parked(files, base, runner_is_alive=False)
+    cstate_raw = read_json(files.continue_state, default=None) if not is_park_recovery else None
+    continue_state = cstate_raw if _valid_continue_state(cstate_raw, expected_attempt=cur_attempt) else None
     sw = StatusWriter(files, base)
     init_fields: dict[str, Any] = {
         "runner_pid": os.getpid(),
@@ -776,9 +948,8 @@ def run_job(job_dir: Path) -> None:
         init_fields["agy_identity"] = None
     _safe_sw_update(sw, force=True, **init_fields)
     if sw.externally_terminated:
-        entry = _queue_entry(spec)
-        if entry is not None:
-            _unlink_quiet(entry)
+        for qe in _all_queue_entries(spec, base):
+            _unlink_quiet(qe)
         return
 
     locks = _LockHolder()
@@ -798,18 +969,24 @@ def run_job(job_dir: Path) -> None:
                     spec, files, sw, rt, pstate if isinstance(pstate, dict) else None,
                 )
                 return
-            if not _valid_park_state_snapshot(pstate, spec=spec):
+            if not _valid_park_state_snapshot(pstate, spec=spec, expected_attempt=cur_attempt):
                 _remove_park_state(files)
                 _clear_recover_stamp(files)
                 cu_fail = _reap_colab_quiet(spec, rt, files, "job_terminal:FAILED_PARK_RECOVERY")
                 fail_extra: dict[str, Any] = {"colab_cu_spent": cu_fail} if cu_fail is not None else {}
+                fail_err = (
+                    "Cannot recover PARKED job: runner died during PARKED->RUNNING transition or "
+                    "park_state.json is missing/invalid (at-most-once resume guard)."
+                )
+                fin_att = _finalize_attempts_list(
+                    sw.data.get("attempts"), cur_attempt, status=JobStatus.FAILED.value, error=fail_err,
+                )
+                if fin_att:
+                    fail_extra["attempts"] = fin_att
                 if sw.commit(
                     spec, None, None,
                     status=JobStatus.FAILED.value,
-                    error=(
-                        "Cannot recover PARKED job: runner died during PARKED->RUNNING transition or "
-                        "park_state.json is missing/invalid (at-most-once resume guard)."
-                    ),
+                    error=fail_err,
                     **fail_extra,
                 ):
                     _refresh_workstream_quiet(spec, rt, files)
@@ -827,8 +1004,9 @@ def run_job(job_dir: Path) -> None:
                 return
             _append_runner_log(
                 files,
-                f"recovered PARKED job (park_count={pstate.get('park_count')} "
-                f"park_resumes={pstate.get('park_resumes')} conv={pstate.get('conversation_id')})",
+                f"recovered PARKED job (kind={pstate.get('kind', 'remote')} park_count={pstate.get('park_count')} "
+                f"park_resumes={pstate.get('park_resumes')} quota_resumes={pstate.get('quota_resumes', 0)} "
+                f"conv={pstate.get('conversation_id')})",
             )
             _execute(spec, files, sw, rt, locks, recovered_park_state=pstate)
             return
@@ -839,7 +1017,7 @@ def run_job(job_dir: Path) -> None:
         if ext_term:
             return
         if cancelled:
-            queued_sup: dict[str, Any] = {"applied_ids": set(), "supervisor_log": []}
+            queued_sup: dict[str, Any] = {"applied_ids": set(), "supervisor_log": list(base.get("supervisor_log") or [])}
             _drain_cancel_decisions(files, queued_sup)
             extra: dict[str, Any] = {}
             if queued_sup["supervisor_log"]:
@@ -850,21 +1028,32 @@ def run_job(job_dir: Path) -> None:
             cu_qc = _reap_colab_quiet(spec, rt, files, "job_terminal:CANCELLED_QUEUED")
             if cu_qc is not None:
                 extra["colab_cu_spent"] = cu_qc
+            cancel_err = _cancel_reason(files) or "Cancelled before start."
+            fin_att = _finalize_attempts_list(
+                sw.data.get("attempts"), cur_attempt,
+                status=JobStatus.CANCELLED.value, error=cancel_err, executed=False,
+            )
+            if fin_att:
+                extra["attempts"] = fin_att
+            if continue_state is not None:
+                extra["continues"] = max(0, int(sw.data.get("continues") or 1) - 1)
+                _remove_continue_state(files)
             if sw.commit(spec, None, None, status=JobStatus.CANCELLED.value,
-                         error=_cancel_reason(files) or "Cancelled before start.", **extra):
+                         error=cancel_err, **extra):
                 _refresh_workstream_quiet(spec, rt, files)
             return
-        _execute(spec, files, sw, rt, locks)
+        _execute(spec, files, sw, rt, locks, continue_state=continue_state)
     finally:
         if colab_watchdog is not None:
             colab_watchdog.stop(timeout=3.0)
-        is_term_final = is_terminal_value(read_status(files).get("status"))
+        st_final = read_status(files)
+        is_term_final = is_terminal_value(st_final.get("status"))
         if is_term_final:
             _remove_park_state(files)
+            _remove_continue_state(files)
             _clear_recover_stamp(files)
-            entry = _queue_entry(spec)
-            if entry is not None:
-                _unlink_quiet(entry)
+            for qe in _all_queue_entries(spec, st_final):
+                _unlink_quiet(qe)
         locks.release_all()
         if is_term_final:
             # Release slot/session/runner locks first so queued jobs do not wait on pending Colab stops.
@@ -935,7 +1124,9 @@ def _drain_pending_decisions(
         if key in applied:
             continue
         act = str(d.get("action") or "").strip().lower()
-        if act not in SUPERVISOR_ACTIONS:
+        if act not in SUPERVISOR_ACTIONS or act == "continue":
+            if act == "continue":
+                applied.add(str(did))
             continue
         if act != "cancel" and not include_non_cancel:
             continue
@@ -961,7 +1152,8 @@ def _has_unapplied_decision(files: JobFiles, applied_ids: set[str]) -> bool:
             continue
         if str(did) in applied_ids:
             continue
-        if str(d.get("action") or "").strip().lower() in SUPERVISOR_ACTIONS:
+        act_h = str(d.get("action") or "").strip().lower()
+        if act_h in SUPERVISOR_ACTIONS and act_h != "continue":
             return True
     return False
 
@@ -1115,6 +1307,8 @@ def _run_attempt(
     park_resumes: int = 0,
     parked_seconds_total: float = 0.0,
     active_model: Optional[str] = None,
+    job_attempt: int = 1,
+    write_attempt_marker: bool = False,
 ) -> tuple[dict[str, Any], Optional[int], Optional[str]]:
     """Run one agy process invocation inside its own Windows Job object with stall alerting,
     supervisor decision polling, and optional unattended backstop.
@@ -1219,6 +1413,7 @@ def _run_attempt(
                 "resumes": attempt_index,
                 "agy_version": agy_version,
                 "stall_minutes": sup_state["stall_minutes"],
+                "next_alert_id": int(sup_state.get("next_alert_id") or 1),
             }
             if park_count > 0:
                 start_fields["park_count"] = park_count
@@ -1278,6 +1473,7 @@ def _run_attempt(
                     with state_lock:
                         fields: dict[str, Any] = dict(extra)
                         fields["stall_minutes"] = sup_state["stall_minutes"]
+                        fields["next_alert_id"] = int(sup_state.get("next_alert_id") or 1)
                         if sup_state.get("stall_minutes_changed_at") is not None:
                             fields["stall_minutes_changed_at"] = sup_state["stall_minutes_changed_at"]
                         if sup_state["stall_alert"] is not None:
@@ -1324,7 +1520,9 @@ def _run_attempt(
                         if key in applied:
                             continue
                         act = str(d.get("action") or "").strip().lower()
-                        if act not in SUPERVISOR_ACTIONS:
+                        if act not in SUPERVISOR_ACTIONS or act == "continue":
+                            if act == "continue":
+                                applied.add(key)
                             continue
                         applied.add(key)
                         changed = True
@@ -1423,19 +1621,27 @@ def _run_attempt(
                             stale_reason = "superseded by earlier nudge"
                         else:
                             raw_aid = d.get("alert_id")
+                            raw_ja = d.get("attempt")
                             raw_att = d.get("attempt_resumes")
                             raw_pr = d.get("attempt_park_resumes")
                             cur_al = sup_state["stall_alert"]
                             cur_id = cur_al.get("id") if isinstance(cur_al, dict) else None
                             cur_st = cur_al.get("state") if isinstance(cur_al, dict) else None
-                            if raw_aid is not None and not isinstance(raw_aid, bool):
+                            if raw_ja is not None and not isinstance(raw_ja, bool):
+                                try:
+                                    req_ja = int(raw_ja)
+                                except (TypeError, ValueError):
+                                    req_ja = -1
+                                if req_ja != int(job_attempt):
+                                    stale_reason = f"stale job attempt #{req_ja} (current: #{job_attempt})"
+                            if stale_reason is None and raw_aid is not None and not isinstance(raw_aid, bool):
                                 try:
                                     req_aid = int(raw_aid)
                                 except (TypeError, ValueError):
                                     req_aid = -1
                                 if cur_id != req_aid or cur_st not in ("open", "acked"):
                                     stale_reason = f"stale alert #{req_aid} (current: #{cur_id} {cur_st})"
-                            elif raw_pr is not None and not isinstance(raw_pr, bool):
+                            elif stale_reason is None and raw_pr is not None and not isinstance(raw_pr, bool):
                                 try:
                                     req_pr = int(raw_pr)
                                 except (TypeError, ValueError):
@@ -2000,6 +2206,10 @@ def _run_attempt(
                 if need_leading_nl:
                     stream_fh.write("\n")
                     stream_fh.flush()
+                if write_attempt_marker:
+                    marker = {"event": "wf_attempt", "attempt": int(job_attempt), "ts": _now()}
+                    stream_fh.write(json.dumps(marker, ensure_ascii=False) + "\n")
+                    stream_fh.flush()
                 while True:
                     try:
                         raw = line_q.get(timeout=0.5)
@@ -2217,9 +2427,37 @@ def _restore_sup_state(raw: Any, fallback_stall_seconds: float) -> dict[str, Any
     return base
 
 
-def _valid_park_state_snapshot(data: Any, *, spec: Optional[dict[str, Any]] = None) -> bool:
+def _valid_park_state_snapshot(
+    data: Any,
+    *,
+    spec: Optional[dict[str, Any]] = None,
+    expected_attempt: Optional[int] = None,
+) -> bool:
     if not isinstance(data, dict) or data.get("active") is not True:
         return False
+    if expected_attempt is not None:
+        raw_att = data.get("attempt")
+        if isinstance(raw_att, int) and not isinstance(raw_att, bool) and raw_att != int(expected_attempt):
+            return False
+    kind = str(data.get("kind") or "remote").strip().lower()
+    if kind == "quota":
+        wf = data.get("wait_for")
+        if not isinstance(wf, list) or len(wf) != 1 or not isinstance(wf[0], dict) or not isinstance(wf[0].get("quota"), dict):
+            return False
+        for num_k in ("since", "until", "poll_seconds", "quota_started_at", "quota_deadline", "quota_max_hours"):
+            v = data.get(num_k)
+            if not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(float(v)):
+                return False
+        if float(data["poll_seconds"]) <= 0 or float(data["quota_max_hours"]) <= 0 or float(data["quota_max_hours"]) > MAX_QUOTA_MAX_HOURS:
+            return False
+        if float(data["quota_deadline"]) > float(data["quota_started_at"]) + float(data["quota_max_hours"]) * 3600.0 + 120.0:
+            return False
+        orig_pf = data.get("orig_prompt_file")
+        if orig_pf is not None:
+            if not isinstance(orig_pf, str) or not _SAFE_PROMPT_FILENAME_RE.match(orig_pf.strip()):
+                return False
+        return True
+
     conv = data.get("conversation_id")
     if not isinstance(conv, str) or not conv.strip():
         return False
@@ -2272,11 +2510,20 @@ def _build_status_parked(pstate: dict[str, Any]) -> dict[str, Any]:
         "since": pstate["since"],
         "until": pstate["until"],
         "wait_for": pstate["wait_for"],
-        "poll_seconds": int(pstate["poll_seconds"]),
+        "poll_seconds": int(pstate["poll_seconds"]) if float(pstate["poll_seconds"]).is_integer() else float(pstate["poll_seconds"]),
         "last_check": pstate.get("last_check"),
         "states": dict(pstate.get("states") or {}),
-        "park_count": int(pstate["park_count"]),
+        "park_count": int(pstate.get("park_count") or 0),
     }
+    if pstate.get("kind") == "quota":
+        out["kind"] = "quota"
+        out["reason"] = "quota"
+        if isinstance(pstate.get("quota"), dict):
+            out["quota"] = dict(pstate["quota"])
+        if pstate.get("quota_error_reset_at") is not None:
+            out["quota_reset_at"] = pstate["quota_error_reset_at"]
+        if pstate.get("quota_resumes"):
+            out["quota_resumes"] = int(pstate["quota_resumes"])
     pe = int(pstate.get("poll_errors") or 0)
     if pe > 0:
         out["poll_errors"] = pe
@@ -2292,7 +2539,7 @@ def _build_status_parked(pstate: dict[str, Any]) -> dict[str, Any]:
     if pstate.get("wake_reason"):
         out["wake_reason"] = str(pstate["wake_reason"])
     if pstate.get("summary"):
-        out["summary"] = str(pstate["summary"])[:240]
+        out["summary"] = redact_emails(str(pstate["summary"]))[:240]
     return out
 
 
@@ -2321,7 +2568,9 @@ def _apply_park_supervisor_decisions(
         if str(did) in applied:
             continue
         act = str(d.get("action") or "").strip().lower()
-        if act not in SUPERVISOR_ACTIONS:
+        if act not in SUPERVISOR_ACTIONS or act == "continue":
+            if act == "continue":
+                applied.add(str(did))
             continue
         pending.append(d)
     if not pending:
@@ -2652,6 +2901,279 @@ def _poll_while_parked(
         time.sleep(sleep_for)
 
 
+def _quota_sleep_seconds(poll_seconds: float) -> float:
+    """Sleep duration between `agy usage` quota probes (small jitter in prod, deterministic when < 5s)."""
+    base = max(0.05, float(poll_seconds))
+    if base < 5.0:
+        return base
+    spread = min(15.0, base * 0.10)
+    return max(1.0, base + random.uniform(-spread, spread))
+
+
+def _poll_while_quota_parked(
+    *,
+    spec: dict[str, Any],
+    files: JobFiles,
+    sw: StatusWriter,
+    rt: dict[str, Any],
+    sup_state: dict[str, Any],
+    pstate: dict[str, Any],
+    jobs_index_dir: Path,
+    just_entered: bool = False,
+) -> tuple[str, Optional[str]]:
+    """Read-only `agy usage` poll loop for automatic quota recovery (runs on runner main thread).
+
+    Returns `("wake", wake_reason)`, `("quota_timeout", reason)`, `("cancel", reason)`, or `("external", None)`.
+    """
+    if pstate.get("wake_reason"):
+        _clear_recover_stamp(files)
+        return "wake", str(pstate["wake_reason"])
+
+    park_count = int(pstate.get("park_count") or 0)
+    poll_seconds = max(0.05, float(pstate["poll_seconds"]))
+    deadline_ep = float(pstate["quota_deadline"])
+    reset_at_raw = pstate.get("quota_error_reset_at")
+    reset_at: Optional[float] = (
+        float(reset_at_raw)
+        if isinstance(reset_at_raw, (int, float)) and not isinstance(reset_at_raw, bool) and math.isfinite(float(reset_at_raw))
+        else None
+    )
+    backoff_raw = pstate.get("quota_backoff_until")
+    backoff_until: Optional[float] = (
+        float(backoff_raw)
+        if isinstance(backoff_raw, (int, float)) and not isinstance(backoff_raw, bool) and math.isfinite(float(backoff_raw))
+        else None
+    )
+    group = str(pstate.get("quota_group") or "gemini")
+    agy_argv = list(rt["agy_argv"])
+    state_dir = Path(rt["state_dir"]) if rt.get("state_dir") else Path(rt["sessions_file"]).parent
+    locks_dir = Path(rt["locks_dir"])
+    cache_ttl = min(60.0, poll_seconds * 0.5) if poll_seconds >= 2.0 else 0.0
+
+    last_hb = time.monotonic()
+    last_title = float(sup_state.get("last_title_refresh_mono") or time.monotonic())
+    loop_started_mono = time.monotonic()
+    stamp_cleared = False
+    consec_errors = 0
+    first_error_mono: Optional[float] = None
+
+    def _persist_quota(*, force_status: bool = False) -> bool:
+        pstate["sup_state"] = _serialize_sup_state(sup_state)
+        try:
+            atomic_write_json(files.park_state, pstate)
+        except OSError as exc:
+            _append_runner_log(files, f"quota park_state.json write error (will retry): {exc}")
+        parked_view = _build_status_parked(pstate)
+        q_desc = format_quota_summary(pstate.get("quota"), reset_at=reset_at)
+        fields: dict[str, Any] = {
+            "status": JobStatus.PARKED.value,
+            "active_tool": None,
+            "agy_pid": None,
+            "agy_identity": None,
+            "waiting_for": f"parked: waiting on {q_desc}",
+            "parked": parked_view,
+            "stall_minutes": sup_state["stall_minutes"],
+        }
+        if park_count > 0:
+            fields["park_count"] = park_count
+        if pstate.get("quota_resumes"):
+            fields["quota_resumes"] = int(pstate["quota_resumes"])
+        if pstate.get("quota_seconds_total"):
+            fields["quota_seconds_total"] = round(float(pstate["quota_seconds_total"]), 1)
+        if sup_state.get("stall_minutes_changed_at") is not None:
+            fields["stall_minutes_changed_at"] = sup_state["stall_minutes_changed_at"]
+        if sup_state["supervisor_log"]:
+            fields["supervisor_log"] = list(sup_state["supervisor_log"])
+        if sup_state["stall_alert"] is not None:
+            fields["stall_alert"] = dict(sup_state["stall_alert"])
+        if sup_state["last_stall"] is not None:
+            fields["last_stall"] = dict(sup_state["last_stall"])
+        return _safe_sw_update(sw, force=force_status, **fields)
+
+    def _check_controls() -> Optional[tuple[str, Optional[str]]]:
+        if sw.externally_terminated or is_terminal_value(read_status(files).get("status")):
+            return "external", None
+        saw_c, c_note, unpark_info, changed, logs = _apply_park_supervisor_decisions(
+            files, sup_state, park_count, allow_unpark=True,
+        )
+        for lm in logs:
+            _append_runner_log(files, lm)
+        if saw_c:
+            reason = _cancel_reason(files) or (f"Cancelled: {c_note}" if c_note else "Cancelled while quota-parked.")
+            return "cancel", reason
+        if files.cancel.exists():
+            return "cancel", _cancel_reason(files) or "Cancelled while quota-parked."
+        if unpark_info is not None:
+            pstate["wake_reason"] = "unpark"
+            pstate["wake_by"] = unpark_info.get("by")
+            pstate["wake_note"] = unpark_info.get("note")
+            pstate["wake_message"] = unpark_info.get("message")
+            _persist_quota(force_status=True)
+            return "wake", "unpark"
+        if changed:
+            _persist_quota(force_status=True)
+        return None
+
+    def _run_one_quota_probe(*, force: bool = False) -> dict[str, Any]:
+        nonlocal stamp_cleared
+        res = cached_probe_agy_usage(
+            agy_argv,
+            state_dir=state_dir,
+            locks_dir=locks_dir,
+            group=group,
+            max_age_seconds=cache_ttl,
+            force=force,
+            probe_fn=_probe_agy_usage,
+        )
+        sanitized: dict[str, Any] = {
+            "group": str(res.get("group") or group),
+            "five_hour_pct": res.get("five_hour_pct"),
+            "weekly_pct": res.get("weekly_pct"),
+            "five_hour_reset": res.get("five_hour_reset"),
+            "weekly_reset": res.get("weekly_reset"),
+            "ok": bool(res.get("ok")),
+            "available": bool(res.get("available")),
+            "probed_at": res.get("probed_at"),
+        }
+        if res.get("error"):
+            sanitized["error"] = redact_emails(res.get("error"))[:200]
+        pstate["quota"] = sanitized
+        pstate["last_check"] = _now()
+        pstate["states"] = {
+            "quota": "available" if sanitized["available"] else ("error" if not sanitized["ok"] else "exhausted")
+        }
+        if not sanitized["ok"]:
+            pstate["poll_errors"] = int(pstate.get("poll_errors") or 0) + 1
+            _append_runner_log(
+                files,
+                f"quota probe error ({group}): {sanitized.get('error') or 'unavailable'}",
+            )
+        if not stamp_cleared:
+            _clear_recover_stamp(files)
+            stamp_cleared = True
+        _persist_quota(force_status=True)
+        return sanitized
+
+    # On fresh 429 entry, run one immediate probe ONLY to populate visible quota % in status.json,
+    # then wait one poll interval (or until parsed reset_at) before waking so stale usage caches
+    # cannot cause an immediate 429 tight loop. On crash recovery (`just_entered=False`), probe and
+    # wake immediately if quota is already available.
+    if just_entered:
+        try:
+            _run_one_quota_probe(force=False)
+        except Exception as exc:  # noqa: BLE001
+            _append_runner_log(files, f"initial quota probe error: {type(exc).__name__}: {redact_emails(exc)}")
+        next_poll_mono = time.monotonic() + _quota_sleep_seconds(poll_seconds)
+    else:
+        next_poll_mono = 0.0
+
+    while True:
+        try:
+            ctrl = _check_controls()
+            if ctrl is not None:
+                return ctrl
+
+            now_ep = time.time()
+            now_m = time.monotonic()
+
+            if not stamp_cleared and (now_m - loop_started_mono) >= 30.0:
+                _clear_recover_stamp(files)
+                stamp_cleared = True
+
+            in_backoff = backoff_until is not None and now_ep < backoff_until
+
+            if reset_at is not None and now_ep >= reset_at and not in_backoff:
+                pstate["wake_reason"] = "reset_time"
+                _persist_quota(force_status=True)
+                _append_runner_log(files, f"quota-wait waking at parsed reset time ({reset_at})")
+                return "wake", "reset_time"
+
+            if now_ep >= deadline_ep:
+                final_res = _run_one_quota_probe(force=True)
+                ctrl_after = _check_controls()
+                if ctrl_after is not None:
+                    return ctrl_after
+                if final_res.get("available") and not in_backoff:
+                    pstate["wake_reason"] = "quota_available"
+                    _persist_quota(force_status=True)
+                    _append_runner_log(
+                        files,
+                        f"quota-wait final probe at deadline showed available ({format_quota_summary(final_res)}); waking",
+                    )
+                    return "wake", "quota_available"
+                waited_h = round(max(0.0, now_ep - float(pstate["quota_started_at"])) / 3600.0, 2)
+                max_h = float(pstate.get("quota_max_hours") or DEFAULT_QUOTA_MAX_HOURS)
+                msg = (
+                    f"Quota remained exhausted after waiting {waited_h}h (max {max_h:g}h); "
+                    f"last {format_quota_summary(pstate.get('quota'))}."
+                )
+                _append_runner_log(files, f"quota-wait expired: {msg}")
+                return "quota_timeout", msg
+
+            if now_m >= next_poll_mono:
+                res = _run_one_quota_probe(force=False)
+                last_hb = time.monotonic()
+                ctrl_after = _check_controls()
+                if ctrl_after is not None:
+                    return ctrl_after
+                if res.get("available"):
+                    if not in_backoff:
+                        pstate["wake_reason"] = "quota_available"
+                        _persist_quota(force_status=True)
+                        _append_runner_log(
+                            files,
+                            f"quota-wait waking: {format_quota_summary(res)}",
+                        )
+                        return "wake", "quota_available"
+                    _append_runner_log(
+                        files,
+                        f"quota probe available ({format_quota_summary(res)}) but in contradiction backoff "
+                        f"until {backoff_until}",
+                    )
+                next_poll_mono = time.monotonic() + _quota_sleep_seconds(poll_seconds)
+
+            if now_m - last_title >= _TITLE_REFRESH_S:
+                last_title = now_m
+                sup_state["last_title_refresh_mono"] = now_m
+                updated_cs = _refresh_claude_session_title(sw, spec, jobs_index_dir)
+                if updated_cs is not None:
+                    _safe_sw_update(sw, force=True, claude_session=updated_cs)
+
+            if now_m - last_hb >= 10.0:
+                last_hb = now_m
+                if not _safe_sw_update(sw, force=True) and sw.externally_terminated:
+                    return "external", None
+
+            consec_errors = 0
+            first_error_mono = None
+        except Exception as exc:  # noqa: BLE001 - transient I/O errors must not kill a long quota wait
+            consec_errors += 1
+            now_err = time.monotonic()
+            if first_error_mono is None:
+                first_error_mono = now_err
+            _append_runner_log(
+                files,
+                f"quota-wait tick error #{consec_errors}: {type(exc).__name__}: {redact_emails(exc)}",
+            )
+            if (consec_errors >= _PARK_MAX_CONSEC_TICK_ERRORS
+                    and (now_err - first_error_mono) >= _PARK_MAX_ERROR_WINDOW_S):
+                raise RuntimeError(
+                    f"Quota-wait poll loop failed {consec_errors} consecutive times: {type(exc).__name__}: {redact_emails(exc)}"
+                ) from exc
+
+        sleep_for = _PARK_TICK_SLICE_S
+        now_s = time.time()
+        for target_ep in (deadline_ep, reset_at, backoff_until):
+            if target_ep is not None:
+                rem = target_ep - now_s
+                if 0 < rem < sleep_for:
+                    sleep_for = max(0.05, rem)
+        rem_poll = next_poll_mono - time.monotonic()
+        if 0 < rem_poll < sleep_for:
+            sleep_for = max(0.05, rem_poll)
+        time.sleep(sleep_for)
+
+
 def _execute(
     spec: dict[str, Any],
     files: JobFiles,
@@ -2660,6 +3182,7 @@ def _execute(
     locks: _LockHolder,
     *,
     recovered_park_state: Optional[dict[str, Any]] = None,
+    continue_state: Optional[dict[str, Any]] = None,
 ) -> None:
     sessions = SessionStore(Path(rt["sessions_file"]), Path(rt["locks_dir"]) / "sessions.lock")
     workspace = Path(spec["workspace_dir"])
@@ -2727,16 +3250,54 @@ def _execute(
         known_mcp_servers=servers.keys(),
     )
 
+    sw_init = sw.data
+    job_attempt = int(sw_init.get("attempt") or 1)
+    continues = int(sw_init.get("continues") or 0)
+    attempts_list: list[dict[str, Any]] = [
+        dict(a) for a in (sw_init.get("attempts") or []) if isinstance(a, dict)
+    ]
+
     pending_park: Optional[dict[str, Any]] = None
+    pending_park_just_entered = False
+    base_conversation_id: Optional[str] = None
+    continue_file_name: Optional[str] = None
+    continue_requested_model: Optional[str] = None
+    continue_model_fallback = False
+    continue_actual_model: Optional[str] = None
+    continue_model_recorded = False
+    executed_agy = False
+    wrote_attempt_marker = (job_attempt <= 1)
+    conv_lost_retried = False
+    conv_lost_occurred = False
+    conv_forked_occurred = False
+    skip_session_upsert = False
+    active_prompt_file = "prompt.md"
+
+    quota_started_at: Optional[float] = None
+    quota_deadline: Optional[float] = None
+    quota_resumes = 0
+    quota_seconds_total = 0.0
+    quota_contradictions = 0
+    quota_last_resume_at: Optional[float] = None
+    quota_terminal_error: Optional[str] = None
+    prompt_override: Optional[str] = None
+    pending_nudge_prompt: Optional[str] = None
+
     if recovered_park_state is not None:
         pending_park = dict(recovered_park_state)
         tracker.restore_snapshot(pending_park.get("tracker") or {})
         if not tracker.conversation_id and isinstance(pending_park.get("conversation_id"), str):
             tracker.conversation_id = pending_park["conversation_id"]
+        base_conversation_id = (
+            str(pending_park.get("base_conversation_id")).strip()
+            if isinstance(pending_park.get("base_conversation_id"), str) and str(pending_park.get("base_conversation_id")).strip()
+            else tracker.conversation_id
+        )
         sup_state = _restore_sup_state(pending_park.get("sup_state"), stall_seconds)
         initial_resume_id = pending_park.get("initial_resume_id")
         expected_conv = pending_park.get("expected_conv", initial_resume_id)
         session_upserted = bool(pending_park.get("session_upserted"))
+        skip_session_upsert = bool(pending_park.get("skip_session_upsert"))
         resumes = int(pending_park.get("resumes") or 0)
         park_count = int(pending_park.get("park_count") or 0)
         park_resumes = int(pending_park.get("park_resumes") or 0)
@@ -2746,6 +3307,101 @@ def _execute(
             [dict(x) for x in raw_prms if isinstance(x, dict)] if isinstance(raw_prms, list) else []
         )
         model_switch_disabled = bool(pending_park.get("model_switch_disabled"))
+        if isinstance(pending_park.get("attempt"), int) and not isinstance(pending_park.get("attempt"), bool):
+            job_attempt = int(pending_park["attempt"])
+        if isinstance(pending_park.get("continues"), int) and not isinstance(pending_park.get("continues"), bool):
+            continues = int(pending_park["continues"])
+        if isinstance(pending_park.get("attempts"), list) and pending_park["attempts"]:
+            attempts_list = [dict(a) for a in pending_park["attempts"] if isinstance(a, dict)]
+        if isinstance(pending_park.get("quota_started_at"), (int, float)):
+            quota_started_at = float(pending_park["quota_started_at"])
+        if isinstance(pending_park.get("quota_deadline"), (int, float)):
+            quota_deadline = float(pending_park["quota_deadline"])
+        quota_resumes = int(pending_park.get("quota_resumes") or 0)
+        quota_seconds_total = float(pending_park.get("quota_seconds_total") or 0.0)
+        quota_contradictions = int(pending_park.get("quota_contradictions") or 0)
+        if isinstance(pending_park.get("quota_last_resume_at"), (int, float)):
+            quota_last_resume_at = float(pending_park["quota_last_resume_at"])
+        raw_crm = pending_park.get("continue_requested_model")
+        if isinstance(raw_crm, str) and raw_crm.strip() in allowed_model_set:
+            continue_requested_model = raw_crm.strip()
+        if isinstance(pending_park.get("continue_file"), str) and pending_park["continue_file"].strip():
+            continue_file_name = pending_park["continue_file"].strip()
+        continue_model_recorded = bool(pending_park.get("continue_model_recorded"))
+        continue_model_fallback = bool(pending_park.get("continue_model_fallback"))
+        if isinstance(pending_park.get("continue_actual_model"), str):
+            continue_actual_model = pending_park["continue_actual_model"]
+        executed_agy = bool(pending_park.get("executed_agy", True))
+        conv_lost_retried = bool(pending_park.get("conv_lost_retried"))
+        conv_lost_occurred = bool(pending_park.get("conv_lost_occurred"))
+        conv_forked_occurred = bool(pending_park.get("conv_forked_occurred"))
+        if isinstance(pending_park.get("orig_prompt_file"), str) and pending_park["orig_prompt_file"].strip():
+            active_prompt_file = pending_park["orig_prompt_file"].strip()
+        wrote_attempt_marker = True
+    elif continue_state is not None:
+        base_conversation_id = str(continue_state["conversation_id"]).strip()
+        initial_resume_id = base_conversation_id
+        expected_conv = base_conversation_id
+        tracker.conversation_id = base_conversation_id
+        session_upserted = bool(continue_state.get("session_upserted"))
+        skip_session_upsert = bool(continue_state.get("session_advanced_by_other"))
+        sup_state = _restore_sup_state(continue_state.get("sup_state"), stall_seconds)
+        # Ensure stall alert IDs strictly increase across attempts.
+        max_naid = int(sup_state.get("next_alert_id") or 1)
+        for cand_naid in (continue_state.get("next_alert_id"), sw_init.get("next_alert_id")):
+            if isinstance(cand_naid, int) and not isinstance(cand_naid, bool) and cand_naid > max_naid:
+                max_naid = cand_naid
+        sup_state["next_alert_id"] = max_naid
+        # Mark pre-existing decisions from earlier attempts (including legacy v1.2 decisions lacking
+        # `attempt` whose timestamp is <= `reopened_at`, and `continue` records) as already applied so
+        # they never replay on the new attempt, while preserving any `set_stall` queued for THIS attempt.
+        reopened_ep_raw = sw_init.get("reopened_at")
+        reopened_ep: Optional[float] = (
+            float(reopened_ep_raw)
+            if isinstance(reopened_ep_raw, (int, float)) and not isinstance(reopened_ep_raw, bool)
+            else None
+        )
+        for d in read_supervisor_decisions(files):
+            did = d.get("id")
+            if did is None or isinstance(did, bool):
+                continue
+            act_d = str(d.get("action") or "").strip().lower()
+            d_att = d.get("attempt")
+            if act_d == "continue":
+                sup_state["applied_ids"].add(str(did))
+            elif isinstance(d_att, int) and not isinstance(d_att, bool):
+                if d_att < job_attempt:
+                    sup_state["applied_ids"].add(str(did))
+            else:
+                # Legacy decision with no `attempt` field: treat as belonging to an earlier attempt
+                # unless it was clearly written after this attempt reopened.
+                d_at = d.get("at")
+                if reopened_ep is None or not isinstance(d_at, (int, float)) or float(d_at) <= reopened_ep:
+                    sup_state["applied_ids"].add(str(did))
+        _apply_queued_set_stall(files, sup_state)
+        resumes = 0
+        park_count = int(continue_state.get("park_count") or 0)
+        park_resumes = int(continue_state.get("park_resumes") or 0)
+        parked_seconds_total = float(continue_state.get("parked_seconds_total") or 0.0)
+        raw_prms = continue_state.get("park_resume_models")
+        park_resume_models = (
+            [dict(x) for x in raw_prms if isinstance(x, dict)] if isinstance(raw_prms, list) else []
+        )
+        model_switch_disabled = bool(continue_state.get("model_switch_disabled"))
+        continue_file_name = str(continue_state["continue_file"]).strip()
+        active_prompt_file = continue_file_name
+        prompt_override = build_continue_pointer_prompt(files.dir / continue_file_name, attempt=job_attempt)
+        raw_cm = continue_state.get("model")
+        if isinstance(raw_cm, str) and raw_cm.strip():
+            cand_cm = raw_cm.strip()
+            if cand_cm in allowed_model_set:
+                continue_requested_model = cand_cm
+            else:
+                _append_runner_log(
+                    files,
+                    f"ignoring unsupported continue model={cand_cm!r}; keeping {spec['model']!r}",
+                )
+        wrote_attempt_marker = False
     else:
         initial_resume_id = sessions.get_conversation_id(spec.get("session_key"))
         expected_conv = initial_resume_id
@@ -2762,7 +3418,6 @@ def _execute(
     pending_park_resume_record = False
     last_fallback_reason: Optional[str] = None
 
-    prompt_override: Optional[str] = None
     stop: dict[str, Any] = {"kind": None, "reason": None, "nudge": None}
     returncode: Optional[int] = None
     spawn_error: Optional[str] = None
@@ -2949,21 +3604,265 @@ def _execute(
         _refresh_workstream_quiet(spec, rt, files)
         return True
 
+    def _handle_quota_park_cycle(pstate: dict[str, Any], *, just_entered: bool = False) -> bool:
+        """Poll `agy usage` until quota > 0 or reset time, gate <= 1 resume/min, acquire slot, resume."""
+        nonlocal quota_resumes, quota_seconds_total, quota_last_resume_at, quota_terminal_error
+        nonlocal prompt_override, active_prompt_file, stop, park_abort_error, externally_terminated
+
+        outcome_kind, detail = _poll_while_quota_parked(
+            spec=spec,
+            files=files,
+            sw=sw,
+            rt=rt,
+            sup_state=sup_state,
+            pstate=pstate,
+            jobs_index_dir=jobs_index_dir,
+            just_entered=just_entered,
+        )
+        if outcome_kind == "external":
+            externally_terminated = True
+            return False
+        if outcome_kind == "cancel":
+            quota_seconds_total = round(quota_seconds_total + max(0.0, _now() - float(pstate["since"])), 1)
+            tracker.result = None
+            stop = {"kind": "cancel", "reason": detail or "Cancelled while quota-parked.", "nudge": None}
+            return False
+        if outcome_kind == "quota_timeout":
+            quota_seconds_total = round(quota_seconds_total + max(0.0, _now() - float(pstate["since"])), 1)
+            tracker.result = None
+            quota_terminal_error = redact_emails(detail or "Quota wait cap exceeded.")
+            return False
+
+        wake_reason = str(detail or pstate.get("wake_reason") or "quota_available")
+        pstate["wake_reason"] = wake_reason
+        pstate["sup_state"] = _serialize_sup_state(sup_state)
+        try:
+            atomic_write_json(files.park_state, pstate)
+        except OSError:
+            pass
+
+        cap = max(1, min(int(rt.get("max_concurrent_jobs") or MAX_CONCURRENT_CAP), MAX_CONCURRENT_CAP))
+        reserved = effective_reserved_slots(rt.get("reserved_slots", 0))
+        priority = normalize_priority_safe(spec.get("priority"))
+        raw_gap = rt.get("quota_resume_gap_seconds")
+        try:
+            gap = float(raw_gap) if raw_gap is not None and not isinstance(raw_gap, bool) else float(DEFAULT_QUOTA_RESUME_GAP_SEC)
+        except (TypeError, ValueError):
+            gap = float(DEFAULT_QUOTA_RESUME_GAP_SEC)
+        if not math.isfinite(gap) or gap < 0:
+            gap = float(DEFAULT_QUOTA_RESUME_GAP_SEC)
+
+        locks_dir = Path(rt["locks_dir"])
+        # Gate-then-slot-then-CAS-gate ordering: NEVER hold a concurrency slot while sleeping on the 1/min gate.
+        while True:
+            last_gate_hb = 0.0
+            while True:
+                if sw.externally_terminated or is_terminal_value(read_status(files).get("status")):
+                    externally_terminated = True
+                    return False
+                saw_c, c_note, _, changed, logs = _apply_park_supervisor_decisions(
+                    files, sup_state, park_count, allow_unpark=False,
+                )
+                for lm in logs:
+                    _append_runner_log(files, lm)
+                if saw_c or files.cancel.exists():
+                    quota_seconds_total = round(quota_seconds_total + max(0.0, _now() - float(pstate["since"])), 1)
+                    tracker.result = None
+                    reason = _cancel_reason(files) or (f"Cancelled: {c_note}" if c_note else "Cancelled while waiting on quota resume gate.")
+                    stop = {"kind": "cancel", "reason": reason, "nudge": None}
+                    return False
+                rem_gate = quota_gate_remaining(state_dir, min_gap_seconds=gap)
+                if rem_gate <= 0.0:
+                    break
+                now_gm = time.monotonic()
+                if changed or (now_gm - last_gate_hb) >= 5.0:
+                    last_gate_hb = now_gm
+                    gate_msg = f"parked: quota ready ({wake_reason}); waiting {rem_gate:.0f}s for global resume gate (<=1/min)"
+                    _safe_sw_update(
+                        sw, force=True, status=JobStatus.PARKED.value,
+                        parked=_build_status_parked(pstate), waiting_for=gate_msg,
+                    )
+                time.sleep(min(_PARK_TICK_SLICE_S, max(0.05, rem_gate)))
+
+            wait_msg = _slot_wait_message(cap, reserved, priority, suffix=f"to resume after quota wait ({wake_reason})")
+            _safe_sw_update(
+                sw, force=True, status=JobStatus.PARKED.value,
+                parked=_build_status_parked(pstate), waiting_for=wait_msg,
+            )
+            slot_lock, s_cancel, s_ext, s_cnote = _acquire_slot_lock(
+                spec, files, sw, wait_label=wait_msg, sup_state=sup_state, park_state=pstate,
+            )
+            if s_ext:
+                externally_terminated = True
+                return False
+            if s_cancel:
+                quota_seconds_total = round(quota_seconds_total + max(0.0, _now() - float(pstate["since"])), 1)
+                tracker.result = None
+                reason = _cancel_reason(files) or (f"Cancelled: {s_cnote}" if s_cnote else "Cancelled while unparking from quota wait.")
+                stop = {"kind": "cancel", "reason": reason, "nudge": None}
+                return False
+            locks.slot = slot_lock
+
+            claimed, rem_wait = try_claim_quota_resume_gate(
+                state_dir, locks_dir, str(spec["job_id"]), min_gap_seconds=gap,
+            )
+            if claimed:
+                break
+            locks.release_slot()
+            _append_runner_log(
+                files,
+                f"quota resume gate claimed by another job ({rem_wait:.1f}s remaining); released slot and retrying",
+            )
+            _safe_sw_update(
+                sw, force=True, status=JobStatus.PARKED.value,
+                parked=_build_status_parked(pstate),
+                waiting_for=f"parked: quota ready ({wake_reason}); waiting {rem_wait:.0f}s for global resume gate (<=1/min)",
+            )
+            time.sleep(min(_PARK_TICK_SLICE_S, max(0.05, rem_wait)))
+
+        # Guard against mixed-version post-reboot interleaving on the same session_key.
+        skey = spec.get("session_key")
+        if skey and session_upserted and not skip_session_upsert:
+            cur_sess = sessions.get(skey)
+            if isinstance(cur_sess, dict):
+                other_jid = cur_sess.get("last_job_id")
+                if other_jid and other_jid != spec["job_id"]:
+                    tracker.result = None
+                    park_abort_error = (
+                        f"Cannot resume quota-parked job: session '{skey}' was advanced by another job "
+                        f"({other_jid}) while the parked runner was down."
+                    )
+                    _remove_park_state(files)
+                    _clear_recover_stamp(files)
+                    return False
+
+        _apply_queued_set_stall(files, sup_state)
+        c_drain = _drain_pending_decisions(files, sup_state, include_non_cancel=True, ignore_tag="quota-parked")
+        if files.cancel.exists() or c_drain is not None:
+            quota_seconds_total = round(quota_seconds_total + max(0.0, _now() - float(pstate["since"])), 1)
+            tracker.result = None
+            reason = _cancel_reason(files) or (f"Cancelled: {c_drain}" if c_drain else "Cancelled while resuming from quota wait.")
+            stop = {"kind": "cancel", "reason": reason, "nudge": None}
+            return False
+
+        woke_at = _now()
+        waited_s = max(0.0, woke_at - float(pstate["since"]))
+        quota_seconds_total = round(quota_seconds_total + waited_s, 1)
+        quota_resumes += 1
+        quota_last_resume_at = woke_at
+
+        eff_conv = tracker.conversation_id if conv_lost_retried else (tracker.conversation_id or base_conversation_id)
+        had_turn_init = bool(pstate.get("had_turn_init", pstate.get("had_conversation")))
+        has_conv = bool(had_turn_init and eff_conv)
+        if has_conv:
+            q_resume_file = files.dir / f"quota_resume_{quota_resumes}.md"
+            q_doc = build_quota_resume_document(
+                job_id=spec["job_id"],
+                quota_resume_num=quota_resumes,
+                waited_seconds=waited_s,
+                wake_reason=wake_reason,
+                quota_info=pstate.get("quota") if isinstance(pstate.get("quota"), dict) else None,
+                prompt_file=files.prompt,
+                recent_trace=list(tracker.trace),
+                wake_note=pstate.get("wake_note"),
+                wake_message=pstate.get("wake_message"),
+            )
+            write_err: Optional[OSError] = None
+            for _w_try in range(5):
+                try:
+                    q_resume_file.write_text(q_doc, encoding="utf-8", newline="\n")
+                    write_err = None
+                    break
+                except OSError as exc:
+                    write_err = exc
+                    time.sleep(0.1)
+            if write_err is not None:
+                tracker.result = None
+                park_abort_error = f"Could not write {q_resume_file.name} before quota resume: {write_err}"
+                return False
+            prompt_override = build_quota_resume_pointer_prompt(q_resume_file)
+            active_prompt_file = q_resume_file.name
+        else:
+            # 429 occurred before `init`: replay the undelivered turn prompt (continue doc, nudge prompt,
+            # conv_lost_recovery.md, or original brief) so instructions are never lost.
+            orig_override = pstate.get("orig_prompt_override")
+            orig_pf = str(pstate.get("orig_prompt_file") or "prompt.md").strip()
+            active_prompt_file = orig_pf
+            if isinstance(orig_override, str) and orig_override.strip():
+                prompt_override = orig_override
+            elif orig_pf == "prompt.md":
+                prompt_override = None
+            elif orig_pf.startswith("continue_"):
+                prompt_override = build_continue_pointer_prompt(files.dir / orig_pf, attempt=job_attempt)
+            elif orig_pf == "conv_lost_recovery.md":
+                prompt_override = (
+                    f"The previous conversation was unavailable. Read the recovery instructions in the local "
+                    f"UTF-8 file `{(files.dir / orig_pf).as_posix()}` and finish this job. Return a final JSON report "
+                    f"matching the enforced schema."
+                )
+            else:
+                prompt_override = build_quota_resume_pointer_prompt(files.dir / orig_pf)
+
+        _append_runner_log(
+            files,
+            f"resuming conversation={eff_conv or 'none'} "
+            f"from quota-wait (quota_resume #{quota_resumes}, reason={wake_reason}, "
+            f"waited={waited_s:.1f}s, prompt={active_prompt_file}, replay={not has_conv})",
+        )
+        if not _remove_park_state(files):
+            tracker.result = None
+            park_abort_error = (
+                "Could not clear park_state.json before resuming from quota wait "
+                "(at-most-once resume guard aborted spawn)."
+            )
+            return False
+        _clear_recover_stamp(files)
+        upd_ok = _safe_sw_update(
+            sw,
+            force=True,
+            status=JobStatus.RUNNING.value,
+            parked=None,
+            quota_resumes=quota_resumes,
+            quota_seconds_total=quota_seconds_total,
+            active_tool=None,
+            waiting_for=f"starting resumed agy after quota wait ({wake_reason})",
+            supervisor_log=list(sup_state["supervisor_log"]) if sup_state["supervisor_log"] else [],
+        )
+        if not upd_ok and sw.externally_terminated:
+            externally_terminated = True
+            return False
+        _refresh_workstream_quiet(spec, rt, files)
+        return True
+
     while True:
         if pending_park is not None:
             cur_park = pending_park
+            just_ent = pending_park_just_entered
             pending_park = None
-            if not _handle_park_cycle(cur_park):
-                break
+            pending_park_just_entered = False
+            if cur_park.get("kind") == "quota":
+                if not _handle_quota_park_cycle(cur_park, just_entered=just_ent):
+                    break
+            else:
+                if not _handle_park_cycle(cur_park):
+                    break
 
         conv_to_resume = tracker.conversation_id or initial_resume_id
-        attempt_model = (
-            configured_park_resume_model
-            if (park_resumes > 0 and configured_park_resume_model and not model_switch_disabled)
-            else spec["model"]
-        )
+        if park_resumes > 0 and configured_park_resume_model and not model_switch_disabled:
+            attempt_model = configured_park_resume_model
+        elif continue_requested_model and not model_switch_disabled:
+            attempt_model = continue_requested_model
+        else:
+            attempt_model = spec["model"]
+
+        if continue_state is not None and not executed_agy:
+            if not _remove_continue_state(files):
+                _append_runner_log(files, "warning: could not unlink continue_state.json before spawn")
+
         pre_attempt_tool_calls = tracker.tool_calls
         pre_attempt_step_err_n = len(tracker.step_errors)
+        turn_started_mono = time.monotonic()
+        should_write_marker = (job_attempt > 1 and not wrote_attempt_marker)
         cmd = build_agy_command(
             agy_argv=agy_argv,
             prompt_file=files.prompt,
@@ -2997,37 +3896,61 @@ def _execute(
             park_resumes=park_resumes,
             parked_seconds_total=parked_seconds_total,
             active_model=attempt_model,
+            job_attempt=job_attempt,
+            write_attempt_marker=should_write_marker,
         )
         if sw.externally_terminated:
             externally_terminated = True
             break
         if spawn_error is not None:
             break
+        wrote_attempt_marker = True
+        if tracker.turn_init_seen:
+            pending_nudge_prompt = None
+        if not executed_agy:
+            executed_agy = True
+            for a_ent in reversed(attempts_list):
+                if a_ent.get("attempt") == job_attempt:
+                    a_ent["executed"] = True
+                    break
+
+        if (conv_to_resume and tracker.conversation_id
+                and tracker.conversation_id != conv_to_resume
+                and not conv_lost_retried):
+            conv_forked_occurred = True
+            _append_runner_log(
+                files,
+                f"WARNING: conversation forked on resume (requested={conv_to_resume}, got={tracker.conversation_id})",
+            )
 
         res_status = str((tracker.result or {}).get("status", "")).upper()
         stop_kind = stop.get("kind")
 
-        # If a switched-model park resume fails without SUCCESS and without running any tools (excluding
+        # Read attempt error channels once for switch-fallback, conv-lost recovery, and quota interception.
+        _, part_err = _read_stderr_slice(files.stderr, stderr_offset)
+        new_step_errs = " ".join(tracker.step_errors[pre_attempt_step_err_n:])
+        err_blob = " ".join(
+            str(x) for x in ((tracker.result or {}).get("error"), part_err, new_step_errs) if x
+        )
+
+        # If a switched-model park/continue resume fails without SUCCESS and without running any tools (excluding
         # auth/quota/conversation-lost errors where retrying on the original model cannot help), fall back
         # once to the job's original model regardless of exact refusal wording and disable further switches.
         if (
-            park_resumes > 0
+            (park_resumes > 0 or continue_requested_model is not None)
             and attempt_model != spec["model"]
             and res_status != "SUCCESS"
             and stop_kind is None
             and tracker.tool_calls == pre_attempt_tool_calls
         ):
-            _, part_err = _read_stderr_slice(files.stderr, stderr_offset)
-            new_step_errs = " ".join(tracker.step_errors[pre_attempt_step_err_n:])
-            err_blob = " ".join(
-                str(x) for x in ((tracker.result or {}).get("error"), part_err, new_step_errs) if x
-            )
             is_known_non_switch = bool(
                 classify_failure(err_blob) is not None or _CONV_LOST_RE.search(err_blob)
             )
             if not is_known_non_switch:
                 model_switch_disabled = True
-                snippet = " ".join(err_blob.split())[:220]
+                if continue_requested_model is not None and park_resumes == 0:
+                    continue_model_fallback = True
+                snippet = redact_emails(" ".join(err_blob.split()))[:220]
                 if _MODEL_SWITCH_ERR_RE.search(err_blob):
                     last_fallback_reason = snippet or f"model switch to '{attempt_model}' rejected"
                 elif tracker.init_model is None:
@@ -3043,16 +3966,79 @@ def _execute(
                         f"retried with original model '{spec['model']}'"
                     )[:240]
                 del tracker.step_errors[pre_attempt_step_err_n:]
+                label_ctx = f"park_resume #{park_resumes}" if park_resumes > 0 else f"continue attempt #{job_attempt}"
                 _append_runner_log(
                     files,
-                    f"park_resume #{park_resumes} with '{attempt_model}' failed without tool calls; "
+                    f"{label_ctx} with '{attempt_model}' failed without tool calls; "
                     f"falling back to original model '{spec['model']}' ({last_fallback_reason})",
                 )
                 _safe_sw_update(
                     sw, force=True, current_model=spec["model"],
-                    waiting_for=f"retrying park resume #{park_resumes} with original model '{spec['model']}'",
+                    waiting_for=f"retrying {label_ctx} with original model '{spec['model']}'",
                 )
                 continue
+
+        if continue_requested_model is not None and not continue_model_recorded:
+            observed_cm = tracker.init_model
+            orig_m = str(spec["model"])
+            continue_actual_model = observed_cm or attempt_model
+            if (attempt_model.casefold() != orig_m.casefold()
+                    and observed_cm is not None
+                    and observed_cm.casefold() == orig_m.casefold()):
+                model_switch_disabled = True
+                continue_model_fallback = True
+                _append_runner_log(
+                    files,
+                    f"agy init reported original model '{observed_cm}' instead of requested '{attempt_model}' "
+                    f"on continue attempt #{job_attempt}; keeping original model",
+                )
+            continue_model_recorded = True
+
+        # One-time fresh-conversation recovery if `--conversation <id>` is lost (e.g. after account switch).
+        if (
+            conv_to_resume
+            and not conv_lost_retried
+            and res_status != "SUCCESS"
+            and stop_kind is None
+            and tracker.tool_calls == pre_attempt_tool_calls
+            and _CONV_LOST_RE.search(err_blob)
+        ):
+            conv_lost_retried = True
+            conv_lost_occurred = True
+            ev_prev = load_evidence(files.stream, fuse_name=str(rt.get("fuse_mcp_name") or "ztc-fuse"))
+            prev_cmds = [str(s.get("command") or "") for s in ev_prev.steps if s.get("command")]
+            extra_f = (files.dir / active_prompt_file) if active_prompt_file != "prompt.md" else None
+            rec_file = files.dir / "conv_lost_recovery.md"
+            rec_doc = build_conv_lost_recovery_document(
+                job_id=spec["job_id"],
+                prompt_file=files.prompt,
+                extra_file=extra_f,
+                writes=ev_prev.writes,
+                commands=prev_cmds,
+                reason=redact_emails(err_blob)[:220],
+            )
+            try:
+                rec_file.write_text(rec_doc, encoding="utf-8", newline="\n")
+                tracker.conversation_id = None
+                initial_resume_id = None
+                prompt_override = (
+                    f"The previous conversation was unavailable. Read the recovery instructions in the local "
+                    f"UTF-8 file `{rec_file.as_posix()}` and finish this job. Return a final JSON report "
+                    f"matching the enforced schema."
+                )
+                active_prompt_file = rec_file.name
+                del tracker.step_errors[pre_attempt_step_err_n:]
+                _append_runner_log(
+                    files,
+                    f"conversation {conv_to_resume} unavailable; retrying once in a fresh conversation ({rec_file.name})",
+                )
+                _safe_sw_update(
+                    sw, force=True,
+                    waiting_for="previous conversation unavailable; retrying once in a fresh conversation",
+                )
+                continue
+            except OSError as exc:
+                _append_runner_log(files, f"could not write {rec_file.name} for conversation-lost recovery: {exc}")
 
         if park_resumes > 0 and pending_park_resume_record:
             requested_m = configured_park_resume_model or spec["model"]
@@ -3200,10 +4186,16 @@ def _execute(
                 pstate_obj: dict[str, Any] = {
                     "version": 1,
                     "active": True,
+                    "kind": "remote",
+                    "attempt": job_attempt,
+                    "continues": continues,
+                    "attempts": list(attempts_list),
                     "conversation_id": tracker.conversation_id,
+                    "base_conversation_id": base_conversation_id or tracker.conversation_id,
                     "initial_resume_id": initial_resume_id,
                     "expected_conv": expected_conv,
                     "session_upserted": session_upserted,
+                    "skip_session_upsert": skip_session_upsert,
                     "since": since_ep,
                     "until": until_ep,
                     "max_hours": norm_park["max_hours"],
@@ -3241,6 +4233,22 @@ def _execute(
                     "park_resume_models": list(park_resume_models),
                     "model_switch_disabled": bool(model_switch_disabled),
                     "resumes": resumes,
+                    "quota_started_at": quota_started_at,
+                    "quota_deadline": quota_deadline,
+                    "quota_resumes": quota_resumes,
+                    "quota_seconds_total": quota_seconds_total,
+                    "quota_contradictions": quota_contradictions,
+                    "quota_last_resume_at": quota_last_resume_at,
+                    "continue_requested_model": continue_requested_model,
+                    "continue_file": continue_file_name,
+                    "continue_model_recorded": continue_model_recorded,
+                    "continue_model_fallback": continue_model_fallback,
+                    "continue_actual_model": continue_actual_model,
+                    "executed_agy": executed_agy,
+                    "conv_lost_retried": conv_lost_retried,
+                    "conv_lost_occurred": conv_lost_occurred,
+                    "conv_forked_occurred": conv_forked_occurred,
+                    "orig_prompt_file": active_prompt_file,
                     "last_check": None,
                     "states": {},
                     "host_errors": {},
@@ -3270,7 +4278,7 @@ def _execute(
 
                 park_count = next_park_count
                 # Upsert sessions.json (best-effort) once on first park for multi-day durability.
-                if spec.get("session_key") and tracker.conversation_id:
+                if spec.get("session_key") and tracker.conversation_id and not skip_session_upsert:
                     try:
                         if not session_upserted:
                             srec = sessions.upsert(
@@ -3299,7 +4307,7 @@ def _execute(
 
                 # Reload from disk (exercises recovery serialization on every park).
                 reloaded = read_json(files.park_state, default=None)
-                if _valid_park_state_snapshot(reloaded, spec=spec):
+                if _valid_park_state_snapshot(reloaded, spec=spec, expected_attempt=job_attempt):
                     pstate_obj = dict(reloaded)
 
                 park_status_fields: dict[str, Any] = {
@@ -3367,7 +4375,249 @@ def _execute(
                     f"slot released, session lock kept): {summarize_wait_for(norm_park['wait_for'], {})}",
                 )
                 pending_park = pstate_obj
+                pending_park_just_entered = False
                 continue
+
+        # Automatic quota recovery: when a turn ends in QUOTA_EXCEEDED and `park_policy != "off"`,
+        # enter a PARKED quota-wait (slot released, session lock kept), poll `agy usage` read-only
+        # every `quota_poll_seconds` (default 5 min), and resume when quota > 0 or at parsed reset time.
+        if stop_kind is None and res_status != "SUCCESS":
+            classified_q = classify_failure(err_blob)
+            if classified_q is not None and classified_q[0] == JobStatus.QUOTA_EXCEEDED:
+                raw_qmax = rt.get("quota_max_hours")
+                try:
+                    q_max_h = float(raw_qmax) if raw_qmax is not None and not isinstance(raw_qmax, bool) else float(DEFAULT_QUOTA_MAX_HOURS)
+                except (TypeError, ValueError):
+                    q_max_h = float(DEFAULT_QUOTA_MAX_HOURS)
+                if not math.isfinite(q_max_h) or q_max_h < 0:
+                    q_max_h = float(DEFAULT_QUOTA_MAX_HOURS)
+                raw_qpoll = rt.get("quota_poll_seconds")
+                try:
+                    q_poll_s = float(raw_qpoll) if raw_qpoll is not None and not isinstance(raw_qpoll, bool) else float(DEFAULT_QUOTA_POLL_SEC)
+                except (TypeError, ValueError):
+                    q_poll_s = float(DEFAULT_QUOTA_POLL_SEC)
+                if not math.isfinite(q_poll_s) or q_poll_s <= 0:
+                    q_poll_s = float(DEFAULT_QUOTA_POLL_SEC)
+
+                if park_policy != "off" and q_max_h > 0:
+                    drained_note = _drain_cancel_decisions(files, sup_state)
+                    if files.cancel.exists() or drained_note is not None:
+                        tracker.result = None
+                        stop = {
+                            "kind": "cancel",
+                            "reason": _cancel_reason(files) or (f"Cancelled: {drained_note}" if drained_note else "Cancelled."),
+                            "nudge": None,
+                        }
+                        break
+
+                    now_ep = _now()
+                    turn_dur = time.monotonic() - turn_started_mono
+                    if turn_dur >= QUOTA_PROGRESS_RESET_S:
+                        quota_contradictions = 0
+                    elif quota_last_resume_at is not None and (now_ep - quota_last_resume_at) <= QUOTA_CONTRADICTION_WINDOW_S:
+                        quota_contradictions += 1
+                    else:
+                        quota_contradictions = 0
+
+                    if quota_started_at is None or quota_deadline is None:
+                        quota_started_at = now_ep
+                        quota_deadline = round(quota_started_at + q_max_h * 3600.0, 2)
+                        if spec.get("colab") is True:
+                            rem_h = remaining_budget_hours_for_job(
+                                state_dir, str(spec["job_id"]), float(spec.get("colab_budget_cu") or 20.0)
+                            )
+                            if rem_h is not None:
+                                b_until = round(now_ep + max(0.0, rem_h) * 3600.0, 2)
+                                if b_until < quota_deadline:
+                                    quota_deadline = b_until
+
+                    if quota_contradictions >= MAX_QUOTA_CONTRADICTIONS:
+                        quota_terminal_error = redact_emails(
+                            f"Quota exhausted: agy returned QUOTA_EXCEEDED {quota_contradictions} times "
+                            f"shortly after quota-wait resume; stopping automatic retries. {classified_q[1]}"
+                        )
+                        break
+                    if quota_resumes >= MAX_QUOTA_RESUMES_PER_ATTEMPT:
+                        quota_terminal_error = redact_emails(
+                            f"Quota exhausted: reached max {MAX_QUOTA_RESUMES_PER_ATTEMPT} automatic "
+                            f"quota resumes in this attempt. {classified_q[1]}"
+                        )
+                        break
+                    if now_ep >= quota_deadline:
+                        quota_terminal_error = redact_emails(
+                            f"Quota exhausted: cumulative quota wait cap ({q_max_h:g}h) reached. {classified_q[1]}"
+                        )
+                        break
+
+                    # Clear any open/acked stall alert before entering quota-wait PARKED.
+                    if (isinstance(sup_state["stall_alert"], dict)
+                            and sup_state["stall_alert"].get("state") in ("open", "acked")):
+                        cl_al = dict(sup_state["stall_alert"])
+                        cl_al["state"] = "cleared"
+                        cl_al["cleared_at"] = now_ep
+                        sup_state["stall_alert"] = cl_al
+                        sup_state["last_stall"] = _compact_last_stall(cl_al)
+                    sup_state["backstop_nudges"] = 0
+                    sup_state["wait_until_mono"] = None
+                    sup_state["alert_opened_mono"] = None
+                    _apply_queued_set_stall(files, sup_state)
+                    _drain_pending_decisions(
+                        files, sup_state, include_non_cancel=True, ignore_tag="quota cutoff (entering PARKED)",
+                    )
+
+                    error_reset_at = parse_quota_reset_epoch(err_blob, now_epoch=now_ep)
+                    backoff_until: Optional[float] = None
+                    if quota_contradictions > 0:
+                        base_bo = 60.0 if q_poll_s >= 5.0 else max(0.1, q_poll_s)
+                        bo_s = min(MAX_QUOTA_BACKOFF_S, max(q_poll_s, base_bo * (2 ** (quota_contradictions - 1))))
+                        backoff_until = round(now_ep + bo_s, 2)
+
+                    q_group = model_usage_group(attempt_model) or "gemini"
+                    q_conv = tracker.conversation_id if conv_lost_retried else (tracker.conversation_id or base_conversation_id)
+                    q_got_init = bool(tracker.turn_init_seen)
+                    q_wait_for = [{"quota": {"group": q_group, "model": attempt_model}}]
+                    q_summary = redact_emails(classified_q[1])[:240]
+                    q_pstate: dict[str, Any] = {
+                        "version": 1,
+                        "active": True,
+                        "kind": "quota",
+                        "reason": "quota",
+                        "attempt": job_attempt,
+                        "continues": continues,
+                        "attempts": list(attempts_list),
+                        "conversation_id": q_conv,
+                        "base_conversation_id": None if conv_lost_retried else (base_conversation_id or q_conv),
+                        "had_conversation": bool(q_conv and q_got_init),
+                        "had_turn_init": q_got_init,
+                        "orig_prompt_file": active_prompt_file,
+                        "orig_prompt_override": (pending_nudge_prompt if (not q_got_init and pending_nudge_prompt) else None),
+                        "initial_resume_id": initial_resume_id,
+                        "expected_conv": expected_conv,
+                        "session_upserted": session_upserted,
+                        "skip_session_upsert": skip_session_upsert,
+                        "since": now_ep,
+                        "until": quota_deadline,
+                        "poll_seconds": q_poll_s,
+                        "wait_for": q_wait_for,
+                        "summary": q_summary,
+                        "quota_started_at": quota_started_at,
+                        "quota_deadline": quota_deadline,
+                        "quota_max_hours": q_max_h,
+                        "quota_error_reset_at": error_reset_at,
+                        "quota_backoff_until": backoff_until,
+                        "quota_group": q_group,
+                        "quota_model": attempt_model,
+                        "quota": {},
+                        "quota_resumes": quota_resumes,
+                        "quota_seconds_total": quota_seconds_total,
+                        "quota_contradictions": quota_contradictions,
+                        "quota_last_resume_at": quota_last_resume_at,
+                        "park_count": park_count,
+                        "park_resumes": park_resumes,
+                        "parked_seconds_total": parked_seconds_total,
+                        "park_resume_models": list(park_resume_models),
+                        "model_switch_disabled": bool(model_switch_disabled),
+                        "resumes": resumes,
+                        "continue_requested_model": continue_requested_model,
+                        "continue_file": continue_file_name,
+                        "continue_model_recorded": continue_model_recorded,
+                        "continue_model_fallback": continue_model_fallback,
+                        "continue_actual_model": continue_actual_model,
+                        "executed_agy": executed_agy,
+                        "conv_lost_retried": conv_lost_retried,
+                        "conv_lost_occurred": conv_lost_occurred,
+                        "conv_forked_occurred": conv_forked_occurred,
+                        "last_check": None,
+                        "states": {"quota": "exhausted"},
+                        "poll_errors": 0,
+                        "wake_reason": None,
+                        "wake_by": None,
+                        "wake_note": None,
+                        "wake_message": None,
+                        "tracker": tracker.to_snapshot(),
+                        "sup_state": _serialize_sup_state(sup_state),
+                    }
+                    try:
+                        atomic_write_json(files.park_state, q_pstate)
+                    except OSError as exc:
+                        _append_runner_log(files, f"quota park aborted on park_state write error: {exc}")
+                        break
+
+                    if spec.get("session_key") and q_conv and not skip_session_upsert:
+                        try:
+                            if not session_upserted:
+                                srec = sessions.upsert(
+                                    spec["session_key"], q_conv, spec["model"],
+                                    spec["workspace_dir"], spec["job_id"], JobStatus.PARKED.value,
+                                    expected_conversation_id=expected_conv, increment_turn=True,
+                                )
+                                if srec is not None:
+                                    session_upserted = True
+                                    expected_conv = q_conv
+                            else:
+                                sessions.upsert(
+                                    spec["session_key"], q_conv, spec["model"],
+                                    spec["workspace_dir"], spec["job_id"], JobStatus.PARKED.value,
+                                    expected_conversation_id=expected_conv, increment_turn=False,
+                                    expected_last_job_id=spec["job_id"],
+                                )
+                            q_pstate["session_upserted"] = session_upserted
+                            q_pstate["expected_conv"] = expected_conv
+                            atomic_write_json(files.park_state, q_pstate)
+                        except (OSError, TimeoutError) as exc:
+                            _append_runner_log(files, f"sessions.json upsert at quota-park entry skipped: {exc}")
+
+                    tracker.begin_attempt()
+                    q_status_fields: dict[str, Any] = {
+                        "status": JobStatus.PARKED.value,
+                        "waiting_for": f"parked: waiting on {format_quota_summary(None, reset_at=error_reset_at)}",
+                        "active_tool": None,
+                        "current_model": None,
+                        "agy_pid": None,
+                        "agy_identity": None,
+                        "conversation_id": q_conv,
+                        "session_upserted": session_upserted,
+                        "expected_conv": expected_conv,
+                        "tool_calls": tracker.tool_calls,
+                        "tool_errors": tracker.tool_errors,
+                        "recent_trace": list(tracker.trace),
+                        "launch_commands": tracker.launches[-10:],
+                        "tokens": tracker.tokens,
+                        "resumes": resumes,
+                        "quota_resumes": quota_resumes,
+                        "quota_seconds_total": round(quota_seconds_total, 1),
+                        "parked": _build_status_parked(q_pstate),
+                        "stall_minutes": sup_state["stall_minutes"],
+                    }
+                    if park_count > 0:
+                        q_status_fields["park_count"] = park_count
+                    if park_resumes > 0:
+                        q_status_fields["park_resumes"] = park_resumes
+                    if parked_seconds_total > 0:
+                        q_status_fields["parked_seconds_total"] = round(parked_seconds_total, 1)
+                    if sup_state["stall_alert"] is not None:
+                        q_status_fields["stall_alert"] = dict(sup_state["stall_alert"])
+                    if sup_state["last_stall"] is not None:
+                        q_status_fields["last_stall"] = dict(sup_state["last_stall"])
+                    if sup_state["supervisor_log"]:
+                        q_status_fields["supervisor_log"] = list(sup_state["supervisor_log"])
+                    _safe_sw_update(sw, force=True, **q_status_fields)
+                    if sw.externally_terminated:
+                        externally_terminated = True
+                        _remove_park_state(files)
+                        break
+
+                    # Release ONLY the concurrency slot; KEEP session_lock, queue_entry, and runner.lock.
+                    locks.release_slot()
+                    _refresh_workstream_quiet(spec, rt, files)
+                    _append_runner_log(
+                        files,
+                        f"entered PARKED (quota-wait, group={q_group}, poll={q_poll_s}s, "
+                        f"deadline={quota_deadline}, reset_at={error_reset_at}, slot released, session lock kept)",
+                    )
+                    pending_park = q_pstate
+                    pending_park_just_entered = True
+                    continue
 
         if stop_kind != "nudge":
             break
@@ -3408,6 +4658,7 @@ def _execute(
                 by=nudge_by,
                 supervisor_message=nudge_msg,
             )
+        pending_nudge_prompt = prompt_override
         _append_runner_log(
             files,
             f"resuming attempt #{resumes} after nudge by={nudge_by} idle={nudge_idle}s "
@@ -3432,13 +4683,19 @@ def _execute(
 
     _drain_pending_decisions(files, sup_state, include_non_cancel=True)
     full_stderr, attempt_stderr = _read_stderr_slice(files.stderr, stderr_offset)
+    full_stderr = redact_emails(full_stderr)
+    attempt_stderr = redact_emails(attempt_stderr)
     if park_abort_error is not None:
-        status, error = JobStatus.FAILED, park_abort_error
+        status, error = JobStatus.FAILED, redact_emails(park_abort_error)
+    elif quota_terminal_error is not None:
+        status, error = JobStatus.QUOTA_EXCEEDED, redact_emails(quota_terminal_error)
     elif spawn_error is not None:
         prefix = f"Resume #{resumes}: " if resumes else (f"Park resume #{park_resumes}: " if park_resumes else "")
-        status, error = JobStatus.FAILED, f"{prefix}{spawn_error}"
+        status, error = JobStatus.FAILED, redact_emails(f"{prefix}{spawn_error}")
     else:
         status, error = _final_status(stop, tracker, attempt_stderr, returncode, files)
+        if error:
+            error = redact_emails(error)
     if status == JobStatus.FAILED and last_park_context is not None and error and _CONV_LOST_RE.search(error):
         error = f"[park_resume_lost] {error}"
 
@@ -3451,7 +4708,7 @@ def _execute(
     if report is not None:
         _safe_sw_update(sw, force=True, waiting_for="cross-checking the report (verification)")
         extra_vflags = [(park_rejection["code"], park_rejection["text"])] if park_rejection else None
-        verification = _verify(spec, rt, files, tracker, report, extra_flags=extra_vflags)
+        verification = _verify(spec, rt, files, tracker, report, extra_flags=extra_vflags, job_attempt=job_attempt)
 
     # Record known-good agy version and supersede earlier failed turns only if not already externally terminated.
     disk_terminal = is_terminal_value(read_status(files).get("status"))
@@ -3497,10 +4754,56 @@ def _execute(
         sup_state["stall_alert"] = final_al
         sup_state["last_stall"] = _compact_last_stall(final_al)
 
+    if job_attempt > 1 and not executed_agy:
+        continues = max(0, continues - 1)
+    attempts_final = _finalize_attempts_list(
+        attempts_list,
+        job_attempt,
+        status=status.value,
+        outcome=outcome or None,
+        error=error,
+        tool_calls=tracker.tool_calls,
+        tokens=tracker.tokens,
+        actual_model=continue_actual_model,
+        model_fallback=continue_model_fallback,
+        executed=executed_agy,
+        conversation_lost=conv_lost_occurred,
+        conversation_forked=conv_forked_occurred,
+    )
+    final_conv_id = tracker.conversation_id or base_conversation_id
+
+    resolution_kwargs: Optional[dict[str, Any]] = None
+    if job_attempt > 1 and not disk_terminal and status == JobStatus.SUCCESS:
+        cand_st = dict(sw.data, status=status.value, attempt=job_attempt, continues=continues)
+        cand_full = {"status": status.value, "attempt": job_attempt, "report": report, "verification": verification}
+        if is_clean_success(files, cand_st, cand_full):
+            prior_non_clean = [
+                int(a["attempt"])
+                for a in attempts_final[:-1]
+                if isinstance(a.get("attempt"), int)
+                and (str(a.get("status") or "").upper() != JobStatus.SUCCESS.value
+                     or str(a.get("outcome") or "").strip().lower() != "success")
+            ]
+            if prior_non_clean or continues > 0:
+                resolved_nums = [
+                    int(a["attempt"]) for a in attempts_final[:-1] if isinstance(a.get("attempt"), int)
+                ]
+                resolution_kwargs = {
+                    "by": "auto",
+                    "resolved_by": "continue",
+                    "superseded_by": None,
+                    "attempt": job_attempt,
+                    "resolves_attempts": resolved_nums or list(range(1, job_attempt)),
+                    "note": f"resolved by continue attempt {job_attempt}",
+                    "overwrite": True,
+                }
+
     commit_fields: dict[str, Any] = {
         "status": status.value,
+        "attempt": job_attempt,
+        "continues": continues,
         "error": error,
-        "conversation_id": tracker.conversation_id,
+        "conversation_id": final_conv_id,
         "tool_calls": tracker.tool_calls,
         "tool_errors": tracker.tool_errors,
         "recent_trace": list(tracker.trace),
@@ -3511,9 +4814,16 @@ def _execute(
         "resumes": resumes,
         "agy_version": agy_version,
         "stall_minutes": sup_state["stall_minutes"],
+        "next_alert_id": int(sup_state.get("next_alert_id") or 1),
         "current_model": None,
         "parked": None,
     }
+    if attempts_final:
+        commit_fields["attempts"] = attempts_final
+    if quota_resumes > 0:
+        commit_fields["quota_resumes"] = quota_resumes
+    if quota_seconds_total > 0:
+        commit_fields["quota_seconds_total"] = round(quota_seconds_total, 1)
     if park_count > 0:
         commit_fields["park_count"] = park_count
     if park_resumes > 0:
@@ -3538,6 +4848,7 @@ def _execute(
     if updated_cs is not None:
         commit_fields["claude_session"] = updated_cs
     _remove_park_state(files)
+    _remove_continue_state(files)
     _clear_recover_stamp(files)
     # Reap all Colab runtimes owned by this job BEFORE committing terminal status (worker KillOnCloseJob
     # is already terminated). Sets per-job tombstone so late creates cannot sneak through.
@@ -3556,24 +4867,35 @@ def _execute(
                 _append_runner_log(files, f"appended {len(added_notes)} note suggestion(s) to notes_inbox.md")
         except Exception as exc:  # noqa: BLE001
             _append_runner_log(files, f"notes_inbox append failed: {exc}")
-    committed = sw.commit(spec, tracker, report, full_stderr, verification=verification, **commit_fields)
+    committed = sw.commit(
+        spec, tracker, report, full_stderr, verification=verification,
+        resolution_kwargs=resolution_kwargs, **commit_fields,
+    )
     # Run best-effort sessions.upsert AFTER commit (while session_lock is still held) so a transient
     # sessions.lock timeout can never drop a finished SUCCESS report, and externally terminated jobs
     # do not write a mismatched SUCCESS last_status.
-    if committed and spec.get("session_key") and tracker.conversation_id and park_abort_error is None:
+    if committed and spec.get("session_key") and final_conv_id and park_abort_error is None and not skip_session_upsert:
         try:
             if session_upserted:
                 sessions.upsert(
-                    spec["session_key"], tracker.conversation_id, spec["model"], spec["workspace_dir"],
+                    spec["session_key"], final_conv_id, spec["model"], spec["workspace_dir"],
                     spec["job_id"], status.value, expected_conversation_id=expected_conv,
                     increment_turn=False, expected_last_job_id=spec["job_id"],
                 )
             else:
-                sessions.upsert(
-                    spec["session_key"], tracker.conversation_id, spec["model"], spec["workspace_dir"],
-                    spec["job_id"], status.value, expected_conversation_id=expected_conv,
-                    increment_turn=True,
-                )
+                cur_s = sessions.get(spec["session_key"])
+                other_s = cur_s.get("last_job_id") if isinstance(cur_s, dict) else None
+                if job_attempt > 1 and other_s and other_s != spec["job_id"]:
+                    _append_runner_log(
+                        files,
+                        f"sessions.json upsert skipped after continue: session already advanced by {other_s}",
+                    )
+                else:
+                    sessions.upsert(
+                        spec["session_key"], final_conv_id, spec["model"], spec["workspace_dir"],
+                        spec["job_id"], status.value, expected_conversation_id=expected_conv,
+                        increment_turn=(job_attempt == 1),
+                    )
         except (OSError, TimeoutError) as exc:
             _append_runner_log(files, f"sessions.json upsert after commit failed: {exc}")
     if committed:
@@ -3668,11 +4990,14 @@ def _supersede_earlier_failures(spec: dict[str, Any], status_data: dict[str, Any
 
 def _verify(spec: dict[str, Any], rt: dict[str, Any], files: JobFiles, tracker: StreamTracker,
             report: dict[str, Any], *,
-            extra_flags: Optional[Iterable[tuple[str, str]]] = None) -> dict[str, Any]:
+            extra_flags: Optional[Iterable[tuple[str, str]]] = None,
+            job_attempt: int = 1) -> dict[str, Any]:
     """Cross-check the report against the job's own stream and the servers; never raises. Launches found in
     scripts the agent wrote and ran are added to tracker.launches (they keep running after the job)."""
     try:
-        ev = load_evidence(files.stream, fuse_name=str(rt.get("fuse_mcp_name") or "ztc-fuse"))
+        fuse_name = str(rt.get("fuse_mcp_name") or "ztc-fuse")
+        ev = load_evidence(files.stream, fuse_name=fuse_name)
+        ev_cur = load_evidence(files.stream, fuse_name=fuse_name, min_attempt=job_attempt) if job_attempt > 1 else None
         for item in script_launches(ev):
             if item not in tracker.launches:
                 tracker.launches.append(item)
@@ -3680,7 +5005,7 @@ def _verify(spec: dict[str, Any], rt: dict[str, Any], files: JobFiles, tracker: 
         # Leave job_end_epoch=None for live end-of-job checks so remote mtime compares directly against
         # remote NOW on the same clock without RTT skew; audit(reverify=True) passes saved finished_at.
         return verify_report(
-            report=report, ev=ev, job_id=spec["job_id"], read_only=bool(spec.get("read_only")),
+            report=report, ev=ev, current_ev=ev_cur, job_id=spec["job_id"], read_only=bool(spec.get("read_only")),
             fuse_mode=str(spec.get("fuse_review") or ("required" if spec.get("require_fuse_review") else "off")),
             artifacts_dir=str(files.dir / "artifacts"), ssh_hosts=spec.get("ssh_hosts") or [],
             launches=[x for x in tracker.launches if not x.startswith("[script ")], gq_root=rt.get("gq_root"),
@@ -3752,12 +5077,17 @@ def write_full_result(files: JobFiles, spec: dict[str, Any], status: dict[str, A
     payload: dict[str, Any] = {
         "job_id": spec.get("job_id") or status.get("job_id"),
         "status": status.get("status"),
+        "attempt": int(status.get("attempt") or 1),
         "title": spec.get("task_title") or status.get("title"),
         "model": spec.get("model") or status.get("model"),
         "priority": normalize_priority_safe(spec.get("priority") or status.get("priority")),
         "session_key": spec.get("session_key"),
         "conversation_id": status.get("conversation_id"),
     }
+    if status.get("continues"):
+        payload["continues"] = int(status["continues"])
+    if isinstance(status.get("attempts"), list) and status["attempts"]:
+        payload["attempts"] = [dict(a) for a in status["attempts"] if isinstance(a, dict)]
     if isinstance(spec.get("write_scope"), list):
         payload["write_scope"] = list(spec["write_scope"])
     bt = spec.get("brief_template") or status.get("brief_template")
@@ -3778,13 +5108,18 @@ def write_full_result(files: JobFiles, spec: dict[str, Any], status: dict[str, A
     if report is not None:
         payload["report"] = report
     else:
-        payload["error"] = status.get("error")
+        raw_err = status.get("error")
+        payload["error"] = redact_emails(raw_err) if isinstance(raw_err, str) and raw_err else raw_err
     if launches:
         payload["launch_commands"] = launches  # long-lived work started by the agent: check it even on failure
     payload["elapsed_seconds"] = _elapsed(status)
     payload["tool_calls"] = status.get("tool_calls", 0)
     if "resumes" in status:
         payload["resumes"] = int(status.get("resumes") or 0)
+    if status.get("quota_resumes"):
+        payload["quota_resumes"] = int(status["quota_resumes"])
+    if status.get("quota_seconds_total"):
+        payload["quota_seconds_total"] = round(float(status["quota_seconds_total"]), 1)
     if status.get("park_count"):
         payload["park_count"] = int(status["park_count"])
     if status.get("park_resumes"):
@@ -3821,9 +5156,9 @@ def write_full_result(files: JobFiles, spec: dict[str, Any], status: dict[str, A
     if report is None:
         payload["recent_trace"] = status.get("recent_trace") or []
         if tracker and tracker.last_text:
-            payload["last_agent_text"] = tracker.last_text[-800:]
+            payload["last_agent_text"] = redact_emails(tracker.last_text)[-800:]
         if stderr_text.strip():
-            payload["stderr_tail"] = stderr_text[-800:]
+            payload["stderr_tail"] = redact_emails(stderr_text)[-800:]
     payload["tool_errors"] = status.get("tool_errors", 0)
     payload["resumed_conversation_id"] = status.get("resumed_conversation_id")
     payload["usage"] = result.get("usage")
@@ -3842,18 +5177,32 @@ def _elapsed(status: dict[str, Any]) -> Optional[float]:
 
 def main(argv: Optional[list[str]] = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    if len(argv) != 1:
-        print("usage: python -m ztc_workfusion.runner <job_dir>", file=sys.stderr)
+    expected_attempt: Optional[int] = None
+    if len(argv) == 1:
+        job_dir_arg = argv[0]
+    elif len(argv) == 3 and argv[1] == "--attempt":
+        job_dir_arg = argv[0]
+        try:
+            expected_attempt = int(argv[2])
+        except ValueError:
+            print("usage: python -m ztc_workfusion.runner <job_dir> [--attempt N]", file=sys.stderr)
+            return 2
+        if expected_attempt < 1:
+            print("usage: python -m ztc_workfusion.runner <job_dir> [--attempt N]", file=sys.stderr)
+            return 2
+    else:
+        print("usage: python -m ztc_workfusion.runner <job_dir> [--attempt N]", file=sys.stderr)
         return 2
-    files = JobFiles(Path(argv[0]))
+    files = JobFiles(Path(job_dir_arg))
     lock = FileLock(files.runner_lock)
     if not lock.acquire(timeout=10.0):
         return 3  # another runner owns this job
     log_fh = open(files.runner_log, "a", encoding="utf-8")
     try:
-        log_fh.write(f"{utc_timestamp()} runner pid={os.getpid()} version={ztc_workfusion.__version__} start\n")
+        att_s = f" expected_attempt={expected_attempt}" if expected_attempt is not None else ""
+        log_fh.write(f"{utc_timestamp()} runner pid={os.getpid()} version={ztc_workfusion.__version__}{att_s} start\n")
         log_fh.flush()
-        run_job(files.dir)
+        run_job(files.dir, expected_attempt=expected_attempt)
         return 0
     except (KeyboardInterrupt, SystemExit) as exc:
         st = read_status(files)
@@ -3862,9 +5211,20 @@ def main(argv: Optional[list[str]] = None) -> int:
             return 130
         log_fh.write(traceback.format_exc())
         if not is_terminal_value(st.get("status")):
+            cur_att = int(st.get("attempt") or 1)
+            c_active = _valid_continue_state(read_json(files.continue_state, default=None), expected_attempt=cur_att)
+            _remove_continue_state(files)
+            err_msg = redact_emails(f"Runner interrupted: {type(exc).__name__}: {exc}")
             st.setdefault("tool_version", ztc_workfusion.__version__)
-            st.update(status=JobStatus.FAILED.value, finished_at=_now(), parked=None,
-                      error=f"Runner interrupted: {type(exc).__name__}: {exc}")
+            st.update(status=JobStatus.FAILED.value, finished_at=_now(), parked=None, error=err_msg)
+            if c_active:
+                st["continues"] = max(0, int(st.get("continues") or 1) - 1)
+            fin_att = _finalize_attempts_list(
+                st.get("attempts"), cur_att, status=JobStatus.FAILED.value, error=err_msg,
+                executed=(False if c_active else None),
+            )
+            if fin_att:
+                st["attempts"] = fin_att
             spec = read_json(files.spec) or {"job_id": st.get("job_id")}
             try:
                 write_full_result(files, spec, st, None, None)
@@ -3872,8 +5232,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 pass
             write_status(files, st)
             if isinstance(spec, dict) and spec.get("runtime"):
-                qe = _queue_entry(spec)
-                if qe is not None:
+                for qe in _all_queue_entries(spec, st):
                     _unlink_quiet(qe)
                 _refresh_workstream_quiet(spec, spec.get("runtime") or {}, files)
         return 1
@@ -3881,11 +5240,22 @@ def main(argv: Optional[list[str]] = None) -> int:
         log_fh.write(traceback.format_exc())
         st = read_status(files)
         if not is_terminal_value(st.get("status")):
+            cur_att = int(st.get("attempt") or 1)
+            c_active = _valid_continue_state(read_json(files.continue_state, default=None), expected_attempt=cur_att)
             _remove_park_state(files)
+            _remove_continue_state(files)
             _clear_recover_stamp(files)
+            err_msg = redact_emails(f"Runner crashed: {type(exc).__name__}: {exc}")
             st.setdefault("tool_version", ztc_workfusion.__version__)
-            st.update(status=JobStatus.FAILED.value, finished_at=_now(), parked=None,
-                      error=f"Runner crashed: {type(exc).__name__}: {exc}")
+            st.update(status=JobStatus.FAILED.value, finished_at=_now(), parked=None, error=err_msg)
+            if c_active:
+                st["continues"] = max(0, int(st.get("continues") or 1) - 1)
+            fin_att = _finalize_attempts_list(
+                st.get("attempts"), cur_att, status=JobStatus.FAILED.value, error=err_msg,
+                executed=(False if c_active else None),
+            )
+            if fin_att:
+                st["attempts"] = fin_att
             spec = read_json(files.spec) or {"job_id": st.get("job_id")}
             try:
                 write_full_result(files, spec, st, None, None)
@@ -3893,8 +5263,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 pass
             write_status(files, st)
             if isinstance(spec, dict) and spec.get("runtime"):
-                qe = _queue_entry(spec)
-                if qe is not None:
+                for qe in _all_queue_entries(spec, st):
                     _unlink_quiet(qe)
                 if st.get("session_upserted") and spec.get("session_key") and st.get("conversation_id"):
                     try:

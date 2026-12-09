@@ -56,6 +56,7 @@ def short_job_id(job_id: str) -> str:
 
 
 _WATERMARKS_KEY = "_watermarks"
+_SEEN_ATTEMPTS_KEY = "_seen_attempts"
 
 
 def _safe_float(val: Any) -> Optional[float]:
@@ -69,13 +70,13 @@ def _safe_float(val: Any) -> Optional[float]:
 
 
 def read_digest_seen(path: Path) -> dict[str, list[str]]:
-    """Read `<state_dir>/digest_seen.json` mapping bucket key -> list of seen job IDs."""
+    """Read `<state_dir>/digest_seen.json` mapping bucket key -> list of seen job IDs (attempt 1)."""
     data = read_json(path, default=None)
     if not isinstance(data, dict):
         return {}
     out: dict[str, list[str]] = {}
     for k, v in data.items():
-        if isinstance(k, str) and k != _WATERMARKS_KEY and isinstance(v, list):
+        if isinstance(k, str) and k not in (_WATERMARKS_KEY, _SEEN_ATTEMPTS_KEY) and isinstance(v, list):
             out[k] = [str(x) for x in v if isinstance(x, str) and x.strip()]
     return out
 
@@ -91,7 +92,40 @@ def read_digest_watermarks(path: Path) -> dict[str, str]:
     return {str(k): str(v) for k, v in raw.items() if isinstance(k, str) and isinstance(v, str) and v.strip()}
 
 
-def is_job_seen(job_id: str, seen_ids: set[str], watermark: Optional[str]) -> bool:
+def read_digest_seen_attempts(path: Path) -> dict[str, dict[str, int]]:
+    """Read per-bucket `{job_id: max_attempt_seen}` map for continued jobs (`attempt >= 2`)."""
+    data = read_json(path, default=None)
+    if not isinstance(data, dict):
+        return {}
+    raw = data.get(_SEEN_ATTEMPTS_KEY)
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, dict[str, int]] = {}
+    for bk, mapping in raw.items():
+        if not isinstance(bk, str) or not isinstance(mapping, dict):
+            continue
+        clean_m: dict[str, int] = {}
+        for jid, att in mapping.items():
+            if isinstance(jid, str) and jid.strip() and isinstance(att, int) and not isinstance(att, bool) and att >= 2:
+                clean_m[jid.strip()] = att
+        if clean_m:
+            out[bk] = clean_m
+    return out
+
+
+def is_job_seen(
+    job_id: str,
+    seen_ids: set[str],
+    watermark: Optional[str],
+    *,
+    attempt: int = 1,
+    seen_attempts: Optional[dict[str, int]] = None,
+) -> bool:
+    att = int(attempt) if isinstance(attempt, int) and not isinstance(attempt, bool) and attempt >= 1 else 1
+    if att >= 2:
+        if isinstance(seen_attempts, dict):
+            return int(seen_attempts.get(job_id) or 0) >= att
+        return False
     if job_id in seen_ids:
         return True
     if watermark and job_id <= watermark:
@@ -100,20 +134,37 @@ def is_job_seen(job_id: str, seen_ids: set[str], watermark: Optional[str]) -> bo
 
 
 def mark_digest_seen(
-    path: Path, lock_path: Path, bucket_key: str, job_ids: list[str], *, max_per_key: int = _MAX_SEEN_PER_KEY
+    path: Path,
+    lock_path: Path,
+    bucket_key: str,
+    job_ids: list[str],
+    *,
+    max_per_key: int = _MAX_SEEN_PER_KEY,
+    attempt_by_job: Optional[dict[str, int]] = None,
 ) -> None:
-    """Atomically record `job_ids` as digested under `bucket_key`, advancing a watermark if trimmed."""
+    """Atomically record `job_ids` as digested under `bucket_key`, advancing a watermark if trimmed.
+
+    For continued jobs (`attempt >= 2`), stores `{job_id: max_attempt_seen}` under `_seen_attempts`
+    so re-finishing attempt N >= 2 is never suppressed by an earlier attempt or job-id watermark.
+    """
     clean = [str(j).strip() for j in job_ids if isinstance(j, str) and j.strip()]
     if not clean:
         return
     cap = max(1, int(max_per_key))
+    att_map = attempt_by_job or {}
     with FileLock(lock_path):
         seen_map = read_digest_seen(path)
         watermarks = read_digest_watermarks(path)
+        seen_attempts = read_digest_seen_attempts(path)
         wm = watermarks.get(bucket_key)
         merged = {j for j in seen_map.get(bucket_key, []) if not wm or j > wm}
+        bucket_atts = dict(seen_attempts.get(bucket_key, {}))
         for j in clean:
-            if not wm or j > wm:
+            att = int(att_map.get(j) or 1)
+            if att >= 2:
+                if att > int(bucket_atts.get(j) or 0):
+                    bucket_atts[j] = att
+            elif not wm or j > wm:
                 merged.add(j)
         ordered = sorted(merged)
         if len(ordered) > cap:
@@ -121,10 +172,17 @@ def mark_digest_seen(
             ordered = ordered[-cap:]
             new_wm = trimmed[-1]
             watermarks[bucket_key] = max(wm, new_wm) if wm else new_wm
+        if len(bucket_atts) > cap:
+            keep_keys = sorted(bucket_atts)[-cap:]
+            bucket_atts = {k: bucket_atts[k] for k in keep_keys}
         payload: dict[str, Any] = dict(seen_map)
         payload[bucket_key] = ordered
         if watermarks:
             payload[_WATERMARKS_KEY] = watermarks
+        if bucket_atts:
+            seen_attempts[bucket_key] = bucket_atts
+        if seen_attempts:
+            payload[_SEEN_ATTEMPTS_KEY] = seen_attempts
         atomic_write_json(path, payload)
 
 
@@ -344,6 +402,9 @@ def format_finished_block(
     status = str(item.get("status") or "?")
     outcome = item.get("outcome")
     st_label = f"{status} ({outcome})" if outcome else status
+    raw_att = item.get("attempt")
+    if isinstance(raw_att, int) and not isinstance(raw_att, bool) and raw_att > 1:
+        st_label += f" [attempt {raw_att}]"
     if item.get("resolved"):
         st_label += " [resolved]"
     mins = item.get("minutes")
@@ -438,7 +499,9 @@ def format_active_line(
     ver_part = _fmt_version_part(
         item.get("server_version"), item.get("tool_version"), show=show_versions,
     )
-    return f'- {jid} "{title}" | {status} | {min_s}{prio_part}{sm_part}{ver_part} | tools={tools} | {act} | stall={stall_s}'
+    raw_att = item.get("attempt")
+    att_part = f" | attempt={raw_att}" if isinstance(raw_att, int) and not isinstance(raw_att, bool) and raw_att > 1 else ""
+    return f'- {jid} "{title}" | {status} | {min_s}{att_part}{prio_part}{sm_part}{ver_part} | tools={tools} | {act} | stall={stall_s}'
 
 
 def build_finished_item(
@@ -493,10 +556,15 @@ def build_finished_item(
         _clean_version(st.get("tool_version"))
         or (_clean_version(full.get("tool_version")) if isinstance(full, dict) else None)
     )
+    raw_att = st.get("attempt")
+    if not (isinstance(raw_att, int) and not isinstance(raw_att, bool) and raw_att >= 1):
+        raw_att = full.get("attempt") if isinstance(full, dict) else 1
+    att_num = int(raw_att) if isinstance(raw_att, int) and not isinstance(raw_att, bool) and raw_att >= 1 else 1
     return {
         "job_id": job_id,
         "title": st.get("title") or (full.get("title") if isinstance(full, dict) else "") or "",
         "status": st.get("status") or (full.get("status") if isinstance(full, dict) else "?"),
+        "attempt": att_num,
         "priority": prio,
         "outcome": outcome,
         "minutes": minutes,
@@ -533,10 +601,13 @@ def build_active_item(
     tc = int(raw_tc) if isinstance(raw_tc, (int, float)) and not isinstance(raw_tc, bool) else 0
     raw_prio = st.get("priority")
     prio = "high" if isinstance(raw_prio, str) and raw_prio.strip().lower() == "high" else "normal"
+    raw_att = st.get("attempt")
+    att_num = int(raw_att) if isinstance(raw_att, int) and not isinstance(raw_att, bool) and raw_att >= 1 else 1
     return {
         "job_id": job_id,
         "title": st.get("title") or "",
         "status": st.get("status") or "?",
+        "attempt": att_num,
         "priority": prio,
         "minutes": minutes,
         "stall_minutes": _safe_float(st.get("stall_minutes")),
@@ -623,10 +694,15 @@ def build_parked_item(
             oldest_err_s = max(0.0, now - min(starts))
     raw_prio = st.get("priority")
     prio = "high" if isinstance(raw_prio, str) and raw_prio.strip().lower() == "high" else "normal"
+    raw_att = st.get("attempt")
+    att_num = int(raw_att) if isinstance(raw_att, int) and not isinstance(raw_att, bool) and raw_att >= 1 else 1
     return {
         "job_id": job_id,
         "title": st.get("title") or "",
         "status": "PARKED",
+        "attempt": att_num,
+        "kind": str(parked.get("kind") or "remote"),
+        "reason": str(parked["reason"]) if parked.get("reason") else None,
         "priority": prio,
         "server_version": _clean_version(server_version) or _clean_version(st.get("server_version")),
         "tool_version": _clean_version(st.get("tool_version")),
@@ -665,10 +741,18 @@ def format_parked_line(
     ver_part = _fmt_version_part(
         item.get("server_version"), item.get("tool_version"), show=show_versions,
     )
-    line = (
-        f'- {jid} "{title}" | parked since={since_iso} ({dur_s}){prio_part}{ver_part} '
-        f"| #{pc} {done}/{total} | wait={wait_s} | until={until_iso}"
-    )
+    raw_att = item.get("attempt")
+    att_part = f" | attempt={raw_att}" if isinstance(raw_att, int) and not isinstance(raw_att, bool) and raw_att > 1 else ""
+    if item.get("kind") == "quota" or item.get("reason") == "quota":
+        line = (
+            f'- {jid} "{title}" | parked(quota) since={since_iso} ({dur_s}){att_part}{prio_part}{ver_part} '
+            f"| wait={wait_s} | until={until_iso}"
+        )
+    else:
+        line = (
+            f'- {jid} "{title}" | parked since={since_iso} ({dur_s}){att_part}{prio_part}{ver_part} '
+            f"| #{pc} {done}/{total} | wait={wait_s} | until={until_iso}"
+        )
     if item.get("wake_reason"):
         line += f" | waking={item['wake_reason']}"
     err_hosts = int(item.get("error_hosts") or 0)

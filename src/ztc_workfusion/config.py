@@ -88,6 +88,17 @@ BACKSTOP_CPU_THRESHOLD_S: float = 1.0
 DEFAULT_GPU_POLL_SEC: int = 60
 MAX_GPU_POLL_SEC: int = 86400
 
+# Continue-in-place and automatic quota-wait settings (v1.3.0+).
+DEFAULT_MAX_CONTINUES: int = 5
+MAX_CONTINUES_CAP: int = 50
+DEFAULT_QUOTA_POLL_SEC: int = 300
+MIN_QUOTA_POLL_SEC: int = 10
+MAX_QUOTA_POLL_SEC: int = 3600
+DEFAULT_QUOTA_MAX_HOURS: float = 24.0
+MAX_QUOTA_MAX_HOURS: float = 168.0
+DEFAULT_QUOTA_RESUME_GAP_SEC: float = 60.0
+MAX_QUOTA_RESUME_GAP_SEC: float = 600.0
+
 # Optional Google Colab supplementary GPU backend (v1.1.0+).
 DEFAULT_COLAB_BUDGET_CU: float = 20.0
 MAX_COLAB_BUDGET_CU: float = 10000.0
@@ -457,6 +468,11 @@ class WorkfusionConfig:
     allow_loopback_colab_url: bool = False
     # Google Drive data cache cap in decimal GB (v1.2.0+; ZTC_WF_DRIVE_CACHE_GB, default 2000).
     drive_cache_gb: float = DEFAULT_DRIVE_CACHE_GB
+    # Continue-in-place & automatic quota-wait settings (v1.3.0+).
+    max_continues: int = DEFAULT_MAX_CONTINUES
+    quota_poll_seconds: float = float(DEFAULT_QUOTA_POLL_SEC)
+    quota_max_hours: float = DEFAULT_QUOTA_MAX_HOURS
+    quota_resume_gap_seconds: float = DEFAULT_QUOTA_RESUME_GAP_SEC
     # Test-only Drive endpoint overrides (dataclass-only, never read from env).
     drive_api_base: Optional[str] = None
     drive_upload_base: Optional[str] = None
@@ -512,6 +528,30 @@ class WorkfusionConfig:
             if auth_clean not in VALID_COLAB_AUTH:
                 raise ValueError(f"colab_auth must be one of {VALID_COLAB_AUTH}, got {self.colab_auth!r}.")
             object.__setattr__(self, "colab_auth", auth_clean)
+        if isinstance(self.max_continues, bool):
+            raise ValueError(f"max_continues must be a non-negative integer, got {self.max_continues!r}.")
+        mc = int(self.max_continues)
+        if mc < 0:
+            raise ValueError(f"max_continues must be a non-negative integer, got {self.max_continues!r}.")
+        object.__setattr__(self, "max_continues", min(mc, MAX_CONTINUES_CAP))
+        qp = float(self.quota_poll_seconds)
+        if isinstance(self.quota_poll_seconds, bool) or not math.isfinite(qp) or qp <= 0.0:
+            raise ValueError(
+                f"quota_poll_seconds must be a finite positive number, got {self.quota_poll_seconds!r}."
+            )
+        object.__setattr__(self, "quota_poll_seconds", min(qp, float(MAX_QUOTA_POLL_SEC)))
+        qm = float(self.quota_max_hours)
+        if isinstance(self.quota_max_hours, bool) or not math.isfinite(qm) or qm < 0.0:
+            raise ValueError(
+                f"quota_max_hours must be a finite non-negative number (0 = off), got {self.quota_max_hours!r}."
+            )
+        object.__setattr__(self, "quota_max_hours", min(qm, MAX_QUOTA_MAX_HOURS))
+        qg = float(self.quota_resume_gap_seconds)
+        if isinstance(self.quota_resume_gap_seconds, bool) or not math.isfinite(qg) or qg < 0.0:
+            raise ValueError(
+                f"quota_resume_gap_seconds must be a finite non-negative number, got {self.quota_resume_gap_seconds!r}."
+            )
+        object.__setattr__(self, "quota_resume_gap_seconds", min(qg, MAX_QUOTA_RESUME_GAP_SEC))
 
     # ---- derived paths -------------------------------------------------
     @property
@@ -553,6 +593,22 @@ class WorkfusionConfig:
     @property
     def servers_dir(self) -> Path:
         return self.state_dir / "servers"
+
+    @property
+    def quota_probe_file(self) -> Path:
+        return self.state_dir / "quota_probe.json"
+
+    @property
+    def quota_probe_lock(self) -> Path:
+        return self.locks_dir / "quota_probe.lock"
+
+    @property
+    def quota_resume_gate_file(self) -> Path:
+        return self.state_dir / "quota_resume_gate.json"
+
+    @property
+    def quota_resume_lock(self) -> Path:
+        return self.locks_dir / "quota_resume.lock"
 
     @property
     def colab_dir(self) -> Path:
@@ -725,4 +781,14 @@ class WorkfusionConfig:
             colab_poll_seconds=_env_int("ZTC_WF_COLAB_POLL_SEC", DEFAULT_COLAB_POLL_SEC, 0, MAX_COLAB_POLL_SEC),
             allow_loopback_colab_url=_env_bool("ZTC_WF_COLAB_ALLOW_LOOPBACK", False),
             drive_cache_gb=_env_float("ZTC_WF_DRIVE_CACHE_GB", DEFAULT_DRIVE_CACHE_GB, 0.0, MAX_DRIVE_CACHE_GB),
+            max_continues=_env_int("ZTC_WF_MAX_CONTINUES", DEFAULT_MAX_CONTINUES, 0, MAX_CONTINUES_CAP),
+            quota_poll_seconds=float(_env_int(
+                "ZTC_WF_QUOTA_POLL_SEC", DEFAULT_QUOTA_POLL_SEC, MIN_QUOTA_POLL_SEC, MAX_QUOTA_POLL_SEC,
+            )),
+            quota_max_hours=_env_float(
+                "ZTC_WF_QUOTA_MAX_HOURS", DEFAULT_QUOTA_MAX_HOURS, 0.0, MAX_QUOTA_MAX_HOURS,
+            ),
+            quota_resume_gap_seconds=_env_float(
+                "ZTC_WF_QUOTA_RESUME_GAP_SEC", DEFAULT_QUOTA_RESUME_GAP_SEC, 1.0, MAX_QUOTA_RESUME_GAP_SEC,
+            ),
         )

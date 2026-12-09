@@ -385,7 +385,7 @@ def _shrink(obj: Any, max_bytes: int, max_list: int) -> Any:
 
 
 _SHRINK_STEPS = ((1200, 12), (800, 10), (500, 8), (320, 6), (200, 4), (120, 3), (70, 2))
-_DROP_FIRST = ("tool_history", "usage", "resumed_conversation_id", "tool_errors", "last_agent_text",
+_DROP_FIRST = ("tool_history", "attempts", "usage", "resumed_conversation_id", "tool_errors", "last_agent_text",
                "stderr_tail", "recent_trace")
 
 
@@ -393,8 +393,8 @@ _DROP_VER_VERBOSE = ("flag_details", "numbers_on_source", "changes_md5")
 
 
 def truncate_json_payload(payload: dict[str, Any], max_bytes: int,
-                          protected: Iterable[str] = ("job_id", "status", "verification", "full_result_file",
-                                                      "job_dir")
+                          protected: Iterable[str] = ("job_id", "status", "attempt", "verification",
+                                                      "full_result_file", "job_dir")
                           ) -> dict[str, Any]:
     """Return payload if it fits in max_bytes (UTF-8), else a shrunk copy that does. Top-level `protected`
     keys and report.outcome survive every step."""

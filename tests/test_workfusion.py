@@ -340,7 +340,7 @@ async def test_auth_and_quota_classification(tmp_path: Path, monkeypatch: pytest
     monkeypatch.setenv("FAKE_AGY_MODE", "auth_error")
     assert (await _wait(mgr, (await mgr.submit_task("a", "x"))["job_id"]))["status"] == "AUTH_REQUIRED"
     monkeypatch.setenv("FAKE_AGY_MODE", "quota_error")
-    assert (await _wait(mgr, (await mgr.submit_task("q", "x"))["job_id"]))["status"] == "QUOTA_EXCEEDED"
+    assert (await _wait(mgr, (await mgr.submit_task("q", "x", park_policy="off"))["job_id"]))["status"] == "QUOTA_EXCEEDED"
     monkeypatch.setenv("FAKE_AGY_MODE", "plain_text")
     r = await _wait(mgr, (await mgr.submit_task("p", "x"))["job_id"])
     assert r["status"] == "SUCCESS" and r["report"]["outcome"] == "partial"
@@ -1484,7 +1484,7 @@ async def test_auto_supersede_by_session_key(tmp_path: Path, monkeypatch: pytest
     await _wait(mgr, j_s1_blocked["job_id"])
 
     monkeypatch.setenv("FAKE_AGY_MODE", "quota_error")
-    j_s1_manual = await mgr.submit_task("S1 manual", "x", session_key="s1", fuse_review="off")
+    j_s1_manual = await mgr.submit_task("S1 manual", "x", session_key="s1", fuse_review="off", park_policy="off")
     await _wait(mgr, j_s1_manual["job_id"])
     ok_manual, _ = mgr.resolve_job(j_s1_manual["job_id"], note="handled manually", by="coordinator")
     assert ok_manual

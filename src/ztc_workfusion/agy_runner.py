@@ -630,6 +630,7 @@ class StreamTracker:
         self.tokens = 0  # model tokens processed so far (input + output + cache reads, summed per response step)
         self.result: Optional[dict[str, Any]] = None
         self.init_model: Optional[str] = None
+        self.turn_init_seen: bool = False
         self.permission_mode: Optional[str] = None
         self.config_problem: Optional[str] = None
         self.history: list[str] = []  # every finished tool call (kept in full_result.json)
@@ -652,10 +653,13 @@ class StreamTracker:
         self.active_tool = None
         self.result = None
         self.init_model = None
+        self.turn_init_seen = False
         self.config_problem = None
 
     def to_snapshot(self) -> dict[str, Any]:
-        """Serialize accumulated cross-turn counters/traces for PARKED crash recovery."""
+        """Serialize accumulated cross-turn counters/traces for PARKED crash recovery (email-redacted)."""
+        from .quota import redact_emails
+
         return {
             "version": 1,
             "conversation_id": self.conversation_id,
@@ -663,11 +667,11 @@ class StreamTracker:
             "tool_errors": int(self.tool_errors),
             "consecutive_failures": int(self.consecutive_failures),
             "tokens": int(self.tokens),
-            "last_text": str(self.last_text)[-1500:],
-            "trace": list(self.trace),
-            "history": list(self.history)[-1000:],
-            "launches": list(self.launches)[-2000:],
-            "step_errors": list(self.step_errors)[-50:],
+            "last_text": redact_emails(str(self.last_text))[-1500:],
+            "trace": [redact_emails(x) for x in self.trace],
+            "history": [redact_emails(x) for x in self.history[-1000:]],
+            "launches": [redact_emails(x) for x in self.launches[-2000:]],
+            "step_errors": [redact_emails(x) for x in self.step_errors[-50:]],
             "fuse_calls": int(self.fuse_calls),
             "fuse_failed": int(self.fuse_failed),
         }
@@ -741,6 +745,7 @@ class StreamTracker:
         """Update state from one event; return a circuit-breaker reason if the job must stop."""
         etype = ev.get("event")
         if etype == "init":
+            self.turn_init_seen = True
             if ev.get("conversation_id"):
                 self.conversation_id = str(ev["conversation_id"])
             init = ev.get("init") or {}
@@ -902,19 +907,23 @@ class StreamTracker:
 
 _AUTH_PATTERNS = ("authentication required", "not authenticated", "login required", "unauthenticated",
                   "please sign in", "sign in again", "reauthenticate", "invalid_grant")
-_QUOTA_PATTERNS = ("quota exceeded", "exceeded your", "resource_exhausted", "rate limit", "rate-limit",
+_QUOTA_PATTERNS = ("quota exceeded", "quota reached", "individual quota", "exceeded your",
+                   "resource_exhausted", "rate limit", "rate-limit",
                    "http 429", "status 429", "code 429", "too many requests")
 
 
 def classify_failure(text: str) -> Optional[tuple[JobStatus, str]]:
-    lower = (text or "").lower()
+    from .quota import redact_emails
+
+    scrubbed = redact_emails(text or "")
+    lower = scrubbed.lower()
     if any(p in lower for p in _AUTH_PATTERNS):
         return (JobStatus.AUTH_REQUIRED,
                 "Antigravity CLI sign-in expired or missing. The user must run interactive `agy` "
                 "in a terminal to sign in, then retry.")
     if any(p in lower for p in _QUOTA_PATTERNS):
         return (JobStatus.QUOTA_EXCEEDED,
-                f"Gemini quota or rate limit hit: {_one_line(text[-400:], 400)}")
+                f"Gemini quota or rate limit hit: {_one_line(scrubbed[-400:], 400)}")
     return None
 
 

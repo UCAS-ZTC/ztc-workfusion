@@ -26,7 +26,7 @@
 2. 立刻用 Bash `run_in_background=true` 运行返回的 `wait_command`，然后去做别的事或结束本轮。
    不要循环调用 `wf_poll_task`，也不要用 sleep 盯着。
    - 退出码 `0`：任务已结束，按第 3 步验收。
-   - 驻留状态 `PARKED`：若代理启动了 > ~15 分钟的远程作业，可在 `park_policy="auto"`（默认）下以 `outcome="parked"` 结束本轮、释放并发槽（保留会话锁与 `write_scope`），由 runner 只读轮询远程 `gq_ids` / `path_exists` 并在完成后自动续接同一对话（不发停滞告警）。默认 `wait_command` 会继续等待并自动延长超时；传入 `--return-on-park` 时以**退出码 `5`** 返回紧凑驻留摘要。可用 `wf_supervise_task(action="unpark")` 立即提前唤醒、`wf_cancel_task` 取消、提交同 `session_key` 新轮次时传 `replace_parked=True` 先取消再替换；若 runner 意外退出或机器重启（面板因心跳过期会标为"可能中断"），新 MCP 启动或运行 `ztc-wf recover` 会自动恢复轮询且不重跑已完成轮次。
+   - 驻留状态 `PARKED`：若代理启动了 > ~15 分钟的远程作业，可在 `park_policy="auto"`（默认）下以 `outcome="parked"` 结束本轮、释放并发槽（保留会话锁与 `write_scope`），由 runner 只读轮询远程 `gq_ids` / `path_exists` 并在完成后自动续接同一对话（不发停滞告警）。若遇到 `QUOTA_EXCEEDED`（429）且 `park_policy != "off"`，runner 也会自动进入 `PARKED` 额度等待（`reason="quota"`，纯本地任务同样适用），释放并发槽并每 5 分钟只读轮询 `agy usage`（绝不记录邮箱），额度 `> 0` 或到达重置时间时经全局 ≤1 次/分钟门控自动续接（最长 24 小时，超时才终态 `QUOTA_EXCEEDED`）。默认 `wait_command` 会继续等待并自动延长超时；传入 `--return-on-park` 时以**退出码 `5`** 返回紧凑驻留摘要。可用 `wf_supervise_task(action="unpark")` 立即提前唤醒、`wf_cancel_task` 取消、提交同 `session_key` 新轮次时传 `replace_parked=True` 先取消再替换；若 runner 意外退出或机器重启（面板因心跳过期会标为"可能中断"），新 MCP 启动或运行 `ztc-wf recover` 会自动恢复轮询且不重跑已完成轮次。
    - **退出码 `4`（`event: "stall_alert"`，停滞告警）**：**`agy` 没有被自动停止**。按下面顺序处理：
      1. 读输出的 `alert.diagnostics`（当前活动工具、完整命令行与已持续秒数；本地 Job 对象内各进程的 CPU / I/O 增量与 `non_agy_cpu_30m`；`agy_cli.log` 最后 5 行是否有 429/503 重试；`remote` 中的远程主机与命令）。
      2. **如果活动命令跑在远程服务器上**，协调人自己连上去看一眼（检查对应远程进程、日志、GPU 占用或 `gq` 队列作业状态），不要凭空猜测是否卡死。
@@ -76,12 +76,13 @@
 - `ssh_hosts`：省略（`None`）时使用默认主机；传 `[]` 表示纯本地任务（禁止 SSH）；`["<GPU_HOST>","<BOARD_HOST>"]` 用于跨主机任务。
 - **无墙钟超时**：不再传 `timeout_minutes`。长训练仍放进 gq，不要让 Gemini 前台等。
 
-## 异常处理与失败销项
-- `AUTH_REQUIRED`：请用户在终端里运行一次 `agy` 重新登录。
-- `QUOTA_EXCEEDED`：暂停派活，告诉用户。
-- `CIRCUIT_BROKEN` / `STALLED` / `TIMEOUT`（旧记录）：先看 `recent_trace`、`last_stall`、`launch_commands` 和 `wf_audit_task`，再用同一个 `session_key` 提交更正后的任务书。
+## 异常处理、原地续跑与失败销项
+- **失败或未完结时优先原地续跑（`continue`）而非重开新任务**：当任务以 `FAILED` / `STALLED` / `CANCELLED` / `QUOTA_EXCEEDED` / `CIRCUIT_BROKEN` / `TIMEOUT` / `AUTH_REQUIRED` 结束，或以非干净 `SUCCESS`（`outcome` 为 `partial`/`blocked`/`failed`、非空 `needs_decision` 或有未判误报的阻塞核对标记）结束时，**优先**调用 `wf_supervise_task(job_id, action="continue", message="<纠偏/补充说明>")`（或 CLI `ztc-wf supervise <job_id> continue --message ... | --message-file ... [--model M]`）：复用同一个 `job_id` 和同一段 `agy` 对话、只发短续跑文档省 token、自动归档上轮到 `attempts/<n>/`，续跑达成干净 `SUCCESS` 后自动写入 `resolution.json`（`resolved_by="continue"`）销项。干净 `SUCCESS` 后的下一步新工作才提交带同 `session_key` 的新任务。
+- `AUTH_REQUIRED`：请用户在终端里运行一次 `agy` 重新登录，登录恢复后可直接 `continue` 原任务。
+- `QUOTA_EXCEEDED`：默认（`park_policy != "off"`）会自动转入 `PARKED` 额度等待并每 5 分钟轮询 `agy usage` 自动恢复（最长 24 小时，每分钟全局至多唤醒 1 个任务）；仅在关闭自动等待、超过 24 小时或探针连续矛盾 3 次后才终态结束，额度恢复后可直接 `continue` 原任务。
+- `CIRCUIT_BROKEN` / `STALLED` / `TIMEOUT`（旧记录）：先看 `recent_trace`、`last_stall`、`launch_commands` 和 `wf_audit_task`，优先用 `continue` 给出修正指令；仅当未建立 `conversation_id` 或需彻底重来时再提交同 `session_key` 新任务。
 - **处理完失败后务必销项**：
-  - 若在同一 `session_key` 上后续轮次以 `SUCCESS`（`outcome` 为 `success` 或 `partial`）结束，runner 会自动给该会话更早的未销项失败任务写入 `resolution.json`。
+  - 原地 `continue` 达成干净 `SUCCESS` 会自动给本任务写入 `resolution.json`（`resolved_by="continue"`）；在同一 `session_key` 上后续新任务以 `SUCCESS`（`outcome` 为 `success` 或 `partial`）结束时，runner 也会自动给更早的未销项失败任务写入 `resolution.json`（`superseded_by`）。
   - 若是人工处理、改走别的会话或决定放弃，必须运行 `ztc-wf resolve <job_id> --note "<处理说明>"` 清除失败态。
 - 若 `wf_submit_task` 或 `wf_health_check` 报 `agy` 版本变更告警，先派一个小型只读冒烟任务确认事件流与核对正常，再信任正式结果。
 - 回执和核对结果矛盾：以核对和协调人自己读到的为准。在同一个 session 里把矛盾告诉 Gemini，要求它更正；连续两次出现，就改用更窄的任务书。

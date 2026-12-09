@@ -2960,6 +2960,27 @@ def stop_runtime(
     }
 
 
+def reopen_job_colab_lease(
+    config: WorkfusionConfig,
+    job_id: str,
+) -> bool:
+    """Remove per-job tombstone (`closed_jobs[job_id]`) when a job is reopened via `continue`.
+
+    Preserves `job_cu` spend so continuing a job never resets its per-job CU budget.
+    Fast no-op when `runtimes.json` does not exist or `job_id` is not closed.
+    """
+    reg_path = config.colab_runtimes_file
+    if not reg_path.exists():
+        return False
+    with _ordered_lock(config.colab_runtimes_lock, _LOCK_LEVEL_RUNTIMES, timeout=15.0):
+        reg = _load_registry_unlocked(reg_path)
+        if job_id not in reg.get("closed_jobs", {}):
+            return False
+        reg["closed_jobs"].pop(job_id, None)
+        _save_registry_unlocked(reg_path, reg)
+        return True
+
+
 def reap_job_runtimes(
     config: WorkfusionConfig,
     job_id: str,

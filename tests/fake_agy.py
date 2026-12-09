@@ -77,6 +77,46 @@ def main() -> int:
         print("Fetching available models...\ngemini-4-neon-high\tGemini 4 Neon (High)\n"
               "gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)")
         return 0
+    if len(sys.argv) >= 2 and sys.argv[1] == "usage":
+        ulog = os.environ.get("FAKE_AGY_USAGE_LOG")
+        if ulog:
+            with open(ulog, "a", encoding="utf-8") as fh:
+                fh.write(f"{time.time():.3f}\n")
+        ufile = os.environ.get("FAKE_AGY_USAGE_FILE", "")
+        utext = os.environ.get("FAKE_AGY_USAGE_TEXT", "")
+        urc = int(os.environ.get("FAKE_AGY_USAGE_RC", "0"))
+        uerr = os.environ.get("FAKE_AGY_USAGE_STDERR", "")
+        if ufile and os.path.exists(ufile):
+            raw = open(ufile, encoding="utf-8").read()
+            try:
+                obj = json.loads(raw)
+            except ValueError:
+                obj = None
+            if isinstance(obj, dict):
+                utext = str(obj.get("stdout") or "")
+                uerr = str(obj.get("stderr") or "")
+                urc = int(obj.get("rc") or 0)
+            else:
+                utext = raw
+        if not utext and not uerr and urc == 0:
+            utext = (
+                "Account: fake.secret@example.com\n"
+                "Gemini Models\tWeekly Limit Remaining\t98%\t2026-12-16T13:13:49Z\n"
+                "Gemini Models\tFive Hour Limit Remaining\t92%\t2026-12-09T18:13:49Z\n"
+                "Claude and GPT models\tWeekly Limit Remaining\t100%\t\n"
+                "Claude and GPT models\tFive Hour Limit Remaining\t100%\t\n"
+            )
+        if utext:
+            sys.stdout.write(utext)
+            if not utext.endswith("\n"):
+                sys.stdout.write("\n")
+            sys.stdout.flush()
+        if uerr:
+            sys.stderr.write(uerr)
+            if not uerr.endswith("\n"):
+                sys.stderr.write("\n")
+            sys.stderr.flush()
+        return urc
 
     if os.environ.get("FAKE_AGY_PIDFILE"):
         with open(os.environ["FAKE_AGY_PIDFILE"], "w", encoding="utf-8") as fh:
@@ -99,7 +139,70 @@ def main() -> int:
         sys.stderr.write("Error: authentication required. Run interactive agy to sign in.\n")
         return 1
     if mode == "quota_error":
-        sys.stderr.write("Error: RESOURCE_EXHAUSTED: quota exceeded for gemini-4-neon-high (HTTP 429).\n")
+        msg = os.environ.get(
+            "FAKE_AGY_QUOTA_MSG",
+            "Error: RESOURCE_EXHAUSTED: quota exceeded for gemini-4-neon-high (HTTP 429).",
+        )
+        sys.stderr.write(msg + "\n")
+        return 1
+
+    # Helper to count & log invocations when FAKE_AGY_CALL_LOG is set (for continue/quota modes).
+    def _record_call() -> int:
+        lp = os.environ.get("FAKE_AGY_CALL_LOG", "")
+        cnum = 1
+        if lp:
+            if os.path.exists(lp):
+                with open(lp, encoding="utf-8") as cfh:
+                    cnum = sum(1 for ln in cfh if ln.strip()) + 1
+            with open(lp, "a", encoding="utf-8") as cfh:
+                cfh.write(json.dumps({
+                    "pid": os.getpid(),
+                    "model": model,
+                    "conv_in": conv_in,
+                    "conv": conv,
+                    "prompt": _arg("-p", ""),
+                    "call_num": cnum,
+                    "ts": round(time.time(), 3),
+                }, ensure_ascii=False) + "\n")
+        else:
+            cnum = 2 if conv_in else 1
+        return cnum
+
+    if mode == "quota_before_init_then_success":
+        cnum = _record_call()
+        qfails = int(os.environ.get("FAKE_AGY_QUOTA_FAILS", "1"))
+        if cnum <= qfails:
+            msg = os.environ.get(
+                "FAKE_AGY_QUOTA_MSG",
+                "Error: RESOURCE_EXHAUSTED for user.leak@example.com (HTTP 429).",
+            )
+            sys.stderr.write(msg + "\n")
+            return 1
+        _emit({"event": "init", "conversation_id": conv,
+               "init": {"model": model, "cwd": os.getcwd(), "tools": ["run_command"], "permission_mode": "always-proceed"}})
+        _step(conv, 0, "DONE", "user_input")
+        _tool(conv, 2, "echo recovered_pre_init", output_text='{"val": 12.34}')
+        report = {
+            "outcome": "success",
+            "summary": f"Recovered after pre-init quota wait (call {cnum}).",
+            "changes": [],
+            "checks": [{"name": "ok", "result": "pass"}],
+            "numbers": [{"name": "val", "value": "12.34", "source": "local:echo recovered_pre_init"}],
+            "fuse_review": {"used": False, "calls": 0},
+        }
+        text = json.dumps(report, ensure_ascii=False)
+        _step(conv, 3, "DONE", "agent_response", text_delta=text + "\n")
+        _step(conv, 4, "DONE", "finish")
+        _emit({"event": "result", "result": {
+            "conversation_id": conv, "status": "SUCCESS", "response": text + "\n",
+            "structured_output": report, "duration_seconds": delay, "num_turns": 1,
+            "usage": {"input_tokens": 400, "output_tokens": 80, "total_tokens": 480},
+        }})
+        return 0
+
+    if mode == "conv_lost_once" and conv_in:
+        cnum = _record_call()
+        sys.stderr.write(f"Error: conversation not found: {conv_in}\n")
         return 1
 
     perm = "request-review" if mode == "no_permission" else "always-proceed"
@@ -117,6 +220,111 @@ def main() -> int:
            "init": {"model": init_model or model, "cwd": os.getcwd(), "tools": ["run_command"], "permission_mode": perm}})
     _step(conv, 0, "DONE", "user_input")
     _step(conv, 1, "DONE", "agent_response", usage={"input_tokens": 1000, "output_tokens": 50})
+
+    if mode in ("quota_after_init_then_success", "quota_always"):
+        cnum = _record_call()
+        qfails = int(os.environ.get("FAKE_AGY_QUOTA_FAILS", "1"))
+        if mode == "quota_always" or cnum <= qfails:
+            _tool(conv, 2, "echo partial_step", output_text='{"step1_metric": 77.5}')
+            msg = os.environ.get(
+                "FAKE_AGY_QUOTA_MSG",
+                "Error: RESOURCE_EXHAUSTED: quota reached for secret.acct@example.com (HTTP 429).",
+            )
+            sys.stderr.write(msg + "\n")
+            return 1
+        _tool(conv, 2, "echo after_quota", output_text='{"step2_metric": 88.5}')
+        report = {
+            "outcome": "success",
+            "summary": f"Completed after quota recovery (call {cnum}, conv={conv}).",
+            "changes": [],
+            "checks": [{"name": "ok", "result": "pass"}],
+            "numbers": [
+                {"name": "step1_metric", "value": "77.5", "source": "local:echo partial_step"},
+                {"name": "step2_metric", "value": "88.5", "source": "local:echo after_quota"},
+            ],
+            "fuse_review": {"used": False, "calls": 0},
+        }
+        text = json.dumps(report, ensure_ascii=False)
+        _step(conv, 3, "DONE", "agent_response", text_delta=text + "\n")
+        _step(conv, 4, "DONE", "finish")
+        _emit({"event": "result", "result": {
+            "conversation_id": conv, "status": "SUCCESS", "response": text + "\n",
+            "structured_output": report, "duration_seconds": delay, "num_turns": 1,
+            "usage": {"input_tokens": 450, "output_tokens": 90, "total_tokens": 540},
+        }})
+        return 0
+
+    if mode in (
+        "fail_once_then_success",
+        "partial_then_success",
+        "needs_decision_then_success",
+        "blocking_flag_then_success",
+        "fail_always_after_init",
+        "conv_lost_once",
+    ):
+        cnum = _record_call()
+        if mode == "fail_always_after_init":
+            _tool(conv, 2, "echo failing", output_text='{"attempt_metric": 11.1}')
+            sys.stderr.write(f"Error: deliberate failure on call {cnum} for leak.me@example.com.\n")
+            return 1
+        if mode == "fail_once_then_success" and not conv_in:
+            _tool(conv, 2, "echo attempt1_work", output_text='{"attempt1_val": 42.5}')
+            sys.stderr.write("Error: missing input file on attempt 1.\n")
+            return 1
+        if mode == "partial_then_success" and not conv_in:
+            _tool(conv, 2, "echo attempt1_partial", output_text='{"attempt1_val": 42.5}')
+            report = {
+                "outcome": "partial",
+                "summary": "Only finished step 1; step 2 needs guidance.",
+                "changes": [],
+                "checks": [{"name": "step1", "result": "pass"}],
+                "numbers": [{"name": "attempt1_val", "value": "42.5", "source": "local:echo attempt1_partial"}],
+                "fuse_review": {"used": False, "calls": 0},
+            }
+        elif mode == "needs_decision_then_success" and not conv_in:
+            _tool(conv, 2, "echo attempt1_nd", output_text='{"attempt1_val": 42.5}')
+            report = {
+                "outcome": "success",
+                "summary": "Prepared options; waiting for coordinator decision.",
+                "changes": [],
+                "checks": [{"name": "prep", "result": "pass"}],
+                "numbers": [{"name": "attempt1_val", "value": "42.5", "source": "local:echo attempt1_nd"}],
+                "needs_decision": ["Choose lr=1e-4 or lr=3e-4"],
+                "fuse_review": {"used": False, "calls": 0},
+            }
+        elif mode == "blocking_flag_then_success" and not conv_in:
+            _tool(conv, 2, "echo attempt1_bf", output_text='{"attempt1_val": 42.5}')
+            report = {
+                "outcome": "success",
+                "summary": "Reported ungrounded number (triggers blocking flag).",
+                "changes": [],
+                "checks": [{"name": "prep", "result": "pass"}],
+                "numbers": [{"name": "bogus", "value": "99999.99", "source": "local:echo attempt1_bf"}],
+                "fuse_review": {"used": False, "calls": 0},
+            }
+        else:
+            # Continued attempt (or conv_lost_once fresh recovery): report number from attempt 1 + new number!
+            _tool(conv, 2, "echo attempt2_done", output_text='{"attempt2_val": 99.1}')
+            nums = [{"name": "attempt2_val", "value": "99.1", "source": "local:echo attempt2_done"}]
+            if mode != "conv_lost_once":
+                nums.insert(0, {"name": "attempt1_val", "value": "42.5", "source": "local:attempt1"})
+            report = {
+                "outcome": "success",
+                "summary": f"Continued successfully on model={model} conv={conv}.",
+                "changes": [],
+                "checks": [{"name": "final", "result": "pass"}],
+                "numbers": nums,
+                "fuse_review": {"used": False, "calls": 0},
+            }
+        text = json.dumps(report, ensure_ascii=False)
+        _step(conv, 3, "DONE", "agent_response", text_delta=text + "\n")
+        _step(conv, 4, "DONE", "finish")
+        _emit({"event": "result", "result": {
+            "conversation_id": conv, "status": "SUCCESS", "response": text + "\n",
+            "structured_output": report, "duration_seconds": delay, "num_turns": 1,
+            "usage": {"input_tokens": 300 if conv_in else 1200, "output_tokens": 100, "total_tokens": 400 if conv_in else 1300},
+        }})
+        return 0
 
     if mode == "slow":
         _tool(conv, 2, "ssh -o BatchMode=yes gpu-host '/opt/gq/bin/gq submit /tmp/wf_job.json'")

@@ -19,8 +19,8 @@ from typing import Any, Iterable, Optional
 
 from .digest import _clip_utf8, _flag_counts_and_blocking, _one_line, _utf8_len
 from .fsutil import FileLock, atomic_write_json, atomic_write_text, read_json
-from .jobstore import (JobFiles, JobStore, job_effectively_parked, job_still_pending, read_status,
-                       runner_alive, session_slug, utc_timestamp)
+from .jobstore import (JobFiles, JobStore, job_effectively_parked, job_still_pending, read_resolution,
+                       read_status, runner_alive, session_slug, utc_timestamp)
 from .models import JobStatus, is_terminal_value
 from .park import count_park_progress, summarize_wait_for
 
@@ -187,9 +187,14 @@ def _build_turn_record(
         _safe_float(spec.get("created_at")) if isinstance(spec, dict) else None
     )
     started_at = _safe_float(st.get("started_at"))
+    reopened_at = _safe_float(st.get("reopened_at"))
     finished_at = _safe_float(st.get("finished_at"))
-    start_ep = started_at or created_at
+    start_ep = started_at or reopened_at or created_at
     sort_ns = created_ns if created_ns is not None else int((created_at or start_ep or 0.0) * 1e9)
+    raw_att = st.get("attempt")
+    attempt_num = int(raw_att) if isinstance(raw_att, int) and not isinstance(raw_att, bool) and raw_att >= 1 else 1
+    raw_cont = st.get("continues")
+    continues_num = int(raw_cont) if isinstance(raw_cont, int) and not isinstance(raw_cont, bool) and raw_cont >= 0 else 0
 
     raw_status = str(st.get("status") or "?")
     alive = runner_alive(files) if not is_terminal_value(raw_status) else False
@@ -202,7 +207,7 @@ def _build_turn_record(
     minutes = round(max(0.0, end_ep - start_ep) / 60.0, 1) if start_ep is not None else None
 
     full = read_json(files.full_result, default=None) if is_term else None
-    full_d = full if isinstance(full, dict) else None
+    full_d = full if (isinstance(full, dict) and int(full.get("attempt") or 1) == attempt_num) else None
     report = full_d.get("report") if (full_d and isinstance(full_d.get("report"), dict)) else None
     ver = full_d.get("verification") if (full_d and isinstance(full_d.get("verification"), dict)) else None
     brief = st.get("brief") if isinstance(st.get("brief"), dict) else {}
@@ -235,11 +240,12 @@ def _build_turn_record(
         pobj = _parked_dict_readonly(files, st) or {}
         pfile = read_json(files.park_state, default=None)
         pfile_d = pfile if isinstance(pfile, dict) else {}
+        is_quota_park = pobj.get("kind") == "quota" or pobj.get("reason") == "quota" or pfile_d.get("kind") == "quota"
         done_c, total_c = count_park_progress(pobj)
         wf_sum = summarize_wait_for(pobj.get("wait_for"), pobj.get("states"), max_items=4, max_chars=140)
-        prog = f" ({done_c}/{total_c})" if total_c > 0 else ""
+        prog = f" ({done_c}/{total_c})" if (total_c > 0 and not is_quota_park) else ""
         rec_tag = " [needs recover]" if not alive else ""
-        park_wait_desc = f"{wf_sum}{prog}{rec_tag}" if wf_sum else f"remote conditions{prog}{rec_tag}"
+        park_wait_desc = f"{wf_sum}{prog}{rec_tag}" if wf_sum else f"{'quota' if is_quota_park else 'remote conditions'}{prog}{rec_tag}"
         raw_sum = pobj.get("summary") or pfile_d.get("summary") or st.get("waiting_for") or f"waiting on {park_wait_desc}"
         summary = _one_line(raw_sum, MAX_SUMMARY_CHARS)
         if isinstance(pfile_d.get("open_issues"), list) or isinstance(pfile_d.get("needs_decision"), list):
@@ -274,7 +280,10 @@ def _build_turn_record(
     rec: dict[str, Any] = {
         "job_id": job_id,
         "title": _one_line(st.get("title") or (spec.get("task_title") if isinstance(spec, dict) else "") or "", 100),
+        "attempt": attempt_num,
+        "continues": continues_num,
         "start_epoch": start_ep,
+        "reopened_epoch": reopened_at,
         "start_at": _fmt_iso(start_ep),
         "finished_epoch": finished_at,
         "minutes": minutes,
@@ -290,7 +299,7 @@ def _build_turn_record(
         "park_count": int(st.get("park_count") or 0),
         "park_resumes": int(st.get("park_resumes") or 0),
         "write_scope": scope_out,
-        "resolved": files.resolution.exists(),
+        "resolved": read_resolution(files, current_attempt=attempt_num) is not None,
     }
     return (sort_ns, job_id), rec, issues_snapshot, pending, park_wait_desc
 
@@ -346,10 +355,12 @@ def build_workstream_data(
     last_ep: Optional[float] = None
     for t in turns:
         se = _safe_float(t.get("start_epoch"))
+        re_ep = _safe_float(t.get("reopened_epoch"))
         fe = _safe_float(t.get("finished_epoch"))
         if se is not None and (first_ep is None or se < first_ep):
             first_ep = se
-        cand_last = fe if fe is not None else se
+        cands = [x for x in (fe, re_ep, se) if x is not None]
+        cand_last = max(cands) if cands else None
         if cand_last is not None and (last_ep is None or cand_last > last_ep):
             last_ep = cand_last
 
@@ -429,6 +440,9 @@ def _format_turn_line(turn: dict[str, Any], *, summary_cap: int = MAX_SUMMARY_CH
     st = str(turn.get("status") or "?")
     out = turn.get("outcome")
     st_label = f"{st} ({out})" if out else st
+    raw_att = turn.get("attempt")
+    if isinstance(raw_att, int) and not isinstance(raw_att, bool) and raw_att > 1:
+        st_label += f" [attempt {raw_att}]"
     if turn.get("resolved"):
         st_label += " [resolved]"
     b_cnt = int(turn.get("blocking_flags") or 0)

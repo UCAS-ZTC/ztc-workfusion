@@ -1,8 +1,8 @@
 """Command line for the coordinator's shell (no MCP round-trips needed).
 
-  python -m ztc_workfusion.cli wait      <job_id> [--timeout-min 720] [--seen-alert 0] [--return-on-park]
-  python -m ztc_workfusion.cli supervise <job_id> --action wait|set_stall|nudge|cancel|unpark [--minutes 30] [--note TEXT] [--message TEXT]
-  python -m ztc_workfusion.cli recover   [--state-dir DIR]              # respawn dead runners for PARKED jobs
+  python -m ztc_workfusion.cli wait      <job_id> [--attempt N] [--timeout-min 720] [--seen-alert 0] [--return-on-park]
+  python -m ztc_workfusion.cli supervise <job_id> [wait|set_stall|nudge|cancel|unpark|continue] [--action ...] [--minutes 30] [--note TEXT] [--message TEXT | --message-file PATH] [--model M] [--allow-scope-overlap]
+  python -m ztc_workfusion.cli recover   [--state-dir DIR]              # respawn dead runners for PARKED jobs and finalize dead active jobs
   python -m ztc_workfusion.cli status    <job_id>
   python -m ztc_workfusion.cli list      [--limit 10] [--active]
   python -m ztc_workfusion.cli cancel    <job_id> [--reason TEXT]
@@ -67,6 +67,7 @@ from .colab_drive import (
     gc_drive_cache,
 )
 from .config import WorkfusionConfig
+from .fsutil import read_json
 from .gpu_status import format_gpu_table
 from .job_manager import JobManager
 from .models import JobStatus
@@ -92,6 +93,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
     p_wait = sub.add_parser("wait")
     p_wait.add_argument("job_id")
+    p_wait.add_argument("--attempt", type=int, default=None,
+                        help="wait until at least this attempt number reaches a terminal status")
     p_wait.add_argument("--timeout-min", type=float, default=720.0)
     p_wait.add_argument("--interval", type=float, default=5.0)
     p_wait.add_argument("--seen-alert", type=int, default=0)
@@ -99,10 +102,24 @@ def main(argv: Optional[list[str]] = None) -> int:
                         help="exit with code 5 and a compact summary when the job enters PARKED")
     p_supervise = sub.add_parser("supervise")
     p_supervise.add_argument("job_id")
-    p_supervise.add_argument("--action", required=True, choices=("wait", "set_stall", "nudge", "cancel", "unpark"))
+    p_supervise.add_argument(
+        "action_pos",
+        nargs="?",
+        choices=("wait", "set_stall", "nudge", "cancel", "unpark", "continue"),
+        default=None,
+    )
+    p_supervise.add_argument(
+        "--action",
+        dest="action_opt",
+        choices=("wait", "set_stall", "nudge", "cancel", "unpark", "continue"),
+        default=None,
+    )
     p_supervise.add_argument("--minutes", type=float, default=30.0)
     p_supervise.add_argument("--note", default=None)
     p_supervise.add_argument("--message", default=None)
+    p_supervise.add_argument("--message-file", dest="message_file", default=None)
+    p_supervise.add_argument("--model", default=None)
+    p_supervise.add_argument("--allow-scope-overlap", dest="allow_scope_overlap", action="store_true")
     p_supervise.add_argument("--alert", dest="alert_id", type=int, default=None)
     p_status = sub.add_parser("status")
     p_status.add_argument("job_id")
@@ -314,15 +331,53 @@ def main(argv: Optional[list[str]] = None) -> int:
     mgr = JobManager(config)
 
     if args.cmd == "wait":
+        min_attempt: Optional[int] = args.attempt
+        if min_attempt is not None and min_attempt < 1:
+            err_msg = f"--attempt must be >= 1, got {min_attempt}."
+            sys.stderr.write(err_msg + "\n")
+            _print({"job_id": args.job_id, "error": err_msg})
+            return 2
         active_remaining_s = max(0.0, float(args.timeout_min) * 60.0)
         max_park_s = float(MAX_PARK_HOURS) * 3600.0 + 300.0
         prev_mono = time.monotonic()
         seen_alert = max(0, int(args.seen_alert))
+        reopen_grace_deadline: Optional[float] = None
         while True:
             terminal, payload = mgr.snapshot(args.job_id)
             if terminal:
+                if "error" in payload and "status" not in payload:
+                    _print(payload)
+                    return 2
+                cur_att = int(payload.get("attempt") or 1)
+                if min_attempt is not None and cur_att < min_attempt:
+                    jfiles = mgr._files(args.job_id)
+                    cstate = read_json(jfiles.continue_state, default=None) if jfiles is not None else None
+                    reopen_pending = (
+                        isinstance(cstate, dict)
+                        and cstate.get("active") is True
+                        and int(cstate.get("attempt") or 0) >= min_attempt
+                    )
+                    if reopen_pending:
+                        now_m = time.monotonic()
+                        if reopen_grace_deadline is None:
+                            reopen_grace_deadline = now_m + 5.0
+                        if now_m < reopen_grace_deadline:
+                            time.sleep(0.1)
+                            continue
+                    err_msg = (
+                        f"Job '{args.job_id}' is terminal at attempt {cur_att} "
+                        f"(< requested --attempt {min_attempt})."
+                    )
+                    sys.stderr.write(err_msg + "\n")
+                    _print({
+                        "job_id": args.job_id,
+                        "status": payload.get("status"),
+                        "attempt": cur_att,
+                        "error": err_msg,
+                    })
+                    return 2
                 _print(payload)
-                return 2 if "error" in payload and "status" not in payload else 0
+                return 0
             now_mono = time.monotonic()
             dt = max(0.0, now_mono - prev_mono)
             prev_mono = now_mono
@@ -340,7 +395,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     _print(alert_payload)
                     return 4
 
-            # Extend wait across active remote polling while PARKED (read `until` directly from disk
+            # Extend wait across active remote/quota polling while PARKED (read `until` directly from disk
             # so truncation of large status payloads never drops the hold; do NOT pause if runner is dead
             # or `wake_reason` is already latched).
             park_hold = False
@@ -364,14 +419,29 @@ def main(argv: Optional[list[str]] = None) -> int:
                     return 3
             time.sleep(max(0.2, args.interval))
     if args.cmd == "supervise":
+        if args.action_pos and args.action_opt and args.action_pos != args.action_opt:
+            err_msg = f"Conflicting actions: positional '{args.action_pos}' vs --action '{args.action_opt}'."
+            sys.stderr.write(err_msg + "\n")
+            _print({"job_id": args.job_id, "error": err_msg})
+            return 2
+        chosen_action = args.action_opt or args.action_pos
+        if not chosen_action:
+            err_msg = "supervise requires an action (positional or --action: wait, set_stall, nudge, cancel, unpark, continue)."
+            sys.stderr.write(err_msg + "\n")
+            _print({"job_id": args.job_id, "error": err_msg})
+            return 2
         ok, payload = asyncio.run(mgr.supervise_task(
             args.job_id,
-            action=args.action,
+            action=chosen_action,
             minutes=args.minutes,
             note=args.note,
             message=args.message,
             by="coordinator",
             alert_id=args.alert_id,
+            message_file=args.message_file,
+            model=args.model,
+            allow_scope_overlap=bool(args.allow_scope_overlap),
+            restrict_message_file=False,
         ))
         if ok:
             _print(payload)

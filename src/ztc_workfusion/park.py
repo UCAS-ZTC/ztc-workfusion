@@ -146,6 +146,12 @@ def expected_condition_keys(wait_for: Iterable[dict[str, Any]]) -> list[str]:
     for item in wait_for:
         if not isinstance(item, dict):
             continue
+        q = item.get("quota")
+        if isinstance(q, dict):
+            if "quota" not in seen:
+                seen.add("quota")
+                keys.append("quota")
+            continue
         c = item.get("colab")
         if isinstance(c, dict) and c.get("session"):
             k = colab_state_key(
@@ -178,7 +184,7 @@ def group_wait_for_by_host(wait_for: Iterable[dict[str, Any]]) -> dict[str, tupl
     """Return `{host: (unique_gq_ids, unique_paths)}` preserving insertion order."""
     grouped: dict[str, tuple[list[str], list[str]]] = {}
     for item in wait_for:
-        if not isinstance(item, dict) or "colab" in item or not item.get("host"):
+        if not isinstance(item, dict) or "colab" in item or "quota" in item or not item.get("host"):
             continue
         host = str(item["host"])
         gqs, paths = grouped.setdefault(host, ([], []))
@@ -1198,6 +1204,15 @@ def summarize_wait_for(
     for item in wait_for:
         if not isinstance(item, dict):
             continue
+        q = item.get("quota")
+        if isinstance(q, dict):
+            total += 1
+            if len(parts) < max_items:
+                from .quota import format_quota_summary
+
+                rec = st_map.get("quota") if isinstance(st_map.get("quota"), dict) else q
+                parts.append(format_quota_summary(rec, reset_at=q.get("reset_at")))
+            continue
         c = item.get("colab")
         if isinstance(c, dict) and c.get("session"):
             sess = str(c["session"])
@@ -1259,6 +1274,14 @@ def compact_parked_row(parked: Optional[dict[str, Any]], *, runner_is_alive: boo
         "total": total,
         "waiting_for": summarize_wait_for(parked.get("wait_for"), parked.get("states")),
     }
+    if parked.get("kind"):
+        row["kind"] = parked["kind"]
+    if parked.get("reason"):
+        row["reason"] = parked["reason"]
+    if isinstance(parked.get("quota"), dict):
+        row["quota"] = dict(parked["quota"])
+    if parked.get("quota_reset_at") is not None:
+        row["quota_reset_at"] = parked["quota_reset_at"]
     if parked.get("wake_reason"):
         row["wake_reason"] = parked["wake_reason"]
     if parked.get("host_errors"):
