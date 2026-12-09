@@ -105,6 +105,8 @@ DEFAULT_COLAB_IDLE_MIN: float = 20.0
 MAX_COLAB_IDLE_MIN: float = 1440.0
 DEFAULT_COLAB_POLL_SEC: int = 120
 MAX_COLAB_POLL_SEC: int = 86400
+DEFAULT_DRIVE_CACHE_GB: float = 2000.0
+MAX_DRIVE_CACHE_GB: float = 100000.0
 VALID_COLAB_AUTH: tuple[str, ...] = ("oauth2", "adc")
 _DISALLOWED_WIN_SHIM_EXTS: frozenset[str] = frozenset({".bat", ".cmd", ".com", ".vbs", ".js", ".ps1"})
 
@@ -453,6 +455,12 @@ class WorkfusionConfig:
     colab_idle_min: float = DEFAULT_COLAB_IDLE_MIN
     colab_poll_seconds: int = DEFAULT_COLAB_POLL_SEC
     allow_loopback_colab_url: bool = False
+    # Google Drive data cache cap in decimal GB (v1.2.0+; ZTC_WF_DRIVE_CACHE_GB, default 2000).
+    drive_cache_gb: float = DEFAULT_DRIVE_CACHE_GB
+    # Test-only Drive endpoint overrides (dataclass-only, never read from env).
+    drive_api_base: Optional[str] = None
+    drive_upload_base: Optional[str] = None
+    drive_token_uri: Optional[str] = None
 
     def __post_init__(self) -> None:
         clamped = max(1, min(int(self.max_concurrent_jobs), MAX_CONCURRENT_CAP))
@@ -574,6 +582,30 @@ class WorkfusionConfig:
     def colab_status_lock(self) -> Path:
         return self.locks_dir / "colab_status.lock"
 
+    @property
+    def colab_drive_cache_file(self) -> Path:
+        return self.colab_dir / "drive_cache.json"
+
+    @property
+    def colab_drive_cache_lock(self) -> Path:
+        return self.locks_dir / "colab_drive_cache.lock"
+
+    @property
+    def colab_drive_hmac_key_file(self) -> Path:
+        return self.colab_dir / "cache_hmac.key"
+
+    @property
+    def colab_relay_locks_dir(self) -> Path:
+        return self.locks_dir / "colab_relay"
+
+    @property
+    def colab_relay_audit_dir(self) -> Path:
+        return self.colab_dir / "relay"
+
+    @property
+    def colab_relay_work_dir(self) -> Path:
+        return self.colab_dir / "relay_work"
+
     def colab_argv(self) -> Optional[list[str]]:
         """Base argv prefix for invoking the Colab CLI (None if unresolved or disallowed)."""
         if self.colab_command_prefix:
@@ -692,4 +724,5 @@ class WorkfusionConfig:
             colab_idle_min=_env_float("ZTC_WF_COLAB_IDLE_MIN", DEFAULT_COLAB_IDLE_MIN, 0.0, MAX_COLAB_IDLE_MIN),
             colab_poll_seconds=_env_int("ZTC_WF_COLAB_POLL_SEC", DEFAULT_COLAB_POLL_SEC, 0, MAX_COLAB_POLL_SEC),
             allow_loopback_colab_url=_env_bool("ZTC_WF_COLAB_ALLOW_LOOPBACK", False),
+            drive_cache_gb=_env_float("ZTC_WF_DRIVE_CACHE_GB", DEFAULT_DRIVE_CACHE_GB, 0.0, MAX_DRIVE_CACHE_GB),
         )

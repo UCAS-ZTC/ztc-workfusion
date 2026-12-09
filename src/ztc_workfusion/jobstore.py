@@ -73,6 +73,8 @@ class JobFiles:
     flag_verdicts = property(lambda self: self.dir / "flag_verdicts.json")
     flag_verdicts_lock = property(lambda self: self.dir / "flag_verdicts.lock")
     colab_runtimes = property(lambda self: self.dir / "colab_runtimes.json")
+    colab_relay_dir = property(lambda self: self.dir / "colab_relay")
+    colab_relay_heartbeat = property(lambda self: self.dir / "colab_relay" / "heartbeat.json")
 
 
 _UNSET: Any = object()
