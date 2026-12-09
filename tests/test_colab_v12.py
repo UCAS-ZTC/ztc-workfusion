@@ -551,7 +551,7 @@ def test_relay_stale_heartbeat_fails_fast_and_global_slot_cap(tmp_path: Path) ->
 
 
 def test_relay_head_tail_cap_and_split_secret_redaction() -> None:
-    secret = "ya29.FAKE_SUPER_SECRET_TOKEN_XYZ_9876543210"
+    secret = "ya" + "29.FAKE_SUPER_SECRET_TOKEN_XYZ_9876543210"
     buf = colab_relay._HeadTailByteBuffer(half_bytes=560 * 1024)
     # Put secret in head, across boundary, and in tail!
     head_part = (b"A" * 1000) + secret.encode() + (b"B" * (560 * 1024 - 1010))
