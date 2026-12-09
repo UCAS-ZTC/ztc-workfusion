@@ -64,6 +64,7 @@ from .colab_drive import (
     cache_rm,
     cache_verify,
     fetch_to_runtime,
+    gc_drive_cache,
 )
 from .config import WorkfusionConfig
 from .gpu_status import format_gpu_table
@@ -275,6 +276,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     pcc_verify.add_argument("--job-id", default=None)
     pcc_verify.add_argument("--json", dest="as_json", action="store_true")
 
+    pcc_gc = cc_sub.add_parser("gc", help="remove stale incomplete (>24h) and terminal-job ephemeral cache files")
+    pcc_gc.add_argument("--max-age-hours", type=float, default=24.0)
+    pcc_gc.add_argument("--json", dest="as_json", action="store_true")
+
     pc_pull = c_sub.add_parser("pull", help="stream Colab -> PC RAM -> server (zero PC disk, write_scope + SHA-256)")
     pc_pull.add_argument("-s", "--session", required=True)
     pc_pull.add_argument("--src", required=True)
@@ -297,7 +302,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     for p in (p_wait, p_supervise, p_status, p_list, p_cancel, p_resolve, p_audit, p_origins,
               p_flag_fp, p_flag_stats, p_gpu, p_digest, p_recover, p_notes, p_ws, p_servers,
               p_colab, pc_new, pc_exec, pc_up, pc_dl, pc_stop, pc_list, pc_usage, pc_push,
-              pc_fetch, pc_cache, pcc_put, pcc_list, pcc_rm, pcc_verify,
+              pc_fetch, pc_cache, pcc_put, pcc_list, pcc_rm, pcc_verify, pcc_gc,
               pc_pull, pc_status, pc_reap):
         p.add_argument("--state-dir", dest="state_dir_sub", default=None)
     args = parser.parse_args(argv)
@@ -706,6 +711,14 @@ def _handle_colab_cli(args: argparse.Namespace, config: WorkfusionConfig, mgr: J
                 res = cache_verify(config, ctx, target=str(args.target))
                 _print(res)
                 return 0 if res.get("ok") else 1
+            if cc == "gc":
+                if ctx.is_worker:
+                    raise ColabPolicyError("cache gc is a coordinator-only operation.")
+                res = gc_drive_cache(
+                    config, ctx, max_incomplete_age_s=max(0.0, float(args.max_age_hours)) * 3600.0,
+                )
+                _print(res)
+                return 0
             return 1
 
         if subcmd == "pull":

@@ -198,12 +198,19 @@ class _LocalRuntimeHttp:
 class _RemappingExecClient:
     """Fake ColabClient that executes actual generated `fetch` prep/launch scripts mapped into `rt_root`."""
 
-    def __init__(self, rt_root: Path, *, fail_launch: bool = False) -> None:
+    def __init__(self, rt_root: Path, *, fail_launch: bool = False, base_argv: Optional[list[str]] = None) -> None:
         self.rt_root = rt_root
         self.http = _LocalRuntimeHttp(rt_root)
         self.exec_history: list[str] = []
         self.fail_launch = fail_launch
         self.procs: list[subprocess.Popen[bytes]] = []
+        self._argv = list(base_argv or [])
+
+    def _base_argv(self) -> list[str]:
+        return list(self._argv)
+
+    def _extra_secrets(self) -> tuple[str, ...]:
+        return ()
 
     def http_for_session(self, session: str, *, refresh: bool = False, min_ttl_seconds: float = 0.0, timeout: float = 30.0) -> _LocalRuntimeHttp:
         return self.http
@@ -215,7 +222,7 @@ class _RemappingExecClient:
         out = out.replace("/tmp/", t_dir + "/").replace("'/tmp'", repr(t_dir)).replace('"/tmp"', json.dumps(t_dir))
         return out
 
-    def exec_code(self, session: str, code: str, *, timeout: float = 60.0, wall_timeout: Optional[float] = None, env: Any = None) -> colab.ExecResult:
+    def exec_code(self, session: str, *, code: str, timeout: float = 60.0, wall_timeout: Optional[float] = None, env: Any = None) -> colab.ExecResult:
         self.exec_history.append(code)
         if self.fail_launch and "WF_FETCH_PID=" in code:
             return colab.ExecResult(returncode=1, stdout="", stderr="simulated launch failure")
@@ -1324,3 +1331,160 @@ def test_relay_cancel_marker_blocks_queued_ghost_exec_and_gc(tmp_path: Path) -> 
         assert not old_tmp.exists()
     finally:
         relay.stop(timeout=5.0)
+
+
+def test_opus_review_regressions_h1_h3_m1_m3_m4_m5_m6_junction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression suite covering post-coding Opus 5.5 review findings."""
+    # M4: DriveApiError is a ColabError subclass.
+    assert issubclass(colab_drive.DriveApiError, colab.ColabError)
+
+    # M5: v2 HMAC detects tampering of ztc_wf_name, ztc_wf_job, and ztc_wf_ephemeral.
+    srv_root = tmp_path / "ssh_server"
+    _make_dataset(srv_root, "ds_reg", {"f.bin": os.urandom(64 * 1024)})
+    ssh_builder = make_fake_ssh_builder(srv_root)
+
+    with FakeDriveServer() as srv:
+        cfg_r, fstate, _ = _make_cfg(tmp_path, drive=srv, quota_project="my-quota-project")
+        cfg_w, _, _ = _make_cfg(tmp_path, drive=srv, fake_state=fstate, quota_project=None)
+        jid = "wf_20261209_000018_dd1122"
+        jf, spec = _register_job(cfg_r, jid)
+        sess = _create_session(cfg_r, jid, fstate)
+        hkey = colab_drive.load_or_create_hmac_key(cfg_r)
+
+        p1 = colab_drive.cache_put(
+            cfg_r, _ctx(cfg_r, jid, is_worker=False),
+            host="gpu-box", src="/ds_reg", name="orig-name", chunk_bytes=256 * 1024,
+            token_provider=srv.mint_token, ssh_builder=ssh_builder,
+        )
+        fid = p1["file_id"]
+        assert colab_drive.verify_entry_mac(hkey, srv.files[fid])[0] is True
+        for prop_k, bad_v in (("ztc_wf_name", "hijacked"), ("ztc_wf_job", "other_job"), ("ztc_wf_ephemeral", "1")):
+            orig_v = srv.files[fid]["appProperties"].get(prop_k)
+            srv.files[fid]["appProperties"][prop_k] = bad_v
+            ok_m, reasons = colab_drive.verify_entry_mac(hkey, srv.files[fid])
+            assert ok_m is False and "mac_mismatch" in reasons
+            srv.files[fid]["appProperties"][prop_k] = orig_v
+
+        # Dedupe rename recomputes valid v2 MAC!
+        p2 = colab_drive.cache_put(
+            cfg_r, _ctx(cfg_r, jid, is_worker=False),
+            host="gpu-box", src="/ds_reg", name="renamed-ok", chunk_bytes=256 * 1024,
+            token_provider=srv.mint_token, ssh_builder=ssh_builder,
+        )
+        assert p2["deduped"] is True and p2["name"] == "renamed-ok"
+        assert colab_drive.verify_entry_mac(hkey, srv.files[fid])[0] is True
+        colab_drive.cache_rm(cfg_r, _ctx(cfg_r, jid, is_worker=False), target=fid, token_provider=srv.mint_token)
+
+        # H3: Source mutated between pre-manifest and tar -> rejected & uploaded Drive file deleted!
+        mut_dir = _make_dataset(srv_root, "ds_mut", {"m.bin": b"BEFORE" * 5000})
+        def _mutating_ssh(host: str, cmd: str) -> list[str]:
+            if cmd.startswith("tar -cf -"):
+                (mut_dir / "m.bin").write_bytes(b"AFTER!" * 5000)
+            return ssh_builder(host, cmd)
+        with pytest.raises(colab.ColabError, match="changed during upload"):
+            colab_drive.cache_put(
+                cfg_r, _ctx(cfg_r, jid, is_worker=False),
+                host="gpu-box", src="/ds_mut", chunk_bytes=256 * 1024,
+                token_provider=srv.mint_token, ssh_builder=_mutating_ssh,
+            )
+        assert [f for f in srv.files.values() if f.get("mimeType") != colab_drive.CACHE_FOLDER_MIME] == []
+
+        # H1 + M3: Worker with NO quota_project calls `push_stream(..., via="auto")` (patched default_ssh_cmd)
+        # AND an `exec` completes concurrently while a slow `cache_put` runs on the Drive lane!
+        rt_root = tmp_path / "rt_h1"
+        fc = _RemappingExecClient(rt_root, base_argv=list(cfg_r.colab_command_prefix or ()))
+        def _slow_tar_ssh(host: str, cmd: str) -> list[str]:
+            if cmd.startswith("tar -cf -") and "ds_slow" in cmd:
+                time.sleep(0.8)
+            return ssh_builder(host, cmd)
+        _make_dataset(srv_root, "ds_slow", {"s.bin": os.urandom(32 * 1024)})
+        monkeypatch.setattr(colab, "default_ssh_cmd", ssh_builder)
+        monkeypatch.setattr(colab_drive, "DRIVE_AUTO_THRESHOLD_BYTES", 10_000)
+
+        relay = colab_relay.ColabExecRelay(
+            cfg_r, jid, jf.dir, spec,
+            heartbeat_interval_s=0.25, scan_interval_s=0.03,
+            client_factory=lambda _c, _p: fc,
+            drive_token_provider=srv.mint_token,
+            ssh_builder=_slow_tar_ssh,
+        )
+        relay.start()
+        try:
+            wctx = _ctx(cfg_w, jid, is_worker=True)
+            pr = colab.push_stream(
+                cfg_w, wctx,
+                host="gpu-box", src="/ds_reg", session=sess, dst="/content",
+                via="auto", chunk_bytes=256 * 1024,
+            )
+            assert pr["ok"] is True and pr["via"] == "drive" and pr["ephemeral_deleted"] is True
+
+            # M3: Start slow cache_put on Drive lane, then verify fast exec returns BEFORE slow put ends!
+            put_done = [0.0]
+            def _bg_put() -> None:
+                colab_drive.cache_put(cfg_w, wctx, host="gpu-box", src="/ds_slow", chunk_bytes=256 * 1024)
+                put_done[0] = time.monotonic()
+            tp = threading.Thread(target=_bg_put)
+            tp.start()
+            time.sleep(0.15)
+            # Relay's exec lane invokes fake_colab via subprocess (independent of _t_drive!).
+            er = colab_relay.submit_relay_exec(jf.dir, sess, code="print('FAST_EXEC')", wall_timeout=15.0)
+            exec_done = time.monotonic()
+            tp.join(timeout=15.0)
+            assert er.returncode == 0 and "FAST_EXEC" in er.stdout
+            assert put_done[0] > 0.0 and exec_done < put_done[0]
+
+            # M1: Control characters expanding JSON response > 3 MiB read cleanly (up to 16 MiB cap)!
+            er_ctrl = colab_relay.submit_relay_exec(
+                jf.dir, sess,
+                code="import sys; sys.stdout.write('\\x01' * 650000); sys.stdout.flush()",
+                wall_timeout=20.0,
+            )
+            assert er_ctrl.returncode == 0
+            assert len(er_ctrl.stdout) == 650000
+        finally:
+            relay.stop(timeout=5.0)
+
+        # M6: Relay with empty frozen ssh_hosts fails closed even if worker tampers spec.json!
+        j_empty = "wf_20261209_000019_ee3344"
+        jf_e, spec_e = _register_job(cfg_r, j_empty, ssh_hosts=[])
+        relay_e = colab_relay.ColabExecRelay(
+            cfg_r, j_empty, jf_e.dir, spec_e,
+            heartbeat_interval_s=0.25, scan_interval_s=0.03,
+            drive_token_provider=srv.mint_token, ssh_builder=ssh_builder,
+        )
+        relay_e.start()
+        try:
+            tampered = dict(spec_e)
+            tampered["ssh_hosts"] = ["gpu-box"]
+            atomic_write_json(jf_e.spec, tampered)
+            with pytest.raises(colab.ColabPolicyError, match="ssh_hosts"):
+                colab_drive.cache_put(
+                    cfg_w, _ctx(cfg_w, j_empty, is_worker=True),
+                    host="gpu-box", src="/ds_reg", chunk_bytes=256 * 1024,
+                )
+        finally:
+            relay_e.stop(timeout=5.0)
+
+    # Windows junction & _DirPin rename-blocking test (no admin privilege required!).
+    if sys.platform == "win32":
+        import _winapi
+
+        target_d = tmp_path / "junc_target"
+        target_d.mkdir()
+        junc_d = tmp_path / "junc_link"
+        _winapi.CreateJunction(str(target_d), str(junc_d))
+        try:
+            assert colab_relay._is_reparse_point_win(junc_d) is True
+        finally:
+            with contextlib.suppress(OSError):
+                junc_d.rmdir()
+
+        pin_dir = tmp_path / "pin_test_dir"
+        pin_dir.mkdir()
+        pin = colab_relay._DirPin(pin_dir)
+        assert pin.acquire() is True
+        try:
+            with pytest.raises(PermissionError):
+                os.rename(str(pin_dir), str(tmp_path / "pin_renamed"))
+        finally:
+            pin.release()

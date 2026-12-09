@@ -2912,7 +2912,9 @@ def stop_runtime(
         if not ctx.is_worker
         else contextlib.nullcontext(True)
     )
-    with lock_cm:
+    with lock_cm as got_rt_lock:
+        if not got_rt_lock:
+            logger.warning("Timed out waiting for runtime_op_serialize_lock before stopping '%s'; proceeding.", session_name)
         sres = client.stop_confirmed(
             session_name,
             endpoint=endpoint,
@@ -3049,7 +3051,9 @@ def reap_job_runtimes(
                             continue
             from .colab_relay import runtime_op_serialize_lock
 
-            with runtime_op_serialize_lock(config.state_dir, name, timeout=min(10.0, max(2.0, per_runtime_timeout))):
+            with runtime_op_serialize_lock(config.state_dir, name, timeout=min(10.0, max(2.0, per_runtime_timeout))) as got_rt_lock:
+                if not got_rt_lock:
+                    logger.warning("Timed out waiting for runtime_op_serialize_lock before reaping '%s'; proceeding.", name)
                 sres = client.stop_confirmed(
                     name,
                     endpoint=adopted_ep,
@@ -3572,7 +3576,9 @@ def reconcile_and_reap(
                 continue
         from .colab_relay import runtime_op_serialize_lock
 
-        with runtime_op_serialize_lock(config.state_dir, rname, timeout=min(10.0, max(2.0, stop_timeout))):
+        with runtime_op_serialize_lock(config.state_dir, rname, timeout=min(10.0, max(2.0, stop_timeout))) as got_rt_lock:
+            if not got_rt_lock:
+                logger.warning("Timed out waiting for runtime_op_serialize_lock before reconciling stop of '%s'; proceeding.", rname)
             sres = cli.stop_confirmed(
                 rname,
                 endpoint=ep,
@@ -4347,7 +4353,7 @@ def push_stream(
             timeout=max(120.0, float(timeout)),
             client_factory=client_factory,
             token_provider=drive_token_provider,
-            ssh_builder=build_ssh,
+            ssh_builder=ssh_builder,
             _precomputed_manifest=(src_manifest.lower(), src_files, src_bytes, src_real),
         )
 

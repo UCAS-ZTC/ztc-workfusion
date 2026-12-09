@@ -397,9 +397,13 @@ def load_or_create_hmac_key(config: WorkfusionConfig) -> bytes:
     if _is_reparse_point_win(key_path.parent) or (key_path.exists() and _is_reparse_point_win(key_path)):
         raise ColabError("Refused: Drive cache HMAC key path is a symlink or reparse point.")
 
-    for _ in range(3):
+    for attempt_k in range(10):
         if key_path.exists():
             raw = key_path.read_text(encoding="ascii").strip()
+            if not raw and attempt_k < 9:
+                # Concurrent creator just opened O_EXCL and is finishing write+fsync.
+                time.sleep(0.03)
+                continue
             try:
                 kb = bytes.fromhex(raw)
             except ValueError:
@@ -434,11 +438,16 @@ def compute_entry_mac(
     md5_hex: str,
     tar_sha256: str,
     base_name: str,
+    name: str = "",
+    job_id: str = "",
+    ephemeral: bool = False,
 ) -> str:
-    """Compute local HMAC-SHA256 over immutable cache entry identity fields."""
+    """Compute local HMAC-SHA256 (`v2|`) over identity, integrity, alias, owner, and ephemeral flags."""
+    eph_flag = "1" if ephemeral else "0"
     msg = (
-        f"v1|{file_id}|{manifest_key.lower()}|{int(size)}|"
-        f"{md5_hex.lower()}|{tar_sha256.lower()}|{base_name}"
+        f"v2|{file_id}|{manifest_key.lower()}|{int(size)}|"
+        f"{md5_hex.lower()}|{tar_sha256.lower()}|{base_name}|"
+        f"{name or ''}|{job_id or ''}|{eph_flag}"
     ).encode("utf-8")
     return hmac.new(hmac_key, msg, hashlib.sha256).hexdigest()
 
@@ -493,6 +502,9 @@ def verify_entry_mac(hmac_key: bytes, meta: dict[str, Any]) -> tuple[bool, list[
             md5_hex=md5_srv,
             tar_sha256=tar_sha,
             base_name=base_name,
+            name=str(props.get(APP_PROP_NAME) or ""),
+            job_id=str(props.get(APP_PROP_JOB) or ""),
+            ephemeral=(props.get(APP_PROP_EPHEMERAL) == "1"),
         )
         if not hmac.compare_digest(stored_mac, expected):
             reasons.append("mac_mismatch")
@@ -579,8 +591,11 @@ def _parse_range_end(range_hdr: Optional[str]) -> Optional[int]:
 
 # ---------------------------------------------------------------------------- Pure-stdlib Google Drive v3 client
 
-class DriveApiError(Exception):
-    """Structured Drive HTTP error (never carries raw tokens or upload_id)."""
+from .colab import ColabError as _ColabErrorBase
+
+
+class DriveApiError(_ColabErrorBase):
+    """Structured Drive HTTP error (subclass of `ColabError`; never carries raw tokens or upload_id)."""
 
     def __init__(self, message: str, *, status: Optional[int] = None, reason: str = "") -> None:
         super().__init__(message)
@@ -1518,12 +1533,22 @@ def _stream_ssh_tar_to_drive(
                         off = acked
                         chunks_sent += 1
                         if is_final:
-                            # Final chunk acked as 308 without 200/201 -> query status once.
-                            q_st, _, q_meta = drive.query_upload_status(
-                                session_uri,
-                                total_bytes=off,
-                                timeout=min(60.0, max(10.0, deadline - time.monotonic())),
-                            )
+                            # Final chunk acked as 308 without 200/201 -> query status once (handle DriveApiError!).
+                            try:
+                                q_st, _, q_meta = drive.query_upload_status(
+                                    session_uri,
+                                    total_bytes=off,
+                                    timeout=min(60.0, max(10.0, deadline - time.monotonic())),
+                                )
+                            except DriveApiError as qexc:
+                                if qexc.status in (404, 410):
+                                    last_err = f"Upload session expired on final status query (HTTP {qexc.status})."
+                                    need_restart = True
+                                    break
+                                if attempt < _MAX_CHUNK_RETRIES:
+                                    time.sleep(min(10.0, 0.6 * (2 ** attempt)))
+                                    continue
+                                raise ColabError(str(qexc)) from None
                             if q_st in (200, 201):
                                 file_meta = q_meta or {}
                                 uploaded_file_id = str(file_meta.get("id") or "") or None
@@ -1626,6 +1651,8 @@ def cache_put(
     ssh_builder: Optional[Callable[[str, str], list[str]]] = None,
     abort_cb: Optional[Callable[[], bool]] = None,
     _precomputed_manifest: Optional[tuple[str, int, int, str]] = None,
+    _spec_override: Optional[dict[str, Any]] = None,
+    _policy_override: Optional[Any] = None,
 ) -> dict[str, Any]:
     """Stream `<host>:<src>` over SSH directly into Google Drive cache (`ztc-wf-cache`).
 
@@ -1658,10 +1685,12 @@ def cache_put(
         )
 
     cfg = dataclasses.replace(config, state_dir=ctx.state_dir) if ctx.state_dir != config.state_dir else config
-    spec = read_json(ctx.job_dir / "spec.json", default=None) if getattr(ctx, "job_dir", None) else None
+    spec = _spec_override if _spec_override is not None else (
+        read_json(ctx.job_dir / "spec.json", default=None) if getattr(ctx, "job_dir", None) else None
+    )
     if _is_job_read_only(spec):
         raise ColabPolicyError("cache put is refused in a read_only job.")
-    policy = load_effective_policy(cfg, ctx, spec)
+    policy = _policy_override if _policy_override is not None else load_effective_policy(cfg, ctx, spec)
     canon_host = _validate_ssh_host_for_transfer(host, policy, spec)
     clean_src = validate_server_path(src, label="src")
     check_push_path_allowed(clean_src)
@@ -1710,7 +1739,22 @@ def cache_put(
         if live_meta is not None and ok_mac:
             updated_rec = _record_from_meta(live_meta, prev=existing)
             if clean_name and updated_rec.get("name") != clean_name:
-                patched = drive.patch_file_metadata(fid_ex, {"appProperties": {APP_PROP_NAME: clean_name}})
+                lp = live_meta.get("appProperties") or {}
+                new_mac = compute_entry_mac(
+                    hmac_key,
+                    file_id=fid_ex,
+                    manifest_key=manifest_key,
+                    size=int(live_meta["size"]),
+                    md5_hex=str(live_meta["md5Checksum"]),
+                    tar_sha256=str(lp[APP_PROP_TAR_SHA]),
+                    base_name=str(lp[APP_PROP_BASE]),
+                    name=clean_name,
+                    job_id=str(lp.get(APP_PROP_JOB) or ""),
+                    ephemeral=(lp.get(APP_PROP_EPHEMERAL) == "1"),
+                )
+                patched = drive.patch_file_metadata(
+                    fid_ex, {"appProperties": {APP_PROP_NAME: clean_name, APP_PROP_MAC: new_mac}}
+                )
                 updated_rec = _record_from_meta(patched, prev=updated_rec)
             with _ordered_lock(cfg.colab_drive_cache_lock, _LOCK_LEVEL_DRIVE_CACHE, timeout=30.0):
                 cur_idx = _load_index_unlocked(cfg.colab_drive_cache_file)
@@ -1839,6 +1883,17 @@ def cache_put(
                 f"md5={'match' if srv_md5 == tar_md5 else 'MISMATCH'}); deleted corrupt upload."
             )
 
+        # Post-tar manifest re-check (H3): reject & delete if source mutated between manifest and tar stream!
+        post_key, _, _, _ = _compute_server_manifest(
+            canon_host, clean_src, ssh_builder=build_ssh, timeout=max(60.0, deadline - time.monotonic())
+        )
+        if post_key != manifest_key:
+            with contextlib.suppress(Exception):
+                drive.delete_file(fid)
+            raise ColabError(
+                "Source directory changed during upload (post-tar manifest mismatch); deleted upload to protect cache integrity."
+            )
+
         mac = compute_entry_mac(
             hmac_key,
             file_id=fid,
@@ -1847,6 +1902,9 @@ def cache_put(
             md5_hex=tar_md5,
             tar_sha256=tar_sha,
             base_name=base_src,
+            name=clean_name or "",
+            job_id=job_tag,
+            ephemeral=bool(ephemeral),
         )
         try:
             final_meta = drive.patch_file_metadata(
@@ -1928,6 +1986,8 @@ def cache_list(
     sync: bool = False,
     include_ephemeral: bool = False,
     token_provider: Optional[TokenProvider] = None,
+    _spec_override: Optional[dict[str, Any]] = None,
+    _policy_override: Optional[Any] = None,
 ) -> dict[str, Any]:
     """List Google Drive cache entries (optionally syncing/rebuilding from Drive `appProperties`)."""
     from .colab import _ordered_lock, load_effective_policy
@@ -1943,8 +2003,10 @@ def cache_list(
         return submit_relay_cache_list(
             Path(ctx.job_dir), sync=bool(sync), include_ephemeral=bool(include_ephemeral)
         )
-    spec = read_json(ctx.job_dir / "spec.json", default=None) if getattr(ctx, "job_dir", None) else None
-    policy = load_effective_policy(cfg, ctx, spec)
+    spec = _spec_override if _spec_override is not None else (
+        read_json(ctx.job_dir / "spec.json", default=None) if getattr(ctx, "job_dir", None) else None
+    )
+    policy = _policy_override if _policy_override is not None else load_effective_policy(cfg, ctx, spec)
 
     skipped_unauth = 0
     synced = False
@@ -1987,6 +2049,8 @@ def cache_rm(
     target: str,
     token_provider: Optional[TokenProvider] = None,
     _enforce_owner_job_id: Optional[str] = None,
+    _spec_override: Optional[dict[str, Any]] = None,
+    _policy_override: Optional[Any] = None,
 ) -> dict[str, Any]:
     """Delete a cache entry created by this tool (matched by exact name, key, unique prefix, or file_id).
 
@@ -2000,10 +2064,12 @@ def cache_rm(
         return submit_relay_cache_rm(Path(ctx.job_dir), target=target)
 
     cfg = dataclasses.replace(config, state_dir=ctx.state_dir) if ctx.state_dir != config.state_dir else config
-    spec = read_json(ctx.job_dir / "spec.json", default=None) if getattr(ctx, "job_dir", None) else None
+    spec = _spec_override if _spec_override is not None else (
+        read_json(ctx.job_dir / "spec.json", default=None) if getattr(ctx, "job_dir", None) else None
+    )
     if _is_job_read_only(spec):
         raise ColabPolicyError("cache rm is refused in a read_only job.")
-    policy = load_effective_policy(cfg, ctx, spec)
+    policy = _policy_override if _policy_override is not None else load_effective_policy(cfg, ctx, spec)
     drive = _make_drive_client(cfg, policy, token_provider=token_provider)
     hmac_key = load_or_create_hmac_key(cfg)
 
@@ -2070,6 +2136,8 @@ def cache_verify(
     *,
     target: str,
     token_provider: Optional[TokenProvider] = None,
+    _spec_override: Optional[dict[str, Any]] = None,
+    _policy_override: Optional[Any] = None,
 ) -> dict[str, Any]:
     """Verify a Drive cache entry's live metadata, MD5 checksum, size, and local HMAC (0 bytes downloaded)."""
     from .colab import ColabError, _ordered_lock, load_effective_policy
@@ -2079,8 +2147,10 @@ def cache_verify(
         return submit_relay_cache_verify(Path(ctx.job_dir), target=target)
 
     cfg = dataclasses.replace(config, state_dir=ctx.state_dir) if ctx.state_dir != config.state_dir else config
-    spec = read_json(ctx.job_dir / "spec.json", default=None) if getattr(ctx, "job_dir", None) else None
-    policy = load_effective_policy(cfg, ctx, spec)
+    spec = _spec_override if _spec_override is not None else (
+        read_json(ctx.job_dir / "spec.json", default=None) if getattr(ctx, "job_dir", None) else None
+    )
+    policy = _policy_override if _policy_override is not None else load_effective_policy(cfg, ctx, spec)
     drive = _make_drive_client(cfg, policy, token_provider=token_provider)
     hmac_key = load_or_create_hmac_key(cfg)
 
@@ -2565,6 +2635,9 @@ def fetch_to_runtime(
     client_factory: Optional[Callable[[WorkfusionConfig, Any], Any]] = None,
     token_provider: Optional[TokenProvider] = None,
     abort_cb: Optional[Callable[[], bool]] = None,
+    _spec_override: Optional[dict[str, Any]] = None,
+    _policy_override: Optional[Any] = None,
+    _clamp_timeout: bool = False,
 ) -> dict[str, Any]:
     """Fetch a cached Google Drive archive directly into a Colab runtime via async single-pass stream.
 
@@ -2607,8 +2680,10 @@ def fetch_to_runtime(
 
     cfg = dataclasses.replace(config, state_dir=ctx.state_dir) if ctx.state_dir != config.state_dir else config
     _verify_session_access(cfg, ctx, session, allow_coordinator_any_wf=(not getattr(ctx, "is_worker", False)))
-    spec = read_json(ctx.job_dir / "spec.json", default=None) if getattr(ctx, "job_dir", None) else None
-    policy = load_effective_policy(cfg, ctx, spec)
+    spec = _spec_override if _spec_override is not None else (
+        read_json(ctx.job_dir / "spec.json", default=None) if getattr(ctx, "job_dir", None) else None
+    )
+    policy = _policy_override if _policy_override is not None else load_effective_policy(cfg, ctx, spec)
     clean_dst = validate_colab_path(dst, allowed_roots=_ALLOWED_COLAB_DST_ROOTS, label="dst")
     quota_project = _require_quota_project(cfg)
 
@@ -2715,19 +2790,21 @@ def fetch_to_runtime(
             with runtime_op_serialize_lock(cfg.state_dir, session, timeout=60.0, abort_cb=abort_cb) as got:
                 if not got:
                     raise ColabError(f"Runtime '{session}' busy or stopping before fetch {label}.")
-                ex = client.exec_code(session, code_str, timeout=45.0, wall_timeout=60.0)
+                ex = client.exec_code(session, code=code_str, timeout=45.0, wall_timeout=60.0)
         else:
-            ex = client.exec_code(session, code_str, timeout=45.0, wall_timeout=60.0)
+            ex = client.exec_code(session, code=code_str, timeout=45.0, wall_timeout=60.0)
         if ex.returncode != 0:
             err_s = sanitize_diagnostic(ex.stderr or ex.stdout, limit=200, extra_secrets=extra_secrets)
             raise ColabError(f"Colab fetch {label} failed (rc={ex.returncode}): {err_s}")
         return ex.stdout
 
-    eff_timeout = max(float(timeout), (expect_size / 30_000_000.0) + 300.0)
+    eff_timeout = float(timeout) if _clamp_timeout else max(float(timeout), (expect_size / 30_000_000.0) + 300.0)
     t_host = time.monotonic()
     deadline = t_host + eff_timeout
     last_hb = t_host
     tok_uploaded = False
+    remote_pid: Optional[int] = None
+    succeeded = False
 
     with _runtime_op_lease(cfg, session, "fetch") as renew_lease:
         try:
@@ -2745,8 +2822,10 @@ def fetch_to_runtime(
 
             # 3. Launch detached `python3 -I` fetch worker and release runtime lock immediately.
             launch_out = _run_short_exec(launch_code, "launch")
-            if "WF_FETCH_PID=" not in launch_out:
+            m_pid = re.search(r"WF_FETCH_PID=(\d+)", launch_out)
+            if not m_pid:
                 raise ColabError("Colab fetch launch did not return WF_FETCH_PID.")
+            remote_pid = int(m_pid.group(1))
 
             # 4. Poll status JSON over pure HTTPS (no WebSocket, no relay slot held!).
             poll_sleep = 0.2
@@ -2795,6 +2874,7 @@ def fetch_to_runtime(
             dl_s = float(st_obj.get("download_s") or host_s)
             tar_bytes = int(st_obj.get("tar_bytes") or expect_size)
             mb_s = float(st_obj.get("mb_per_s") or round((tar_bytes / (1024.0 * 1024.0)) / max(0.001, dl_s), 3))
+            succeeded = True
             return {
                 "ok": True,
                 "session": session,
@@ -2816,6 +2896,20 @@ def fetch_to_runtime(
                 "token_scope": DRIVE_SCOPE,
             }
         finally:
+            # If aborted or timed out while detached `run.py` may still be running, best-effort terminate it (M7).
+            if not succeeded and remote_pid is not None and remote_pid > 0:
+                kill_code = (
+                    "import os, signal\n"
+                    f"pid = {remote_pid}\n"
+                    "try:\n"
+                    "    if hasattr(os, 'killpg'):\n"
+                    "        os.killpg(pid, signal.SIGTERM)\n"
+                    "    else:\n"
+                    "        os.kill(pid, signal.SIGTERM)\n"
+                    "except OSError:\n    pass\n"
+                )
+                with contextlib.suppress(Exception):
+                    client.exec_code(session, code=kill_code, timeout=10.0, wall_timeout=15.0)
             # Defeat Jupyter `delete_to_trash=True`: overwrite token file with `{"t":""}` BEFORE DELETE!
             if tok_uploaded:
                 with contextlib.suppress(Exception):

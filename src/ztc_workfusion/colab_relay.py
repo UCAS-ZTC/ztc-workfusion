@@ -104,7 +104,7 @@ _CLEAN_RUNNER_ENV_KEYS = frozenset({
     "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
     "LANG", "LC_ALL", "LC_CTYPE", "TZ",
     "UV_TOOL_DIR", "SSH_AUTH_SOCK",
-    "WF_FAKE_COLAB_STATE",
+    "GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_CONFIG",
 })
 
 # Thread-local reentrant lock depth map for `runtime_op_serialize_lock`.
@@ -125,7 +125,11 @@ def _is_reparse_point_win(path: Path) -> bool:
         k32.GetFileAttributesW.restype = wintypes.DWORD
         attrs = k32.GetFileAttributesW(str(path))
         if attrs == 0xFFFFFFFF:
-            return False
+            err = ctypes.get_last_error()
+            # Non-existent file/path is not a reparse point; fail closed on access denied or other errors!
+            if err in (2, 3, 21, 123, 267):
+                return False
+            return True
         # FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
         return bool(attrs & 0x0400)
     except Exception:  # noqa: BLE001
@@ -931,7 +935,7 @@ def _submit_relay_request(
         while True:
             # Check response first.
             if resp_path.exists():
-                resp = read_json_shared(resp_path, max_bytes=3 * 1024 * 1024)
+                resp = read_json_shared(resp_path, max_bytes=16 * 1024 * 1024)
                 if resp is not None and resp.get("req_id") == req_id:
                     return resp
 
@@ -946,7 +950,7 @@ def _submit_relay_request(
                 if hb is not None:
                     if hb.get("stopped") is True:
                         # One final check for response written right before stop.
-                        resp_last = read_json_shared(resp_path, max_bytes=3 * 1024 * 1024)
+                        resp_last = read_json_shared(resp_path, max_bytes=16 * 1024 * 1024)
                         if resp_last is not None and resp_last.get("req_id") == req_id:
                             return resp_last
                         _abandon()
@@ -955,7 +959,7 @@ def _submit_relay_request(
                     if epoch and hb_epoch and hb_epoch != epoch:
                         # Runner restarted! Give it a brief moment to emit outcome_unknown response.
                         time.sleep(0.3)
-                        resp_r = read_json_shared(resp_path, max_bytes=3 * 1024 * 1024)
+                        resp_r = read_json_shared(resp_path, max_bytes=16 * 1024 * 1024)
                         if resp_r is not None and resp_r.get("req_id") == req_id:
                             return resp_r
                         _abandon()
@@ -1286,9 +1290,11 @@ class ColabExecRelay:
         self._abort_sessions: set[str] = set()
         self._seen_uuids: set[str] = set()
         self._queue: queue.Queue[Optional[_QueuedRequest]] = queue.Queue()
+        self._drive_queue: queue.Queue[Optional[_QueuedRequest]] = queue.Queue()
         self._pin: Optional[_DirPin] = None
         self._t_scan: Optional[threading.Thread] = None
         self._t_exec: Optional[threading.Thread] = None
+        self._t_drive: Optional[threading.Thread] = None
         self._pid = os.getpid()
         self._pid_ident = process_identity(self._pid)
         self._last_gc_m = 0.0
@@ -1314,9 +1320,11 @@ class ColabExecRelay:
         self._write_heartbeat(stopped=False)  # synchronous before spawning agy.exe!
 
         self._t_scan = threading.Thread(target=self._scanner_loop, name=f"wf-relay-scan-{self.job_id[-6:]}", daemon=True)
-        self._t_exec = threading.Thread(target=self._executor_loop, name=f"wf-relay-exec-{self.job_id[-6:]}", daemon=True)
+        self._t_exec = threading.Thread(target=self._executor_loop, args=(self._queue, True), name=f"wf-relay-exec-{self.job_id[-6:]}", daemon=True)
+        self._t_drive = threading.Thread(target=self._executor_loop, args=(self._drive_queue, False), name=f"wf-relay-drv-{self.job_id[-6:]}", daemon=True)
         self._t_scan.start()
         self._t_exec.start()
+        self._t_drive.start()
 
     def abort_session(self, session_name: str) -> None:
         """Signal any active/queued exec targeting `session_name` to abort immediately (used before teardown)."""
@@ -1331,30 +1339,35 @@ class ColabExecRelay:
         """Stop scanner/executor threads, drain pending queue with clean error, write stopped heartbeat, unpin dir."""
         self._stop_ev.set()
         self._queue.put(None)
+        self._drive_queue.put(None)
         if self._t_scan is not None:
-            self._t_scan.join(timeout=max(1.0, timeout * 0.4))
+            self._t_scan.join(timeout=max(1.0, timeout * 0.3))
             self._t_scan = None
         if self._t_exec is not None:
-            self._t_exec.join(timeout=max(1.0, timeout * 0.6))
+            self._t_exec.join(timeout=max(1.0, timeout * 0.4))
             self._t_exec = None
-        # Drain any queued items that never launched.
-        while True:
-            try:
-                item = self._queue.get_nowait()
-            except queue.Empty:
-                break
-            if item is not None:
-                self._emit_error_response(
-                    item.req_id,
-                    op="exec",
-                    session=None,
-                    code_sha256=None,
-                    returncode=1,
-                    error="Colab exec relay stopped before command started.",
-                    error_kind="runtime",
-                    duration_s=0.0,
-                    claimed_path=item.claimed_path,
-                )
+        if self._t_drive is not None:
+            self._t_drive.join(timeout=max(1.0, timeout * 0.3))
+            self._t_drive = None
+        # Drain any queued items that never launched across both lanes.
+        for q_ref in (self._queue, self._drive_queue):
+            while True:
+                try:
+                    item = q_ref.get_nowait()
+                except queue.Empty:
+                    break
+                if item is not None:
+                    self._emit_error_response(
+                        item.req_id,
+                        op="exec",
+                        session=None,
+                        code_sha256=None,
+                        returncode=1,
+                        error="Colab exec relay stopped before command started.",
+                        error_kind="runtime",
+                        duration_s=0.0,
+                        claimed_path=item.claimed_path,
+                    )
         with contextlib.suppress(OSError):
             self._write_heartbeat(stopped=True)
         if self._pin is not None:
@@ -1609,7 +1622,16 @@ class ColabExecRelay:
             except OSError:
                 continue
             self._seen_uuids.add(rid)
-            self._queue.put(_QueuedRequest(req_id=rid, claimed_path=claimed_p, enqueued_at=time.monotonic()))
+            q_item = _QueuedRequest(req_id=rid, claimed_path=claimed_p, enqueued_at=time.monotonic())
+            # Route long Drive ops onto the dedicated Drive lane so `cache_put`/`fetch` never starve FIFO `exec`!
+            target_q = self._queue
+            raw_peek, err_peek = read_safe_bounded_file(claimed_p, max_bytes=MAX_RELAY_REQUEST_BYTES)
+            if err_peek is None and raw_peek is not None:
+                with contextlib.suppress(ValueError, UnicodeDecodeError):
+                    op_peek = json.loads(raw_peek.decode("utf-8")).get("op")
+                    if op_peek in ("fetch", "cache_put", "cache_list", "cache_rm", "cache_verify"):
+                        target_q = self._drive_queue
+            target_q.put(q_item)
 
     def _gc_old_files(self) -> None:
         now = time.time()
@@ -1636,9 +1658,9 @@ class ColabExecRelay:
                 with contextlib.suppress(OSError):
                     p.unlink()
 
-    def _executor_loop(self) -> None:
+    def _executor_loop(self, q_ref: "queue.Queue[Optional[_QueuedRequest]]", is_exec_lane: bool = True) -> None:
         while True:
-            item = self._queue.get()
+            item = q_ref.get()
             if item is None:
                 return
             try:
@@ -1651,7 +1673,8 @@ class ColabExecRelay:
                     error_kind="runtime", duration_s=0.0, claimed_path=item.claimed_path,
                 )
             finally:
-                self._set_phase("idle", None)
+                if is_exec_lane:
+                    self._set_phase("idle", None)
 
     def _check_pre_exec_gates(
         self, req_id: str, session_name: Optional[str], *, epoch_req: str, not_after: float
@@ -2125,6 +2148,9 @@ class ColabExecRelay:
                 abort_cb=lambda: (
                     self._stop_ev.is_set() or self._is_job_cancelled() or not self._runtime_still_active_unlocked(sess)
                 ),
+                _spec_override=self.spec,
+                _policy_override=self._policy,
+                _clamp_timeout=True,
             )
         except ColabPolicyError as exc:
             self._emit_error_response(
@@ -2203,7 +2229,7 @@ class ColabExecRelay:
             )
             return
         spec_hosts = self.spec.get("ssh_hosts")
-        if isinstance(spec_hosts, list) and spec_hosts and host not in spec_hosts:
+        if not isinstance(spec_hosts, list) or not spec_hosts or host not in spec_hosts:
             self._emit_error_response(
                 rid, op="cache_put", session=None, code_sha256=None, returncode=2,
                 error="SSH host is not in this job's allowed ssh_hosts.", error_kind="policy",
@@ -2244,6 +2270,8 @@ class ColabExecRelay:
                 token_provider=self._drive_token_provider,
                 ssh_builder=self._ssh_builder,
                 abort_cb=lambda: self._stop_ev.is_set() or self._is_job_cancelled(),
+                _spec_override=self.spec,
+                _policy_override=self._policy,
             )
         except ColabPolicyError as exc:
             self._emit_error_response(
@@ -2341,6 +2369,8 @@ class ColabExecRelay:
                     sync=bool(obj.get("sync", False)),
                     include_ephemeral=bool(obj.get("include_ephemeral", False)),
                     token_provider=self._drive_token_provider,
+                    _spec_override=self.spec,
+                    _policy_override=self._policy,
                 )
             elif op == "cache_rm":
                 tgt = obj.get("target")
@@ -2352,6 +2382,8 @@ class ColabExecRelay:
                     target=tgt.strip(),
                     token_provider=self._drive_token_provider,
                     _enforce_owner_job_id=self.job_id,
+                    _spec_override=self.spec,
+                    _policy_override=self._policy,
                 )
             else:
                 tgt = obj.get("target")
@@ -2362,6 +2394,8 @@ class ColabExecRelay:
                     runner_ctx,
                     target=tgt.strip(),
                     token_provider=self._drive_token_provider,
+                    _spec_override=self.spec,
+                    _policy_override=self._policy,
                 )
         except ColabPolicyError as exc:
             self._emit_error_response(
