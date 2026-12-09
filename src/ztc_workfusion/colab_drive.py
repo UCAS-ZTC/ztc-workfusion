@@ -312,7 +312,7 @@ def mint_drive_file_token(
     colab_py = config.colab_python
     if not colab_py:
         client = ColabClient(config, policy=policy)
-        colab_py = getattr(client, "_colab_python", None)
+        colab_py = getattr(client, "_shim_python", None)
     if not colab_py or not Path(colab_py).is_file():
         raise ColabPolicyError(
             "Cannot locate google-colab-cli Python runtime to mint a narrowed drive.file token. "
@@ -1368,7 +1368,7 @@ def _stream_ssh_tar_to_drive(
                 creationflags=creationflags,
             )
             with contextlib.suppress(OSError):
-                job.assign(proc)
+                job.assign(proc.pid)
             assert proc.stdout is not None and proc.stderr is not None
 
             def _drain_err(stream: Any, target: _HeadTailByteBuffer) -> None:
@@ -1931,8 +1931,18 @@ def cache_list(
 ) -> dict[str, Any]:
     """List Google Drive cache entries (optionally syncing/rebuilding from Drive `appProperties`)."""
     from .colab import _ordered_lock, load_effective_policy
+    from .colab_relay import should_use_relay, submit_relay_cache_list
 
     cfg = dataclasses.replace(config, state_dir=ctx.state_dir) if ctx.state_dir != config.state_dir else config
+    if (
+        (sync or not cfg.colab_drive_cache_file.exists())
+        and should_use_relay(ctx)
+        and token_provider is None
+        and _relay_heartbeat_present(ctx)
+    ):
+        return submit_relay_cache_list(
+            Path(ctx.job_dir), sync=bool(sync), include_ephemeral=bool(include_ephemeral)
+        )
     spec = read_json(ctx.job_dir / "spec.json", default=None) if getattr(ctx, "job_dir", None) else None
     policy = load_effective_policy(cfg, ctx, spec)
 
@@ -1976,6 +1986,7 @@ def cache_rm(
     *,
     target: str,
     token_provider: Optional[TokenProvider] = None,
+    _enforce_owner_job_id: Optional[str] = None,
 ) -> dict[str, Any]:
     """Delete a cache entry created by this tool (matched by exact name, key, unique prefix, or file_id).
 
@@ -1983,6 +1994,10 @@ def cache_rm(
     Workers may only remove entries tagged with their own `ztc_wf_job`.
     """
     from .colab import ColabError, ColabPolicyError, _ordered_lock, load_effective_policy
+    from .colab_relay import should_use_relay, submit_relay_cache_rm
+
+    if should_use_relay(ctx) and token_provider is None and _relay_heartbeat_present(ctx):
+        return submit_relay_cache_rm(Path(ctx.job_dir), target=target)
 
     cfg = dataclasses.replace(config, state_dir=ctx.state_dir) if ctx.state_dir != config.state_dir else config
     spec = read_json(ctx.job_dir / "spec.json", default=None) if getattr(ctx, "job_dir", None) else None
@@ -2021,11 +2036,13 @@ def cache_rm(
                 "Refused: target Drive file lacks appProperties.ztc_wf_cache='1'; will not delete user files."
             )
         owner_job = str(props.get(APP_PROP_JOB) or "")
-        if getattr(ctx, "is_worker", False):
-            caller_job = str(getattr(ctx, "job_id", None) or "")
-            if not caller_job or owner_job != caller_job:
+        enforce_jid = _enforce_owner_job_id or (
+            str(getattr(ctx, "job_id", None) or "") if getattr(ctx, "is_worker", False) else ""
+        )
+        if enforce_jid or getattr(ctx, "is_worker", False):
+            if not enforce_jid or owner_job != enforce_jid:
                 raise ColabPolicyError(
-                    f"Refused: worker job '{caller_job}' may only delete Drive cache entries it created "
+                    f"Refused: worker job '{enforce_jid}' may only delete Drive cache entries it created "
                     f"(entry owner: {owner_job or 'coordinator/untagged'})."
                 )
         if not drive.delete_file(fid):
@@ -2056,6 +2073,10 @@ def cache_verify(
 ) -> dict[str, Any]:
     """Verify a Drive cache entry's live metadata, MD5 checksum, size, and local HMAC (0 bytes downloaded)."""
     from .colab import ColabError, _ordered_lock, load_effective_policy
+    from .colab_relay import should_use_relay, submit_relay_cache_verify
+
+    if should_use_relay(ctx) and token_provider is None and _relay_heartbeat_present(ctx):
+        return submit_relay_cache_verify(Path(ctx.job_dir), target=target)
 
     cfg = dataclasses.replace(config, state_dir=ctx.state_dir) if ctx.state_dir != config.state_dir else config
     spec = read_json(ctx.job_dir / "spec.json", default=None) if getattr(ctx, "job_dir", None) else None
@@ -2872,15 +2893,10 @@ def push_via_drive(
         if created_ephemeral_id is not None:
             ephemeral_deleted = False
             with contextlib.suppress(Exception):
-                spec = read_json(ctx.job_dir / "spec.json", default=None) if getattr(ctx, "job_dir", None) else None
-                policy = load_effective_policy(cfg, ctx, spec)
-                drive = _make_drive_client(cfg, policy, token_provider=token_provider)
-                ephemeral_deleted = bool(drive.delete_file(created_ephemeral_id))
-                if ephemeral_deleted:
-                    with _ordered_lock(cfg.colab_drive_cache_lock, _LOCK_LEVEL_DRIVE_CACHE, timeout=15.0):
-                        cur_idx = _load_index_unlocked(cfg.colab_drive_cache_file)
-                        cur_idx["entries"].pop(created_ephemeral_id, None)
-                        _save_index_unlocked(cfg.colab_drive_cache_file, cur_idx)
+                rm_res = cache_rm(
+                    cfg, ctx, target=created_ephemeral_id, token_provider=token_provider
+                )
+                ephemeral_deleted = bool(rm_res.get("deleted"))
 
     total_s = max(0.001, time.monotonic() - t0)
     tar_bytes = int(fetch_res.get("tar_bytes") or put_res.get("tar_bytes") or 0)

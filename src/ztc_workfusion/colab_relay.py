@@ -84,12 +84,12 @@ _REQ_FILE_RE = re.compile(r"^req-([0-9a-f]{32})\.json$")
 _CLAIMED_FILE_RE = re.compile(r"^req-([0-9a-f]{32})\.claimed$")
 _RESP_FILE_RE = re.compile(r"^resp-([0-9a-f]{32})\.json$")
 _UUID_HEX_RE = re.compile(r"^[0-9a-f]{32}$")
-_DRIVE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
+_DRIVE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,128}$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_SESSION_LOCK_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-_ALLOWED_RELAY_OPS = frozenset({"exec", "fetch", "cache_put"})
+_ALLOWED_RELAY_OPS = frozenset({"exec", "fetch", "cache_put", "cache_list", "cache_rm", "cache_verify"})
 
 # Allowlisted host environment variable prefixes/names for runner-spawned Colab CLI children.
 _CLEAN_RUNNER_ENV_KEYS = frozenset({
@@ -1152,6 +1152,77 @@ def submit_relay_cache_put(
     return dict(result) if isinstance(result, dict) else {"ok": True}
 
 
+def submit_relay_cache_list(
+    job_dir: Path,
+    *,
+    sync: bool = False,
+    include_ephemeral: bool = False,
+    stale_s: float = HEARTBEAT_STALE_S,
+) -> dict[str, Any]:
+    """Worker-side entry point: delegate `cache list` sync to the runner outside agy."""
+    from .colab import ColabError, ColabPolicyError
+
+    payload: dict[str, Any] = {
+        "op": "cache_list",
+        "sync": bool(sync),
+        "include_ephemeral": bool(include_ephemeral),
+    }
+    resp = _submit_relay_request(job_dir, payload, wait_after_start_s=120.0, stale_s=stale_s)
+    if not resp.get("ok"):
+        msg = str(resp.get("error") or "Relayed cache list failed.")
+        if resp.get("error_kind") == "policy":
+            raise ColabPolicyError(msg)
+        raise ColabError(msg)
+    result = resp.get("result")
+    return dict(result) if isinstance(result, dict) else {"ok": True, "entries": []}
+
+
+def submit_relay_cache_rm(
+    job_dir: Path,
+    *,
+    target: str,
+    stale_s: float = HEARTBEAT_STALE_S,
+) -> dict[str, Any]:
+    """Worker-side entry point: delegate `cache rm` (restricted to this job's entries) to runner."""
+    from .colab import ColabError, ColabPolicyError
+
+    payload: dict[str, Any] = {
+        "op": "cache_rm",
+        "target": str(target),
+    }
+    resp = _submit_relay_request(job_dir, payload, wait_after_start_s=120.0, stale_s=stale_s)
+    if not resp.get("ok"):
+        msg = str(resp.get("error") or "Relayed cache rm failed.")
+        if resp.get("error_kind") == "policy":
+            raise ColabPolicyError(msg)
+        raise ColabError(msg)
+    result = resp.get("result")
+    return dict(result) if isinstance(result, dict) else {"ok": True}
+
+
+def submit_relay_cache_verify(
+    job_dir: Path,
+    *,
+    target: str,
+    stale_s: float = HEARTBEAT_STALE_S,
+) -> dict[str, Any]:
+    """Worker-side entry point: delegate `cache verify` to the runner outside agy."""
+    from .colab import ColabError, ColabPolicyError
+
+    payload: dict[str, Any] = {
+        "op": "cache_verify",
+        "target": str(target),
+    }
+    resp = _submit_relay_request(job_dir, payload, wait_after_start_s=120.0, stale_s=stale_s)
+    if not resp.get("ok") and not isinstance(resp.get("result"), dict):
+        msg = str(resp.get("error") or "Relayed cache verify failed.")
+        if resp.get("error_kind") == "policy":
+            raise ColabPolicyError(msg)
+        raise ColabError(msg)
+    result = resp.get("result")
+    return dict(result) if isinstance(result, dict) else {"ok": False, "mismatches": ["unknown"]}
+
+
 # ---------------------------------------------------------------------------- Runner-side relay server
 
 @dataclass
@@ -1709,6 +1780,12 @@ class ColabExecRelay:
             self._handle_fetch(item, obj, epoch_req=epoch_req, not_after=not_after, t0=t0)
         elif op == "cache_put":
             self._handle_cache_put(item, obj, epoch_req=epoch_req, not_after=not_after, t0=t0)
+        elif op == "cache_list":
+            self._handle_cache_meta_op(item, "cache_list", obj, epoch_req=epoch_req, not_after=not_after, t0=t0)
+        elif op == "cache_rm":
+            self._handle_cache_meta_op(item, "cache_rm", obj, epoch_req=epoch_req, not_after=not_after, t0=t0)
+        elif op == "cache_verify":
+            self._handle_cache_meta_op(item, "cache_verify", obj, epoch_req=epoch_req, not_after=not_after, t0=t0)
 
     def _make_client(self) -> Any:
         from .colab import ColabClient
@@ -2118,7 +2195,7 @@ class ColabExecRelay:
                 duration_s=time.monotonic() - t0, claimed_path=item.claimed_path,
             )
             return
-        if str(self.spec.get("mode") or "").strip().lower() in ("read_only", "readonly", "ro"):
+        if self.spec.get("read_only") is True or str(self.spec.get("mode") or "").strip().lower() in ("read_only", "readonly", "ro"):
             self._emit_error_response(
                 rid, op="cache_put", session=None, code_sha256=None, returncode=2,
                 error="cache put is refused in read_only job mode.", error_kind="policy",
@@ -2211,6 +2288,125 @@ class ColabExecRelay:
             "timed_out": False,
             "outcome_unknown": False,
             "error": None,
+        })
+        with contextlib.suppress(OSError):
+            item.claimed_path.unlink()
+        with contextlib.suppress(OSError):
+            started_p.unlink()
+
+    def _handle_cache_meta_op(
+        self,
+        item: _QueuedRequest,
+        op: str,
+        obj: dict[str, Any],
+        *,
+        epoch_req: str,
+        not_after: float,
+        t0: float,
+    ) -> None:
+        from .colab import CallerContext, ColabError, ColabPolicyError, sanitize_diagnostic
+        from .colab_drive import cache_list, cache_rm, cache_verify
+
+        rid = item.req_id
+        gate = self._check_pre_exec_gates(rid, None, epoch_req=epoch_req, not_after=not_after)
+        if gate is not None:
+            rc_g, err_g, kind_g = gate
+            self._emit_error_response(
+                rid, op=op, session=None, code_sha256=None, returncode=rc_g,
+                error=err_g, error_kind=kind_g, duration_s=time.monotonic() - t0, claimed_path=item.claimed_path,
+            )
+            return
+
+        if op == "cache_rm" and (
+            self.spec.get("read_only") is True
+            or str(self.spec.get("mode") or "").strip().lower() in ("read_only", "readonly", "ro")
+        ):
+            self._emit_error_response(
+                rid, op=op, session=None, code_sha256=None, returncode=2,
+                error="cache rm is refused in read_only job mode.", error_kind="policy",
+                duration_s=time.monotonic() - t0, claimed_path=item.claimed_path,
+            )
+            return
+
+        started_p = self.relay_dir / f"started-{rid}"
+        with contextlib.suppress(OSError):
+            write_json_excl_atomic(started_p, {"req_id": rid, "started_at": round(time.time(), 3)}, prefix=".st_")
+        self._set_phase("running", rid)
+        runner_ctx = CallerContext(is_worker=False, job_id=self.job_id, job_dir=self.job_dir, state_dir=self.config.state_dir)
+        try:
+            if op == "cache_list":
+                res = cache_list(
+                    self.config,
+                    runner_ctx,
+                    sync=bool(obj.get("sync", False)),
+                    include_ephemeral=bool(obj.get("include_ephemeral", False)),
+                    token_provider=self._drive_token_provider,
+                )
+            elif op == "cache_rm":
+                tgt = obj.get("target")
+                if not isinstance(tgt, str) or not tgt.strip() or len(tgt) > 160:
+                    raise ColabPolicyError("cache_rm requires a non-empty target string.")
+                res = cache_rm(
+                    self.config,
+                    runner_ctx,
+                    target=tgt.strip(),
+                    token_provider=self._drive_token_provider,
+                    _enforce_owner_job_id=self.job_id,
+                )
+            else:
+                tgt = obj.get("target")
+                if not isinstance(tgt, str) or not tgt.strip() or len(tgt) > 160:
+                    raise ColabPolicyError("cache_verify requires a non-empty target string.")
+                res = cache_verify(
+                    self.config,
+                    runner_ctx,
+                    target=tgt.strip(),
+                    token_provider=self._drive_token_provider,
+                )
+        except ColabPolicyError as exc:
+            self._emit_error_response(
+                rid, op=op, session=None, code_sha256=None, returncode=2,
+                error=sanitize_diagnostic(exc, limit=260), error_kind="policy",
+                duration_s=time.monotonic() - t0, claimed_path=item.claimed_path,
+            )
+            return
+        except (ColabError, OSError, TimeoutError) as exc:
+            self._emit_error_response(
+                rid, op=op, session=None, code_sha256=None, returncode=1,
+                error=sanitize_diagnostic(exc, limit=260), error_kind="runtime",
+                duration_s=time.monotonic() - t0, claimed_path=item.claimed_path,
+            )
+            return
+
+        dur = round(time.monotonic() - t0, 3)
+        ok_val = bool(res.get("ok", True))
+        resp = {
+            "version": RELAY_PROTOCOL_VERSION,
+            "req_id": rid,
+            "job_id": self.job_id,
+            "ok": ok_val,
+            "returncode": 0 if ok_val else 1,
+            "result": res,
+            "duration_s": dur,
+            "finished_at": round(time.time(), 3),
+        }
+        with contextlib.suppress(OSError):
+            write_json_excl_atomic(self.relay_dir / f"resp-{rid}.json", resp, prefix=".resp_")
+        self._append_audit({
+            "ts": round(time.time(), 3),
+            "req_id": rid,
+            "job_id": self.job_id,
+            "op": op,
+            "session": None,
+            "code_sha256": res.get("key") if isinstance(res.get("key"), str) else None,
+            "returncode": 0 if ok_val else 1,
+            "duration_s": dur,
+            "stdout_bytes": 0,
+            "stderr_bytes": 0,
+            "truncated": False,
+            "timed_out": False,
+            "outcome_unknown": False,
+            "error": None if ok_val else "verify_mismatch",
         })
         with contextlib.suppress(OSError):
             item.claimed_path.unlink()

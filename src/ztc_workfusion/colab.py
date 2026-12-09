@@ -74,10 +74,12 @@ from .config import (
     DEFAULT_COLAB_IDLE_MIN,
     DEFAULT_COLAB_MAX_RUNTIMES,
     DEFAULT_COLAB_POLL_SEC,
+    DEFAULT_DRIVE_CACHE_GB,
     KNOWN_COLAB_ACCELERATORS,
     KNOWN_COLAB_GPU_ACCELERATORS,
     KNOWN_COLAB_TPU_ACCELERATORS,
     WorkfusionConfig,
+    load_local_env,
     normalize_colab_allowed,
     resolve_default_colab_cli,
     validate_colab_budget_cu,
@@ -206,7 +208,7 @@ _AUTH_ERR_RE = re.compile(
 _REDACT_RE = re.compile(
     r"(\b(?:authorization|cookie|set-cookie|x-colab-runtime-proxy-token|x-goog-colab-token|"
     r"x-goog-user-project)\s*[:=]\s*(?:(?:bearer|basic)\s+)?)[^\s'\",;\r\n]+"
-    r"|((?:colab-runtime-proxy-token|access_token|refresh_token|id_token|client_secret|token)"
+    r"|((?:colab-runtime-proxy-token|access_token|refresh_token|id_token|client_secret|upload_id|token)"
     r"(?:=|%(?:25)?3D))[^\s&'\"#\r\n]+"
     r"|(['\"](?:access_token|refresh_token|id_token|client_secret|proxy_token|token)['\"]\s*:\s*['\"])[^'\"\r\n]+"
     r"|(\b(?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]{8,}",
@@ -276,6 +278,7 @@ class ExecResult:
     timed_out: bool = False
     interrupted: bool = False
     aborted: bool = False
+    truncated: bool = False
 
 
 @dataclass
@@ -843,6 +846,7 @@ def _run_subprocess(
     timeout: float,
     stdin_bytes: Optional[bytes] = None,
     env: Optional[dict[str, str]] = None,
+    cwd: Optional[str | Path] = None,
     tick_cb: Optional[TickCallback] = None,
     max_stdout: int = MAX_CLI_STDOUT_BYTES,
     max_stderr: int = MAX_CLI_STDERR_BYTES,
@@ -870,6 +874,7 @@ def _run_subprocess(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env,
+            cwd=(str(cwd) if cwd is not None else None),
             creationflags=_NO_WINDOW if os.name == "nt" else 0,
         )
         job.assign(proc.pid)
@@ -1295,7 +1300,7 @@ class ColabClient:
         elif self.config.colab_command_prefix:
             argv = list(self.config.colab_command_prefix)
         elif self._shim_python:
-            argv = [self._shim_python, "-c", _NO_HISTORY_SHIM]
+            argv = [self._shim_python, "-I", "-c", _NO_HISTORY_SHIM]
         else:
             if _is_pytest_without_fake_cli(self.config):
                 raise ColabError(
@@ -1345,9 +1350,19 @@ class ColabClient:
         tick_cb: Optional[TickCallback] = None,
     ) -> tuple[Optional[int], str, str, bool, bool]:
         cmd = self._base_argv() + list(args)
+        work_cwd: Optional[Path] = None
+        if (
+            self._shim_python
+            and not (self.policy is not None and self.policy.command_prefix)
+            and not self.config.colab_command_prefix
+        ):
+            work_cwd = self.config.colab_relay_work_dir
+            with contextlib.suppress(OSError):
+                work_cwd.mkdir(parents=True, exist_ok=True)
         try:
             rc, out_b, err_b, timed_out, aborted = _run_subprocess(
-                cmd, timeout=timeout, stdin_bytes=stdin_bytes, env=self._subprocess_env(), tick_cb=tick_cb
+                cmd, timeout=timeout, stdin_bytes=stdin_bytes, env=self._subprocess_env(),
+                cwd=work_cwd, tick_cb=tick_cb,
             )
         except OSError as exc:
             raise ColabError(
@@ -1676,6 +1691,7 @@ def policy_to_runtime_dict(config: WorkfusionConfig) -> dict[str, Any]:
         "colab_python": config.colab_python,
         "allow_loopback": bool(config.allow_loopback_colab_url or config.colab_command_prefix is not None),
         "allowed_ssh_hosts": list(config.allowed_ssh_hosts),
+        "drive_cache_gb": float(config.drive_cache_gb),
     }
 
 
@@ -1730,6 +1746,7 @@ def policy_from_dict(raw: Any, fallback: WorkfusionConfig) -> ColabPolicy:
 
 def config_from_runner_rt(rt: dict[str, Any]) -> WorkfusionConfig:
     """Reconstruct a `WorkfusionConfig` for runner/watchdog calls from `spec['runtime']`."""
+    load_local_env()
     state_dir = Path(rt["state_dir"]) if rt.get("state_dir") else Path(rt["sessions_file"]).parent
     cr = rt.get("colab") if isinstance(rt.get("colab"), dict) else {}
     cpref = cr.get("command_prefix")
@@ -1742,6 +1759,7 @@ def config_from_runner_rt(rt: dict[str, Any]) -> WorkfusionConfig:
     cli_cfg = Path(cr["cli_config"]) if isinstance(cr.get("cli_config"), str) and cr["cli_config"] else None
     hosts_raw = cr.get("allowed_ssh_hosts")
     hosts = tuple(str(x) for x in hosts_raw) if isinstance(hosts_raw, list) else ()
+    qp = os.environ.get("ZTC_WF_COLAB_QUOTA_PROJECT", "").strip() or None
     return WorkfusionConfig(
         state_dir=state_dir,
         allowed_ssh_hosts=hosts,
@@ -1750,12 +1768,14 @@ def config_from_runner_rt(rt: dict[str, Any]) -> WorkfusionConfig:
         colab_python=(str(cr["colab_python"]) if isinstance(cr.get("colab_python"), str) and cr["colab_python"] else None),
         colab_cli_config=cli_cfg,
         colab_auth=(str(cr["auth"]) if isinstance(cr.get("auth"), str) and cr["auth"] in ("oauth2", "adc") else None),
+        colab_quota_project=qp,
         colab_daily_cu=float(cr.get("daily_cu", DEFAULT_COLAB_DAILY_CU)),
         colab_max_runtimes=int(cr.get("max_runtimes", DEFAULT_COLAB_MAX_RUNTIMES)),
         colab_allowed=allowed,
         colab_idle_min=float(cr.get("idle_min", DEFAULT_COLAB_IDLE_MIN)),
         colab_poll_seconds=int(cr.get("poll_seconds", DEFAULT_COLAB_POLL_SEC)),
         allow_loopback_colab_url=bool(cr.get("allow_loopback", False) or cmd_prefix is not None),
+        drive_cache_gb=float(cr.get("drive_cache_gb", DEFAULT_DRIVE_CACHE_GB)),
     )
 
 
@@ -2885,14 +2905,22 @@ def stop_runtime(
                 cur["stopping_pid"] = os.getpid()
             _save_registry_unlocked(cfg.colab_runtimes_file, reg)
 
-    sres = client.stop_confirmed(
-        session_name,
-        endpoint=endpoint,
-        pre_unmapped_endpoints=pre_u_stop if not endpoint else None,
-        accelerator=acc_stop,
-        timeout=timeout,
-        retries=1,
+    from .colab_relay import runtime_op_serialize_lock
+
+    lock_cm = (
+        runtime_op_serialize_lock(cfg.state_dir, session_name, timeout=min(10.0, max(2.0, timeout)))
+        if not ctx.is_worker
+        else contextlib.nullcontext(True)
     )
+    with lock_cm:
+        sres = client.stop_confirmed(
+            session_name,
+            endpoint=endpoint,
+            pre_unmapped_endpoints=pre_u_stop if not endpoint else None,
+            accelerator=acc_stop,
+            timeout=timeout,
+            retries=1,
+        )
     if sres.confirmed_gone:
         _release_account_claim(policy.cli_config, session_name, cfg.state_dir)
     now1 = clock()
@@ -3019,14 +3047,17 @@ def reap_job_runtimes(
                                     if job_dir_str:
                                         _sync_job_mirror_unlocked(reg, job_id, job_dir_str)
                             continue
-            sres = client.stop_confirmed(
-                name,
-                endpoint=adopted_ep,
-                pre_unmapped_endpoints=pre_u if not adopted_ep else None,
-                accelerator=acc,
-                timeout=per_runtime_timeout,
-                retries=1,
-            )
+            from .colab_relay import runtime_op_serialize_lock
+
+            with runtime_op_serialize_lock(config.state_dir, name, timeout=min(10.0, max(2.0, per_runtime_timeout))):
+                sres = client.stop_confirmed(
+                    name,
+                    endpoint=adopted_ep,
+                    pre_unmapped_endpoints=pre_u if not adopted_ep else None,
+                    accelerator=acc,
+                    timeout=per_runtime_timeout,
+                    retries=1,
+                )
             if sres.confirmed_gone:
                 _release_account_claim(policy.cli_config, name, config.state_dir)
         except Exception as exc:  # noqa: BLE001 - never fail terminal commit on Colab error
@@ -3539,14 +3570,17 @@ def reconcile_and_reap(
                         _save_registry_unlocked(config.colab_runtimes_file, reg_cas)
             if skip_stop:
                 continue
-        sres = cli.stop_confirmed(
-            rname,
-            endpoint=ep,
-            pre_unmapped_endpoints=pre_u_arg if not ep else None,
-            accelerator=acc_arg,
-            timeout=stop_timeout,
-            retries=1,
-        )
+        from .colab_relay import runtime_op_serialize_lock
+
+        with runtime_op_serialize_lock(config.state_dir, rname, timeout=min(10.0, max(2.0, stop_timeout))):
+            sres = cli.stop_confirmed(
+                rname,
+                endpoint=ep,
+                pre_unmapped_endpoints=pre_u_arg if not ep else None,
+                accelerator=acc_arg,
+                timeout=stop_timeout,
+                retries=1,
+            )
         if sres.confirmed_gone:
             _release_account_claim(policy.cli_config, rname, config.state_dir)
         now_s = clock()
@@ -3959,6 +3993,9 @@ def _hash_file(fp):
             h.update(b)
             sz += len(b)
     return h.hexdigest(), sz
+if os.path.islink(root):
+    print("WF_ERR=symlink_refused")
+    sys.exit(3)
 if os.path.isfile(root):
     if os.path.islink(root):
         print("WF_ERR=symlink_refused")
@@ -4164,6 +4201,50 @@ def _read_exact_chunk(stream: Any, size: int) -> bytes:
     return bytes(buf)
 
 
+def _worker_should_relay(
+    ctx: CallerContext,
+    cfg: WorkfusionConfig,
+    policy: ColabPolicy,
+    *,
+    client_factory: Optional[Any] = None,
+) -> bool:
+    """Return True when worker-side exec should route through the runner's file-based relay."""
+    from .colab_relay import should_use_relay
+
+    if not should_use_relay(ctx) or client_factory is not None:
+        return False
+    assert ctx.job_dir is not None
+    if (ctx.job_dir / "colab_relay").exists():
+        return True
+    return cfg.colab_command_prefix is None and policy.command_prefix is None
+
+
+def _run_internal_exec(
+    cfg: WorkfusionConfig,
+    ctx: CallerContext,
+    policy: ColabPolicy,
+    client: ColabClient,
+    session: str,
+    *,
+    code: str,
+    timeout: float,
+    wall_timeout: float,
+    client_factory: Optional[Any] = None,
+) -> ExecResult:
+    from .colab_relay import MAX_RELAY_WALL_TIMEOUT_S, runtime_op_serialize_lock, submit_relay_exec
+
+    if _worker_should_relay(ctx, cfg, policy, client_factory=client_factory):
+        assert ctx.job_dir is not None
+        wt = max(1.0, min(float(wall_timeout), MAX_RELAY_WALL_TIMEOUT_S))
+        return submit_relay_exec(ctx.job_dir, session, code=code, timeout=timeout, wall_timeout=wt)
+    if not ctx.is_worker:
+        with runtime_op_serialize_lock(cfg.state_dir, session, timeout=min(60.0, max(5.0, wall_timeout))) as got:
+            if not got:
+                raise ColabError(f"Runtime '{session}' busy or stopping; could not acquire execution lock.")
+            return client.exec_code(session, code=code, timeout=timeout, wall_timeout=wall_timeout)
+    return client.exec_code(session, code=code, timeout=timeout, wall_timeout=wall_timeout)
+
+
 def push_stream(
     config: WorkfusionConfig,
     ctx: CallerContext,
@@ -4174,14 +4255,26 @@ def push_stream(
     dst: str,
     chunk_bytes: int = DEFAULT_STREAM_CHUNK_BYTES,
     timeout: float = 600.0,
+    via: str = "auto",
     client_factory: Optional[Callable[[WorkfusionConfig, ColabPolicy], ColabClient]] = None,
     ssh_builder: Optional[SshCmdBuilder] = None,
+    drive_token_provider: Optional[Callable[[], Any]] = None,
 ) -> dict[str, Any]:
     """Stream `<host>:<src>` -> PC RAM -> Colab `<session>:<dst>` with ZERO PC disk writes.
+
+    `via`:
+      - `"auto"` (default): uses Google Drive staging when payload > 32 MiB and Drive quota project
+        (or runner relay) is available; otherwise falls back to direct Jupyter chunked upload.
+      - `"drive"`: always stage via Google Drive (ephemeral cache entry deleted after fetch;
+        reuses existing permanent cache entry without deleting it).
+      - `"direct"`: always stream directly over Jupyter Contents API chunked PUT.
 
     Verifies BOTH tar-stream SHA-256 and deterministic sorted per-file manifest SHA-256 on both ends.
     """
     _suppress_wer_dialogs()
+    via_clean = str(via or "auto").strip().lower()
+    if via_clean not in ("auto", "drive", "direct"):
+        raise ColabPolicyError(f"Invalid --via value {via!r}: expected 'auto', 'drive', or 'direct'.")
     cfg = dataclasses.replace(config, state_dir=ctx.state_dir) if ctx.state_dir != config.state_dir else config
     _verify_session_access(cfg, ctx, session, allow_coordinator_any_wf=(not ctx.is_worker))
     spec = read_json(ctx.job_dir / "spec.json", default=None) if ctx.job_dir else None
@@ -4193,8 +4286,72 @@ def push_stream(
     parent_src, base_src = _split_remote_parent_base(clean_src)
     csize = max(MIN_STREAM_CHUNK_BYTES, min(int(chunk_bytes), MAX_STREAM_CHUNK_BYTES))
 
-    client = client_factory(cfg, policy) if client_factory else ColabClient(cfg, policy=policy)
     build_ssh = ssh_builder or default_ssh_cmd
+    from .colab_drive import (
+        DEFAULT_DRIVE_CHUNK_BYTES,
+        DRIVE_AUTO_THRESHOLD_BYTES,
+        push_via_drive,
+    )
+    from .colab_relay import should_use_relay
+
+    relay_active = bool(
+        should_use_relay(ctx)
+        and ctx.job_dir is not None
+        and (ctx.job_dir / "colab_relay" / "heartbeat.json").is_file()
+        and drive_token_provider is None
+    )
+    has_drive_cfg = bool((cfg.colab_quota_project or "").strip()) or relay_active
+    drive_warning: Optional[str] = None
+    if via_clean == "drive" and not has_drive_cfg:
+        raise ColabPolicyError(
+            "push --via drive requires ZTC_WF_COLAB_QUOTA_PROJECT (or an active v1.2 runner relay with it configured)."
+        )
+
+    # Compute source manifest once on SSH server (used for both auto threshold & integrity check).
+    op_deadline = time.monotonic() + max(10.0, float(timeout))
+    rc_m, out_m, err_m = _remote_python_exec(
+        canon_host,
+        _MANIFEST_PY,
+        [clean_src],
+        ssh_builder=build_ssh,
+        timeout=max(60.0, op_deadline - time.monotonic()),
+    )
+    kv_src = _parse_kv_lines(out_m)
+    err_tag_m = kv_src.get("WF_ERR")
+    if err_tag_m in ("symlink_refused", "special_file_refused", "unsupported_type", "bad_symlink"):
+        raise ColabPolicyError(f"Refused source on {canon_host}:{clean_src}: {err_tag_m}")
+    if rc_m != 0 or "WF_MANIFEST" not in kv_src:
+        why = err_tag_m or sanitize_diagnostic(err_m or out_m, limit=200)
+        raise ColabError(f"Failed to compute source manifest on {canon_host}:{clean_src}: {why}")
+    src_manifest = kv_src["WF_MANIFEST"]
+    src_files = int(kv_src.get("WF_FILES") or 0)
+    src_bytes = int(kv_src.get("WF_BYTES") or 0)
+    src_real = str(kv_src.get("WF_REAL") or clean_src)
+
+    use_drive = via_clean == "drive" or (via_clean == "auto" and src_bytes > DRIVE_AUTO_THRESHOLD_BYTES and has_drive_cfg)
+    if via_clean == "auto" and src_bytes > DRIVE_AUTO_THRESHOLD_BYTES and not has_drive_cfg:
+        drive_warning = (
+            f"Payload is {src_bytes / 1_048_576:.1f} MiB (> 32 MiB) but ZTC_WF_COLAB_QUOTA_PROJECT is unset; "
+            "falling back to slower direct Jupyter push."
+        )
+    if use_drive:
+        drive_chunk = int(chunk_bytes) if chunk_bytes != DEFAULT_STREAM_CHUNK_BYTES else DEFAULT_DRIVE_CHUNK_BYTES
+        return push_via_drive(
+            cfg,
+            ctx,
+            host=canon_host,
+            src=clean_src,
+            session=session,
+            dst=clean_dst,
+            chunk_bytes=drive_chunk,
+            timeout=max(120.0, float(timeout)),
+            client_factory=client_factory,
+            token_provider=drive_token_provider,
+            ssh_builder=build_ssh,
+            _precomputed_manifest=(src_manifest.lower(), src_files, src_bytes, src_real),
+        )
+
+    client = client_factory(cfg, policy) if client_factory else ColabClient(cfg, policy=policy)
     http = client.http_for_session(session, refresh=True, timeout=min(180.0, max(30.0, timeout)))
     if http is None:
         raise ColabError(f"Could not obtain runtime proxy URL/token for session '{session}'.")
@@ -4203,23 +4360,6 @@ def push_stream(
     remote_tmp = f"/tmp/wf_xfer_{xfer_id}.tar"
 
     with _runtime_op_lease(cfg, session, "push") as renew_lease:
-        op_deadline = time.monotonic() + max(10.0, float(timeout))
-        # 1. Source manifest on SSH server (read-only; scales with `--timeout`).
-        rc_m, out_m, err_m = _remote_python_exec(
-            canon_host,
-            _MANIFEST_PY,
-            [clean_src],
-            ssh_builder=build_ssh,
-            timeout=max(60.0, op_deadline - time.monotonic()),
-        )
-        kv_src = _parse_kv_lines(out_m)
-        if rc_m != 0 or "WF_MANIFEST" not in kv_src:
-            why = kv_src.get("WF_ERR") or sanitize_diagnostic(err_m or out_m, limit=200)
-            raise ColabError(f"Failed to compute source manifest on {canon_host}:{clean_src}: {why}")
-        src_manifest = kv_src["WF_MANIFEST"]
-        src_files = int(kv_src.get("WF_FILES") or 0)
-        src_bytes = int(kv_src.get("WF_BYTES") or 0)
-
         # 2. Stream `ssh host tar -cf - -C <parent> -- <base>` -> Jupyter Contents API chunked PUT in RAM.
         tar_cmd = f"tar -cf - -C {_q_remote(parent_src)} -- {shlex.quote(base_src)}"
         ssh_argv = build_ssh(canon_host, tar_cmd)
@@ -4472,11 +4612,9 @@ def push_stream(
             )
             renew_lease()
             rem_ext = max(60.0, op_deadline - time.monotonic())
-            ex = client.exec_code(
-                session,
-                code=extract_code,
-                timeout=0.0,
-                wall_timeout=rem_ext,
+            ex = _run_internal_exec(
+                cfg, ctx, policy, client, session,
+                code=extract_code, timeout=0.0, wall_timeout=rem_ext, client_factory=client_factory,
             )
             kv_dst = _parse_kv_lines(ex.stdout)
             dst_tar_sha = kv_dst.get("WF_TAR_SHA")
@@ -4493,8 +4631,9 @@ def push_stream(
                     f"SHA-256 mismatch on push manifest: server={src_manifest}, colab={dst_manifest}."
                 )
             total_elapsed = max(0.001, time.monotonic() - t0)
-            return {
+            res_out: dict[str, Any] = {
                 "ok": True,
+                "via": "direct",
                 "direction": "push",
                 "host": canon_host,
                 "src": clean_src,
@@ -4514,6 +4653,9 @@ def push_stream(
                 "sha256_verified": True,
                 "pc_disk_bytes": 0,
             }
+            if drive_warning:
+                res_out["warning"] = drive_warning
+            return res_out
         finally:
             if proc is not None and proc.poll() is None:
                 job.terminate()
@@ -4635,11 +4777,10 @@ def pull_stream(
                 "print(f'WF_TAR_SHA={ht.hexdigest()}')\n"
                 "print(f'WF_TAR_BYTES={tsz}')\n"
             )
-            ex = client.exec_code(
-                session,
-                code=pack_code,
-                timeout=0.0,
-                wall_timeout=max(60.0, op_deadline - time.monotonic()),
+            ex = _run_internal_exec(
+                cfg, ctx, policy, client, session,
+                code=pack_code, timeout=0.0, wall_timeout=max(60.0, op_deadline - time.monotonic()),
+                client_factory=client_factory,
             )
             kv_src = _parse_kv_lines(ex.stdout)
             if ex.returncode != 0 or "WF_MANIFEST" not in kv_src or "WF_TAR_SHA" not in kv_src:
@@ -4725,11 +4866,10 @@ def pull_stream(
                         "        idx += 1\n"
                         "print(f'WF_PARTS={idx}')\n"
                     )
-                    sp_ex = client.exec_code(
-                        session,
-                        code=split_code,
-                        timeout=0.0,
-                        wall_timeout=max(60.0, deadline - time.monotonic()),
+                    sp_ex = _run_internal_exec(
+                        cfg, ctx, policy, client, session,
+                        code=split_code, timeout=0.0, wall_timeout=max(60.0, deadline - time.monotonic()),
+                        client_factory=client_factory,
                     )
                     sp_kv = _parse_kv_lines(sp_ex.stdout)
                     if sp_ex.returncode != 0 or "WF_PARTS" not in sp_kv:
@@ -4972,10 +5112,10 @@ def pull_stream(
                     _run_subprocess(build_ssh(canon_host, rm_cmd), timeout=20.0)
             if created_split:
                 with contextlib.suppress(Exception):
-                    client.exec_code(
-                        session,
+                    _run_internal_exec(
+                        cfg, ctx, policy, client, session,
                         code=f"import shutil; shutil.rmtree({colab_split_dir!r}, ignore_errors=True)",
-                        timeout=15.0, wall_timeout=25.0,
+                        timeout=15.0, wall_timeout=25.0, client_factory=client_factory,
                     )
             if created_colab_tmp:
                 deleted = False
@@ -4983,10 +5123,10 @@ def pull_stream(
                     deleted = http.delete_path(colab_tmp, timeout=15.0)
                 if not deleted:
                     with contextlib.suppress(Exception):
-                        client.exec_code(
-                            session,
+                        _run_internal_exec(
+                            cfg, ctx, policy, client, session,
                             code=f"import os\ntry:\n    os.remove({colab_tmp!r})\nexcept OSError:\n    pass\n",
-                            timeout=15.0, wall_timeout=25.0,
+                            timeout=15.0, wall_timeout=25.0, client_factory=client_factory,
                         )
 
 
@@ -5432,11 +5572,34 @@ def exec_on_runtime(
     _verify_session_access(cfg, ctx, session_name, allow_coordinator_any_wf=(not ctx.is_worker))
     spec = read_json(ctx.job_dir / "spec.json", default=None) if ctx.job_dir else None
     policy = load_effective_policy(cfg, ctx, spec)
-    client = client_factory(cfg, policy) if client_factory else ColabClient(cfg, policy=policy)
-    with _runtime_op_lease(cfg, session_name, "exec"):
-        return client.exec_code(
-            session_name, code=code, file=file, timeout=timeout, wall_timeout=wall_timeout, env=env
+    if _worker_should_relay(ctx, cfg, policy, client_factory=client_factory):
+        from .colab_relay import submit_relay_exec
+
+        assert ctx.job_dir is not None
+        return submit_relay_exec(
+            ctx.job_dir,
+            session_name,
+            code=code,
+            file=file,
+            timeout=timeout,
+            wall_timeout=wall_timeout,
+            env=env,
         )
+    client = client_factory(cfg, policy) if client_factory else ColabClient(cfg, policy=policy)
+    from .colab_relay import runtime_op_serialize_lock
+
+    lock_cm = (
+        runtime_op_serialize_lock(cfg.state_dir, session_name, timeout=min(60.0, max(10.0, float(wall_timeout or 60.0))))
+        if not ctx.is_worker
+        else contextlib.nullcontext(True)
+    )
+    with lock_cm as got_lock:
+        if not got_lock:
+            raise ColabError(f"Runtime '{session_name}' busy or stopping; could not acquire execution lock.")
+        with _runtime_op_lease(cfg, session_name, "exec"):
+            return client.exec_code(
+                session_name, code=code, file=file, timeout=timeout, wall_timeout=wall_timeout, env=env
+            )
 
 
 def upload_to_runtime(

@@ -16,7 +16,7 @@
   python -m ztc_workfusion.cli workstreams [KEY] [--since-days N] [--max-bytes 4000] [--rebuild] [--json]
   python -m ztc_workfusion.cli origins   [--backfill] [--state-dir DIR]  # list/backfill submitting Claude session
   python -m ztc_workfusion.cli servers   [--all] [--json] [--state-dir DIR]  # list live MCP servers & version status
-  python -m ztc_workfusion.cli colab     new|exec|upload|download|stop|list|usage|push|pull|status|reap ...
+  python -m ztc_workfusion.cli colab     new|exec|upload|download|stop|list|usage|push|pull|fetch|cache|status|reap ...
 
 `wait` is meant to run as a background Bash task: Claude Code re-invokes the coordinator when it
 exits, so waiting for a Gemini job costs no coordinator turns at all.
@@ -56,6 +56,14 @@ from .colab import (
     stop_runtime,
     upload_to_runtime,
     usage_view,
+)
+from .colab_drive import (
+    DEFAULT_DRIVE_CHUNK_BYTES,
+    cache_list,
+    cache_put,
+    cache_rm,
+    cache_verify,
+    fetch_to_runtime,
 )
 from .config import WorkfusionConfig
 from .gpu_status import format_gpu_table
@@ -216,15 +224,56 @@ def main(argv: Optional[list[str]] = None) -> int:
     pc_usage.add_argument("--job-id", default=None)
     pc_usage.add_argument("--json", dest="as_json", action="store_true")
 
-    pc_push = c_sub.add_parser("push", help="stream server -> PC RAM -> Colab (zero PC disk, SHA-256 verified)")
+    pc_push = c_sub.add_parser("push", help="stream server -> Colab (auto Drive >32 MiB or direct; zero PC disk)")
     pc_push.add_argument("--host", required=True)
     pc_push.add_argument("--src", required=True)
     pc_push.add_argument("-s", "--session", required=True)
     pc_push.add_argument("--dst", required=True)
+    pc_push.add_argument("--via", choices=("auto", "drive", "direct"), default="auto",
+                         help="auto (Drive when >32 MiB), drive (ephemeral Drive cache), or direct (Jupyter PUT)")
     pc_push.add_argument("--chunk-mb", type=float, default=DEFAULT_STREAM_CHUNK_BYTES / 1_048_576.0)
     pc_push.add_argument("--timeout", type=float, default=600.0)
     pc_push.add_argument("--job-id", default=None)
     pc_push.add_argument("--json", dest="as_json", action="store_true")
+
+    pc_fetch = c_sub.add_parser("fetch", help="download a verified Google Drive cache entry into a Colab runtime")
+    pc_fetch.add_argument("-s", "--session", required=True)
+    pc_fetch_sel = pc_fetch.add_mutually_exclusive_group(required=True)
+    pc_fetch_sel.add_argument("--key", default=None, help="content manifest SHA-256 key (full or >=8-char prefix)")
+    pc_fetch_sel.add_argument("--name", default=None, help="human-readable cache alias set with `cache put --name`")
+    pc_fetch.add_argument("--dst", required=True, help="destination dir on Colab (/content/... or /tmp/...)")
+    pc_fetch.add_argument("--timeout", type=float, default=600.0)
+    pc_fetch.add_argument("--no-verify", action="store_true", help="skip post-extract manifest hash (tar SHA still checked)")
+    pc_fetch.add_argument("--job-id", default=None)
+    pc_fetch.add_argument("--json", dest="as_json", action="store_true")
+
+    pc_cache = c_sub.add_parser("cache", help="manage Google Drive data cache (ztc-wf-cache)")
+    cc_sub = pc_cache.add_subparsers(dest="cache_cmd", required=True)
+
+    pcc_put = cc_sub.add_parser("put", help="stream SSH server dir directly into Google Drive cache (zero PC disk)")
+    pcc_put.add_argument("--host", required=True)
+    pcc_put.add_argument("--src", required=True)
+    pcc_put.add_argument("--name", default=None, help="optional alias (must be unique per content key)")
+    pcc_put.add_argument("--chunk-mb", type=float, default=DEFAULT_DRIVE_CHUNK_BYTES / 1_048_576.0)
+    pcc_put.add_argument("--timeout", type=float, default=3600.0)
+    pcc_put.add_argument("--job-id", default=None)
+    pcc_put.add_argument("--json", dest="as_json", action="store_true")
+
+    pcc_list = cc_sub.add_parser("list", help="list Google Drive cache entries (and cap usage)")
+    pcc_list.add_argument("--sync", action="store_true", help="rebuild/sync local index from Drive appProperties")
+    pcc_list.add_argument("--include-ephemeral", action="store_true")
+    pcc_list.add_argument("--job-id", default=None)
+    pcc_list.add_argument("--json", dest="as_json", action="store_true")
+
+    pcc_rm = cc_sub.add_parser("rm", help="delete a ztc-workfusion Google Drive cache entry by key, prefix, or name")
+    pcc_rm.add_argument("target")
+    pcc_rm.add_argument("--job-id", default=None)
+    pcc_rm.add_argument("--json", dest="as_json", action="store_true")
+
+    pcc_verify = cc_sub.add_parser("verify", help="verify live Drive metadata, MD5, size, and local HMAC (0 bytes downloaded)")
+    pcc_verify.add_argument("target")
+    pcc_verify.add_argument("--job-id", default=None)
+    pcc_verify.add_argument("--json", dest="as_json", action="store_true")
 
     pc_pull = c_sub.add_parser("pull", help="stream Colab -> PC RAM -> server (zero PC disk, write_scope + SHA-256)")
     pc_pull.add_argument("-s", "--session", required=True)
@@ -248,6 +297,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     for p in (p_wait, p_supervise, p_status, p_list, p_cancel, p_resolve, p_audit, p_origins,
               p_flag_fp, p_flag_stats, p_gpu, p_digest, p_recover, p_notes, p_ws, p_servers,
               p_colab, pc_new, pc_exec, pc_up, pc_dl, pc_stop, pc_list, pc_usage, pc_push,
+              pc_fetch, pc_cache, pcc_put, pcc_list, pcc_rm, pcc_verify,
               pc_pull, pc_status, pc_reap):
         p.add_argument("--state-dir", dest="state_dir_sub", default=None)
     args = parser.parse_args(argv)
@@ -560,6 +610,7 @@ def _handle_colab_cli(args: argparse.Namespace, config: WorkfusionConfig, mgr: J
                     "returncode": ex.returncode,
                     "timed_out": ex.timed_out,
                     "interrupted": ex.interrupted,
+                    "truncated": ex.truncated,
                     "stdout": ex.stdout,
                     "stderr": ex.stderr,
                 })
@@ -615,10 +666,47 @@ def _handle_colab_cli(args: argparse.Namespace, config: WorkfusionConfig, mgr: J
             res = push_stream(
                 config, ctx,
                 host=args.host, src=args.src, session=args.session, dst=args.dst,
-                chunk_bytes=cbytes, timeout=float(args.timeout),
+                chunk_bytes=cbytes, timeout=float(args.timeout), via=str(args.via),
             )
             _print(res)
             return 0
+
+        if subcmd == "fetch":
+            res = fetch_to_runtime(
+                config, ctx,
+                session=args.session, key=args.key, name=args.name, dst=args.dst,
+                timeout=float(args.timeout), verify_manifest=not bool(args.no_verify),
+            )
+            _print(res)
+            return 0 if res.get("ok") else 1
+
+        if subcmd == "cache":
+            cc = args.cache_cmd
+            if cc == "put":
+                cbytes = int(max(0.25, float(args.chunk_mb)) * 1_048_576)
+                res = cache_put(
+                    config, ctx,
+                    host=args.host, src=args.src, name=args.name,
+                    chunk_bytes=cbytes, timeout=float(args.timeout),
+                )
+                _print(res)
+                return 0
+            if cc == "list":
+                res = cache_list(
+                    config, ctx,
+                    sync=bool(args.sync), include_ephemeral=bool(args.include_ephemeral),
+                )
+                _print(res)
+                return 0
+            if cc == "rm":
+                res = cache_rm(config, ctx, target=str(args.target))
+                _print(res)
+                return 0 if res.get("ok") else 1
+            if cc == "verify":
+                res = cache_verify(config, ctx, target=str(args.target))
+                _print(res)
+                return 0 if res.get("ok") else 1
+            return 1
 
         if subcmd == "pull":
             cbytes = int(max(0.25, float(args.chunk_mb)) * 1_048_576)

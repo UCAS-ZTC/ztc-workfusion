@@ -1123,6 +1123,7 @@ def _run_attempt(
     """
     job = KillOnCloseJob()  # agy and everything it spawns die with this attempt / runner
     state_lock = threading.Lock()
+    colab_relay: Optional[Any] = None
     pub_lock = threading.Lock()
     kill_lock = threading.Lock()
     stop: dict[str, Any] = {"kind": None, "reason": None, "nudge": None}
@@ -1154,13 +1155,26 @@ def _run_attempt(
             if isinstance(spec, dict) and spec.get("colab") is True:
                 rt_s = spec.get("runtime") if isinstance(spec.get("runtime"), dict) else {}
                 sd_str = str(rt_s.get("state_dir") or (Path(rt_s["sessions_file"]).parent if rt_s.get("sessions_file") else ""))
-                worker_strip = ("ZTC_WF_COLAB_",)
+                worker_strip = ("ZTC_WF_COLAB_", "ZTC_WF_DRIVE_CACHE_GB")
                 worker_extra_env = {
                     "ZTC_WF_JOB_ID": str(spec.get("job_id") or ""),
                     "ZTC_WF_JOB_DIR": str(files.dir),
                 }
                 if sd_str:
                     worker_extra_env["ZTC_WF_STATE_DIR"] = sd_str
+                try:
+                    from .colab_relay import ColabExecRelay
+
+                    colab_relay = ColabExecRelay(
+                        config_from_runner_rt(rt_s),
+                        str(spec.get("job_id") or ""),
+                        files.dir,
+                        spec,
+                    )
+                    colab_relay.start()
+                except Exception as exc:  # noqa: BLE001
+                    _append_runner_log(files, f"colab exec relay start failed: {exc}")
+                    colab_relay = None
             try:
                 proc = _spawn_agy(
                     cmd, str(workspace), stderr_fh,
@@ -1246,6 +1260,11 @@ def _run_attempt(
                         stop["reason"] = reason
                         should_kill = True
                 if should_kill:
+                    if colab_relay is not None and kind in ("cancelled", "cancel"):
+                        try:
+                            colab_relay.mark_cancelled()
+                        except Exception:  # noqa: BLE001
+                            pass
                     kill_all()
 
             def publish_sup_state(**extra: Any) -> None:
@@ -2107,6 +2126,11 @@ def _run_attempt(
             except subprocess.TimeoutExpired:
                 pass
         job.close()  # KILL_ON_JOB_CLOSE removes leftover pwsh/ssh children so stdout closes too
+        if colab_relay is not None:
+            try:
+                colab_relay.stop(timeout=10.0)
+            except Exception as exc:  # noqa: BLE001
+                _append_runner_log(files, f"colab exec relay stop error: {exc}")
         if reader_thread is not None:
             reader_thread.join(timeout=1.0)
         if proc is not None and proc.stdout is not None and (
