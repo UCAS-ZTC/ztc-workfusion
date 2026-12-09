@@ -96,7 +96,7 @@ ztc-workfusion 是一个本地 stdio MCP 服务器。Claude Code（协调人）�
 | 失败可销项与版本守卫 | 失败任务可用 `ztc-wf resolve` 销项，或由同一 `session_key` 后续成功轮次自动替代；记录 `agy_version` 并在版本偏离上次核对通过版本时告警 |
 | 写范围租约 | `wf_submit_task` 可声明 `write_scope`（本地路径或 `<host>:/abs/path`，支持目录前缀和 `*`/`?`/`**` 通配符）；提交时跨工作区检查活动任务重叠并默认拒绝（`allow_scope_overlap=true` 可覆盖）；结束时核对越界改动与写命令 |
 | 零 token GPU / 队列状态 | 后台轮询默认 SSH 主机的 `nvidia-smi` 与 `gq` 计数（`ZTC_WF_GPU_POLL_SEC`，默认 60 秒，跨进程文件锁 + 新鲜度检查确保每周期至多探测一次），原子写入 `<state_dir>/gpu_status.json`（含 `idle_since` 续传）；提供 `ztc-wf gpu` |
-| Google Colab 补充 GPU（可选，v1.1.0） | 封装官方 `google-colab-cli`（`ZTC_WF_COLAB_CLI`，默认从 PATH 解析 `colab`，Windows 排除 CWD 并拒绝 `.bat`/`.cmd` 等脚本垫片），通过 Python shim 禁用 `history/<name>.jsonl` 与 `colab.log` 落盘。仅当 `wf_submit_task(..., colab=True)`（默认 `False`）时向任务书注入规范；运行时统一命名 `wf-<任务短 id>-<n>`，登记到 `<job_dir>/colab_runtimes.json` 与全局 `<state_dir>/colab/runtimes.json`（加锁，另在 `sessions.json` 同目录维护跨 `state_dir` 的 `wf_claims.json` 防止多实例误杀）。支持单任务 `colab_budget_cu`（默认 20 CU）、全局 UTC 日预算 `ZTC_WF_COLAB_DAILY_CU`（默认 100）、并发上限 `ZTC_WF_COLAB_MAX_RUNTIMES`（默认 2）、白名单加速器 `ZTC_WF_COLAB_ALLOWED`（默认 `T4,L4,G4,A100,H100`）；终态/取消/崩溃自动回收、空闲超时回收（`ZTC_WF_COLAB_IDLE_MIN`，默认 20 分钟，`PARKED` 任务豁免空闲回收但仍受预算上限保护）、孤儿对账（仅回收 `wf-` 前缀且未被其他 `state_dir` 声明的会话，**绝不触碰**用户手工打开的非 `wf-` 或未追踪 `[?]` 运行时）；支持 `PARKED` 的 `colab` 只读轮询条件（含 3 态失败早醒与日志尾动态围栏）、零 PC 磁盘内存流式 `push`/`pull`（双端 SHA-256 校验、`pull` 强制校验 `write_scope`）与零 token `<state_dir>/colab_status.json` 轮询 |
+| Google Colab 补充 GPU（可选，v1.1.0 / v1.2.0） | 封装官方 `google-colab-cli`（`ZTC_WF_COLAB_CLI`，默认从 PATH 解析 `colab`，Windows 排除 CWD 并拒绝 `.bat`/`.cmd` 等脚本垫片），通过隔离 `python -I` shim 禁用 `history/<name>.jsonl` 与 `colab.log` 落盘。仅当 `wf_submit_task(..., colab=True)`（默认 `False`）时向任务书注入规范；运行时统一命名 `wf-<任务短 id>-<n>`，登记到 `<job_dir>/colab_runtimes.json` 与全局 `<state_dir>/colab/runtimes.json`（加锁，另在 `sessions.json` 同目录维护跨 `state_dir` 的 `wf_claims.json` 防止多实例误杀）。支持单任务 `colab_budget_cu`（默认 20 CU）、全局 UTC 日预算 `ZTC_WF_COLAB_DAILY_CU`（默认 100）、并发上限 `ZTC_WF_COLAB_MAX_RUNTIMES`（默认 2）、白名单加速器 `ZTC_WF_COLAB_ALLOWED`（默认 `T4,L4,G4,A100,H100`）；终态/取消/崩溃自动回收、空闲超时回收（`ZTC_WF_COLAB_IDLE_MIN`，默认 20 分钟，`PARKED` 任务豁免空闲回收但仍受预算上限保护）、孤儿对账（仅回收 `wf-` 前缀且未被其他 `state_dir` 声明的会话，**绝不触碰**用户手工打开的非 `wf-` 或未追踪 `[?]` 运行时）；支持 `PARKED` 的 `colab` 只读轮询条件（含 3 态失败早醒与日志尾动态围栏）、**v1.2.0 runner 侧文件型 exec 中继**（`<job_dir>/colab_relay/`，解决 `agy.exe` 本地代理拒绝 WebSocket 升级且绝不绕过代理）、**v1.2.0 Google Drive 数据缓存**（`cache put|list|rm|verify|gc`、`fetch`、`push --via auto|drive|direct`，窄作用域 `drive.file` token + 本地 HMAC-SHA256 `v2` 校验 + 零 PC 磁盘 SSH 直传）与零 token `<state_dir>/colab_status.json` 轮询 |
 | 核对标记分级与统计 | 每条核对标记带 `code` 与 `severity`（`blocking` / `info`，`flags` 阻塞项在前）；自动识别 `mv` / `git mv` / `rename` / `rsync --remove-source-files` / `tar --remove-files` / Python 移动或回执说明的归档/删除路径并降级为 `info`；`ztc-wf flag-fp` / `flag-stats` 追踪误报率 |
 | 紧凑摘要（Digest） | `wf_digest` / `ztc-wf digest` 列出本对话（或全部）尚未读过的已结束任务与当前活动任务，按对话在 `<state_dir>/digest_seen.json` 去重并按 `max_bytes` 公平截断 |
 | 结构化回执 | 用 JSON Schema 强制回执格式：改了哪些文件（带 md5）、启动了哪些作业、做了哪些检查、数字和出处、需要协调人决定的事项 |
@@ -352,7 +352,7 @@ python -m ztc_workfusion.cli notes      [--workspace DIR] [--accept ID... --to F
 python -m ztc_workfusion.cli workstreams [KEY] [--since-days 7] [--max-bytes 4000] [--rebuild] [--json]
 python -m ztc_workfusion.cli origins    [--backfill] [--state-dir DIR]     # 列出/回填各任务对应的 Claude 对话
 python -m ztc_workfusion.cli servers    [--all] [--json] [--state-dir DIR] # 列出存活 MCP 服务、版本、陈旧状态与重连提示
-python -m ztc_workfusion.cli colab      new|exec|upload|download|stop|list|usage|push|pull|status|reap ...  # 管理本任务名下 Colab 运行时与零 PC 磁盘流式传输
+python -m ztc_workfusion.cli colab      new|exec|upload|download|stop|list|usage|push|pull|fetch|cache|status|reap ...  # 管理本任务名下 Colab 运行时、exec 中继与 Drive 数据缓存
 ```
 `colab` 子命令常用形式（`--json` 放在子命令之后；退出码 `0` 成功 / `1` 运行时或网络错误 / `2` 策略、预算、归属或 `write_scope` 拒绝）：
 ```bash
@@ -360,14 +360,23 @@ ztc-wf colab new      --gpu T4 [--high-mem] [--job-id ID] [--json]
 ztc-wf colab exec     -s wf-<short>-1 (-c CODE | -f script.py) [--timeout 60] [--wall-timeout 120] [--env K=V] [--json]
 ztc-wf colab upload   -s wf-<short>-1 <local_file> /content/<dst> [--json]
 ztc-wf colab download -s wf-<short>-1 /content/<src> <local_file> [--max-mb 50] [--json]   # worker 模式下目标须在 job_dir 内
-ztc-wf colab push     --host gpu-box --src /path/on/server -s wf-<short>-1 --dst /content/in [--timeout 600] [--json]
+ztc-wf colab push     --host gpu-box --src /path/on/server -s wf-<short>-1 --dst /content/in [--via auto|drive|direct] [--timeout 600] [--json]
 ztc-wf colab pull     -s wf-<short>-1 --src /content/out --host gpu-box --dst /path/in/write_scope [--overwrite] [--timeout 600] [--json]
+ztc-wf colab cache put    --host gpu-box --src /path/on/server [--name my-ds] [--chunk-mb 16] [--timeout 3600] [--json]
+ztc-wf colab cache list   [--sync] [--include-ephemeral] [--json]
+ztc-wf colab cache verify <key|prefix|name> [--json]
+ztc-wf colab cache rm     <key|prefix|name> [--json]                                       # worker 仅可删本任务创建的条目
+ztc-wf colab cache gc     [--max-age-hours 24] [--json]                                    # 仅协调人：清理超时未完成与终态临时条目
+ztc-wf colab fetch    -s wf-<short>-1 (--key <sha256> | --name my-ds) --dst /content [--timeout 600] [--no-verify] [--json]
 ztc-wf colab stop     -s wf-<short>-1 [--job-id ID] [--json]
 ztc-wf colab list     [--all] [--no-live] [--job-id ID] [--json]
 ztc-wf colab usage    [--job-id ID] [--json]
 ztc-wf colab status   [--refresh] [--json]
 ztc-wf colab reap     [--job-id ID] [--json]
 ```
+> **v1.2.0 runner 侧文件型 exec 中继（`colab_relay.py`）**：因 `agy.exe` (`cli-1.5.26`) 在 worker 子进程中注入的临时本地代理拒绝 WebSocket 升级（`HTTP 403`），v1.2.0 在 `agy.exe` **外部**的 detached `runner.py` 中启动独立 `ColabExecRelay`（与 `ColabWatchdog` 线程隔离，绝不绕过或清空代理变量），通过 `<job_dir>/colab_relay/` 原子 claim-once 协议（`req-<uuid>.tmp` → `.json` → `.claimed` → `resp-<uuid>.tmp` → `.json`，按 UUID 去重、绝不自动重试）代执行 worker 的 `exec`、`fetch` 与 `cache` 请求。关键护栏：任务身份仅由 `job_dir` 与冻结的 `spec`/`policy` 确定（绝不重读 worker 可写的 `spec.json`）；Windows 句柄级校验拒绝符号链接、junction/重解析点与硬链接，并以 `_DirPin` 锁定目录防改名；请求 JSON 硬上限 **64 KiB**（大脚本先 `upload` 再执行短启动命令）；`--env` 仅注入远端 Python 代码前导，绝不透传本地子进程环境（仅使用白名单 env + `python -I` + 隔离工作目录）；`exec` 墙钟超时默认 **120 s**、硬上限 **300 s**（超时杀整棵进程树并尽力中断 Jupyter kernel，返回 `rc=124` 与 `"remote command may still be running"`）；双通道执行：每任务 `exec` 并发 **1**（FIFO）、跨 runner 全局上限 **3**（`relay_slot_{0,1,2}.lock`），长耗时 Drive 操作走独立 Drive 通道不阻塞 `exec`；单运行时 `exec` 与 `stop`/回收通过可重入 `rt_op_<session>.lock` 串行化；心跳每 3 s 刷新，worker 按单调递增 `seq` 判定 >15 s 失活并快速失败；重启恢复通过 `started-<uuid>` 区分已启动（返回 `"runner restarted; outcome unknown"`）与未启动请求；stdout/stderr 各做 **1 MiB** UTF-8 头尾截断并脱敏（含跨截断边界的 token 片段）；审计日志写在 worker `job_dir` 之外的 `<state_dir>/colab/relay/<job_id>/audit.jsonl`（不落原始代码与 token）。`colab ssh` 在 worker 内仍不支持。
+>
+> **v1.2.0 Google Drive 数据缓存（`colab_drive.py`，零 PC 磁盘）**：面向复用或 >32 MiB 数据集（可一次 `cache put`，多次 `fetch` 到不同运行时；`push --via auto` 在 >32 MiB 且已配置 `ZTC_WF_COLAB_QUOTA_PROJECT` 时自动走临时 Drive 缓存并在 `fetch` 后删除临时文件，若已命中同 key 永久缓存则直接复用且不删除）。`cache put` 通过 `ssh tar -cf -` 经 PC 内存单块前瞻直接写入 Drive v3 可续传上传（默认 16 MiB、非末块严格 256 KiB 对齐，支持 `308`/`Range` 部分确认、断流重试、状态查询返回 `200`/`201`、`404`/`410` 自动重传、`401` 自动续期、`PATCH` 遇 403/405 自动回退 `X-HTTP-Method-Override: PATCH`，且全部重定向包括 Python 3.11+ `308` 均由 `_NoRedirectHandler.redirect_request()` 禁用）；上传前后双次校验服务器目录清单 SHA-256（若源目录在传输期间变更则删除上传防止污染内容寻址缓存）；受 `ZTC_WF_DRIVE_CACHE_GB`（默认 `2000`，建议按账号空间调低如 `200`）硬上限保护（计入在途预留与回收站缓存文件，并尽力检查 `about.get` 剩余空间，**绝不静默淘汰**）。所有 Drive 请求使用由 `colab-cli` `refresh_token` 换取的**严格窄作用域** `https://www.googleapis.com/auth/drive.file` token（校验精确相等，绝不下发 `cloud-platform`，绝不调用 revoke 接口以免登出 `colab-cli`）并附带 `x-goog-user-project`。`fetch` 通过纯 HTTPS Jupyter Contents API `PUT` 将 token 写入 `0700` 目录下的 `0600` 文件（绝不出现在 `exec` 代码/历史/日志/状态文件中），拉起远端独立 `python3 -I` 后台进程在发起下载前**立即覆零并删除 token 文件**，单遍流式下载（支持 `Range` 断点续传）同时计算 SHA-256 并安全解压到暂存目录、校验 tar SHA-256 与目录清单后原子替换目标，宿主全程纯 HTTPS 轮询状态（清理 `finally` 先 `PUT {"t":""}` 再 `DELETE` 以防 Jupyter 回收站残留；超时/中止时尽力 `killpg` 远端进程）。工具只操作带 `appProperties.ztc_wf_cache == "1"` 的 `ztc-wf-cache` 文件，并用 `<state_dir>/colab/cache_hmac.key` 生成本地 HMAC-SHA256 `v2`（`ztc_wf_mac`，覆盖 `file_id`/`key`/`size`/`md5`/`tar_sha`/`base`/`name`/`job_id`/`ephemeral`）校验元数据与索引重建。**威胁模型说明**：因 worker 与 runner 在 Windows 上同属一个操作系统用户（且 `chmod 0600` 在 Windows 上非强 ACL），且 worker 在 Colab root VM 上可并发观测 `/content` 中的临时 `drive.file` token，HMAC 校验与 worker `cache rm` 归属隔离属于防误用、防提示注入与防远端元数据篡改的纵深护栏，而非针对恶意同用户进程的内核沙箱。
 > **零 PC 磁盘流式传输与安全边界（`push` / `pull`）**：`push` 通过 `ssh -o BatchMode=yes <host> tar -cf - ...` 直接经 PC **内存**（默认 4 MiB 分块，遇 HTTP 413 自动减半）以 Jupyter Contents API 分块 `PUT`（`chunk=1..N,-1`）写入 Colab `/tmp`（或自动回退 `/content`），在临时目录安全解压并原子替换目标后校验双端 tar 与目录清单 SHA-256（同时拒绝推送 `.ssh`、`.aws`、`.gnupg`、`/etc/shadow`、`.env*`、`*.pem`/`*.key` 等凭证路径）。`pull` 通过纯内存 64 KiB 流读取 Colab `/files/`（不可用时自动回退分片 `contents_split`）直写服务器临时暂存文件，校验 `write_scope`（含 `os.path.realpath` 规范化防父目录符号链接逃逸与通配符逐成员校验）、禁止在未传 `--overwrite` 时覆盖已有目标（覆盖时先将旧目标改名备份、校验清单通过后再删备份，失败自动回滚）。**说明**：数据从不写入 PC 普通文件或临时目录，但操作系统虚拟内存分页（pagefile）属于内核行为，无法由用户态 Python 保证禁用；同时因 Windows 上 worker 与 `colab.exe` 位于同一操作系统用户（`~/.local/bin` 下含 `uv.exe` 等工具不能从 PATH 移除），worker 限制依赖冻结 `policy.json`、剥离 `ZTC_WF_COLAB_*` 环境变量、Toolhelp32 进程祖先链（及存活 `ZTC_WF_JOB_DIR` 回退）绑定与非 `wf-` 运行时可见性告警，属于防误用/防越权护栏而非 OS 沙箱。
 安装后也可以用 `ztc-wf` 代替 `python -m ztc_workfusion.cli`。`servers` 读取 `<state_dir>/servers/<pid>.json` 与磁盘包版本（优先 `<state_dir>/../src/ztc_workfusion/__init__.py`，否则当前代码同级 `__init__.py`），默认仅列存活服务（`PID`、`VERSION`、`STARTED`、`STALE` `yes`/`no`、`CLAUDE SESSION`），对版本低于磁盘版本的存活服务给出 `reconnect /mcp in that conversation` 提示；`--all` 一并显示尚未清理的已退出文件，`--json` 输出结构化 JSON。`wait` 的退出码：`0` 表示任务已结束；`2` 表示没有这个任务；`3` 表示等待超时（任务仍在活动）；`4` 表示出现 `id > --seen-alert` 的未处理停滞告警（`event: "stall_alert"`，任务**仍在运行**，输出含 `alert` 诊断、`decide_with` 决策命令和带 `--seen-alert <id>` 的 `then_wait` 命令）；`5` 表示任务处于 `PARKED` 状态（**仅**在显式传入 `--return-on-park` 时返回，打印紧凑驻留摘要与 `unpark` / `cancel` / `then_wait` 命令；默认会继续等待，且在 `PARKED` 轮询期间自动暂停扣减 `--timeout-min` 预算，避免长驻留提前超时）。`recover` 扫描 `runner.lock` 已空闲的 `PARKED` 任务并重新拉起 runner 继续轮询（不会重跑已完成轮次；同一任务在 MCP 启动时也会自动执行，并带防抖与最多 5 次连续崩溃保护）。`supervise` 对终态任务（或排队中执行 `nudge`、`PARKED` 执行 `wait`/`nudge`、非 `PARKED` 执行 `unpark`）会拒绝并返回退出码 `2`。`resolve` 仅允许用于失败的终态任务（非 `SUCCESS` 终态，或 `SUCCESS` 但 `report.outcome` 为 `failed` / `blocked`），成功返回 0，否则输出原因并返回 2。`flag-fp` 对未知任务或未知 `code` 返回退出码 `2`；重复标记同一 `(job_id, code)` 会幂等更新备注。`flag-stats` 同时兼容没有 `flag_details` 的历史任务（按旧版文案规则推断 `code`）。`gpu` 在探测成功时返回 `0`、SSH/`nvidia-smi` 失败时返回 `1`（仍写入 `ok:false`）、未配置或越权主机返回 `2`。`digest` 在未检测到 Claude 对话时自动回退到 `_all` 并注明原因。`origins` 逐行打印 `<job_id> -> <session_id> | <title>`（无记录时显示 `(none)`，绝不输出对话正文）；加上 `--backfill` 会逐行流式扫描 `<config_dir>/projects/*/*.jsonl`，为缺少 `claude_session` 的历史任务补写来源（优先选 `job_id` 最早与单词 `QUEUED` 同行出现的对话记录，否则选最早提及该 `job_id` 的时间戳对应的对话记录）。
 
@@ -601,7 +610,8 @@ ztc-wf colab reap     [--job-id ID] [--json]
 | `ZTC_WF_COLAB_IDLE_MIN` | 20 | `RUNNING` 任务无活动且无运行中进程/在途传输租约时的空闲回收分钟数（`0` 关闭；`PARKED` 任务豁免空闲回收） |
 | `ZTC_WF_COLAB_POLL_SEC` | 120 | MCP 后台对账回收与刷新 `colab_status.json` 的间隔秒数（`0` 关闭；遇认证失效指数退避至 30 分钟） |
 | `ZTC_WF_COLAB_CLI_CONFIG` / `ZTC_WF_COLAB_AUTH` | `~/.config/colab-cli/sessions.json` / 自动 | 透传给 `colab --config` / `--auth` 的可选路径与认证模式 |
-| `ZTC_WF_COLAB_QUOTA_PROJECT` | 空 | 可选 Google 公共 API 配额项目 ID（如 `my-quota-project`，切勿提交真实值，建议写在 `local.env`）；`repr()` 隐藏、`wf_health_check` 仅暴露布尔值 `colab_quota_project_set`，用于 `colab_public_api_headers()`（`x-goog-user-project`）及诊断输出自动脱敏 |
+| `ZTC_WF_COLAB_QUOTA_PROJECT` | 空 | 可选 Google 公共 API 配额项目 ID（如 `my-quota-project`，切勿提交真实值，建议写在 `local.env`）；使用 Drive 数据缓存（`cache` / `fetch` / `push --via drive`）时必填（需启用 Drive API 并具备 `serviceusage.services.use`）；`repr()` 隐藏、`wf_health_check` 仅暴露布尔值 `colab_quota_project_set`，用于 `x-goog-user-project` 请求头及诊断输出自动脱敏 |
+| `ZTC_WF_DRIVE_CACHE_GB` | 2000 | Google Drive 数据缓存十进制 GB 上限（0–100000，默认 `2000`；建议按账号容量调低如 `200`）；计入在途预留与回收站缓存文件，超出直接拒绝 `cache put`（退出码 `2`，绝不静默淘汰） |
 | `ZTC_WF_VERIFY_REMOTE` | 1 | 核对时是否 ssh 到服务器（md5、队列、日志） |
 | `ZTC_WF_RULES_FILE` | 空（自动查找 `<workspace>/.workfusion/rules.json`） | 可选的研究护栏 JSON 文件路径（不入库；设 `off`/`none`/`-` 可关闭） |
 | `ZTC_WF_LOCAL_ENV` | `<repo>/local.env` | 本机配置文件路径（不入库；文件里的值只在环境变量未设置时生效；设 `off`/`none`/`-` 可关闭） |
@@ -669,7 +679,7 @@ ztc-wf colab reap     [--job-id ID] [--json]
 - agy 会截短事件流里很长的命令行，所以越权检查只能看到长命令的开头。它写好并运行过的脚本会读全文检查。
 - `read_only` 不是沙箱。
 - 目前只支持 Windows 宿主（Job 对象、PowerShell）。
-- **`agy.exe` (`cli-1.5.26`) 本地代理不转发 WebSocket**：实测 `agy.exe` 为 `run_command` 子进程注入的临时本地 HTTPS 代理会放行普通 HTTPS（`colab new` / `sessions` / `usage` / `stop`、Jupyter REST `POST /api/kernels`、分块 `PUT /api/contents/` 与 `GET /files/`），但会对 `wss://` WebSocket 升级返回 `HTTP 403 Forbidden: WebSocket upgrades are not allowed.`。因此 `google-colab-cli` 的 `colab exec` / `colab ssh` 在 `agy.exe` 外部（协调人 shell、detached `runner.py` 与 MCP `server.py` 后台轮询）可正常工作，但在 `agy.exe` 的子命令终端内会报 403（shim 会原样打印脱敏后的 `[wf-ws-error]` 诊断，绝不绕过代理）。
+- **`agy.exe` (`cli-1.5.26`) 本地代理不转发 WebSocket**：实测 `agy.exe` 为 `run_command` 子进程注入的临时本地 HTTPS 代理会对 `wss://` WebSocket 升级返回 `HTTP 403 Forbidden: WebSocket upgrades are not allowed.`。v1.2.0 已通过 `runner.py` 外部的 `ColabExecRelay`（`<job_dir>/colab_relay/`）自动解决 worker 内的 `ztc-wf colab exec` / `fetch` / `cache`（绝不绕过代理）；交互式 `colab ssh` 在 worker 内仍不支持，直接从 `v1.0.x`/`v1.1.x` 旧版 runner 派发的任务也不具备中继心跳。
 - 还没有实测过的场景：持续数小时的多轮训练工作流、在原地修改已有项目代码并同步到服务器、开发板上的任务。建议先用 `fuse_review="required"` 跑这类任务，并抽查结果。
 
 ## 目录结构
@@ -686,7 +696,9 @@ src/ztc_workfusion/
   workstreams.py   零 token 每工作流 `.md`/`.json` 摘要生成、独立锁原子更新、裁剪查看与全量 `--rebuild`
   scope.py         写范围租约解析、路径归一化、通配符/前缀重叠判定与包含校验
   gpu_status.py    零 token 远程 GPU / gq 探测、idle_since 续传与跨进程加锁轮询
-  colab.py         可选 Google Colab GPU 后端：CLI 封装与无日志 shim、纯 stdlib Jupyter HTTPS 客户端、租约/预算/跨实例声明、终态/空闲/孤儿回收、`colab_status.json` 轮询、零 PC 磁盘流式 `push`/`pull` 与 `PARKED` 只读探测
+  colab.py         可选 Google Colab GPU 后端：CLI 封装与 `python -I` 无日志 shim、纯 stdlib Jupyter HTTPS 客户端、租约/预算/跨实例声明、终态/空闲/孤儿回收、`colab_status.json` 轮询、零 PC 磁盘流式 `push`/`pull` 与 `PARKED` 只读探测
+  colab_relay.py   v1.2.0 runner 侧文件型 exec/Drive 中继（`<job_dir>/colab_relay/`）：原子 claim-once、双通道（FIFO `exec` + 独立 Drive 通道）、全局 3 槽锁、单运行时串行锁、树杀超时、心跳 `seq`、重启恢复、1 MiB 头尾截断脱敏与外部审计日志
+  colab_drive.py   v1.2.0 Google Drive 数据缓存（`ztc-wf-cache`）：窄作用域 `drive.file` token 换取、本地 HMAC-SHA256 `v2` 校验、零 PC 磁盘 SSH→Drive 可续传上传（`308`/`Range`、去重、容量上限与预留）及异步单遍 `fetch` / `push --via drive`
   digest.py        按对话去重的紧凑任务摘要与公平字节截断
   diagnostics.py   零 token 停滞诊断：Job 进程 CPU/IO 增量采样、agy_cli.log 尾部、ssh/scp 远程命令解析
   claude_origin.py 识别提交任务的 Claude Code 对话（父进程链 sessions/<pid>.json、大文件尾部流式读标题、历史回填）
