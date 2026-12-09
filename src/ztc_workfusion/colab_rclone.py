@@ -185,6 +185,7 @@ _PROXY_ENV_KEYS: tuple[str, ...] = (
     "https_proxy",
     "all_proxy",
 )
+_PROXY_ENV_KEYS_UPPER: frozenset[str] = frozenset(k.upper() for k in _PROXY_ENV_KEYS)
 
 
 def _proxy_points_to_loopback(raw_val: str) -> bool:
@@ -196,8 +197,21 @@ def _proxy_points_to_loopback(raw_val: str) -> bool:
     return host in _LOOPBACK_HOSTS or host.startswith("127.")
 
 
+def _ambient_ca_override_keys() -> list[str]:
+    return sorted(
+        k for k, v in os.environ.items()
+        if k.upper() in _CA_OVERRIDE_ENV_KEYS and str(v or "").strip()
+    )
+
+
 def _assert_rclone_safe_env(config: WorkfusionConfig, policy: Optional[Any] = None) -> None:
-    """Fail closed if real PC-side rclone would execute inside a worker shell or through a loopback MITM proxy."""
+    """Fail closed if real PC-side rclone would execute inside a worker shell or under agy's MITM proxy.
+
+    A plain loopback CONNECT proxy (e.g. a user's normal local system proxy without CA overrides) is
+    allowed: a MITM proxy can only decrypt rclone TLS if rclone trusts its CA, and `_build_rclone_env`
+    already strips all CA override variables. Refusing loopback proxy + ambient CA override catches
+    `agy`'s MITM signature while letting normal local proxies pass through.
+    """
     from .colab import ColabPolicyError
 
     has_test_prefix = bool(
@@ -210,12 +224,15 @@ def _assert_rclone_safe_env(config: WorkfusionConfig, policy: Optional[Any] = No
         raise ColabPolicyError(
             "Refused to run PC-side rclone directly inside an active worker shell (use the v1.4+ runner relay)."
         )
-    for k in _PROXY_ENV_KEYS:
-        v = os.environ.get(k, "")
-        if _proxy_points_to_loopback(v):
+    ca_keys = _ambient_ca_override_keys()
+    if not ca_keys:
+        return
+    for k, v in os.environ.items():
+        if k.upper() in _PROXY_ENV_KEYS_UPPER and _proxy_points_to_loopback(v):
             raise ColabPolicyError(
                 f"Refused to run credential-bearing rclone while {k} points to a loopback proxy "
-                "(run outside agy's proxy or route through a v1.4+ runner relay)."
+                f"together with CA override {ca_keys[0]} "
+                "(run outside agy's MITM proxy or route through a v1.4+ runner relay)."
             )
 
 

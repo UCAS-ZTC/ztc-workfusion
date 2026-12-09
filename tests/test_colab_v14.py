@@ -1367,22 +1367,79 @@ def test_v14_colab_worker_brief_sections(tmp_path: Path) -> None:
 
 def test_v14_opus_code_review_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Regression suite covering Opus 5.5 code review findings #2-#23."""
-    # Finding #2: CA override env vars dropped; real PC-side rclone refuses loopback proxy!
+    # Finding #2 + loopback CONNECT proxy fix:
+    # - CA override env vars & ambient RCLONE_* are always dropped by `_build_rclone_env`.
+    # - Loopback proxy WITHOUT CA override (user's normal local proxy) is ALLOWED and proxy env passes through.
+    # - Loopback proxy + CA override (agy MITM signature) is REFUSED.
+    # - Active worker shell is ALWAYS REFUSED (even without proxy or CA override).
+    for k in list(os.environ.keys()):
+        if k.upper() in ("SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
+                         "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "ZTC_WF_JOB_DIR"):
+            monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:7890")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7890")
+    monkeypatch.setenv("NO_PROXY", "localhost,127.0.0.1,::1")
+    monkeypatch.setenv("RCLONE_DRIVE_TOKEN", "should_be_stripped")
+    cfg, fstate, rstate, droot = _make_v14_cfg(tmp_path)
+    cfg_real = WorkfusionConfig(**{**cfg.__dict__, "rclone_cli": "rclone", "rclone_command_prefix": None})
+
+    # (a) Plain loopback CONNECT proxy without CA override -> allowed and proxy env passed to rclone!
+    colab_rclone._assert_rclone_safe_env(cfg_real)
+    captured_env: dict[str, str] = {}
+    orig_run_sub = colab._run_subprocess
+
+    def _capture_sub(argv: list[str], *, env: Optional[dict[str, str]] = None, **kw: Any) -> tuple[int, bytes, bytes, bool, bool]:
+        captured_env.clear()
+        if env:
+            captured_env.update(env)
+        return 0, b"rclone v1.73.5\n", b"", False, False
+
+    monkeypatch.setattr(colab, "_run_subprocess", _capture_sub)
+    try:
+        rc_code, rc_out, _ = colab_rclone._run_rclone(["version"], config=cfg_real)
+    finally:
+        monkeypatch.setattr(colab, "_run_subprocess", orig_run_sub)
+    assert rc_code == 0 and "1.73.5" in rc_out
+    assert captured_env.get("HTTP_PROXY") == "http://127.0.0.1:7890"
+    assert captured_env.get("HTTPS_PROXY") == "http://127.0.0.1:7890"
+    assert captured_env.get("NO_PROXY") == "localhost,127.0.0.1,::1"
+    assert "RCLONE_DRIVE_TOKEN" not in captured_env
+
+    # (b) Loopback proxy + CA override (SSL_CERT_FILE / CURL_CA_BUNDLE / etc.) -> refused, and CA vars dropped from env!
     monkeypatch.setenv("SSL_CERT_FILE", "/tmp/fake-mitm.pem")
     monkeypatch.setenv("SSL_CERT_DIR", "/tmp/fake-certs")
     monkeypatch.setenv("REQUESTS_CA_BUNDLE", "/tmp/fake-req.pem")
     monkeypatch.setenv("CURL_CA_BUNDLE", "/tmp/fake-curl.pem")
-    monkeypatch.setenv("RCLONE_DRIVE_TOKEN", "should_be_stripped")
-    cfg, fstate, rstate, droot = _make_v14_cfg(tmp_path)
     rc_env = colab_rclone._build_rclone_env(cfg)
     for k in ("SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "RCLONE_DRIVE_TOKEN"):
         assert k not in rc_env
-    # Real rclone (without rclone_command_prefix) MUST fail closed on loopback HTTPS_PROXY!
-    cfg_real = WorkfusionConfig(**{**cfg.__dict__, "rclone_cli": "rclone", "rclone_command_prefix": None})
-    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:54321")
+    assert rc_env.get("HTTPS_PROXY") == "http://127.0.0.1:7890"
+    assert rc_env.get("NO_PROXY") == "localhost,127.0.0.1,::1"
+    with pytest.raises(colab.ColabPolicyError, match="loopback proxy.*CA override"):
+        colab_rclone._assert_rclone_safe_env(cfg_real)
+    for k in ("SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", "/tmp/fake-req.pem")
     with pytest.raises(colab.ColabPolicyError, match="loopback proxy"):
         colab_rclone._assert_rclone_safe_env(cfg_real)
+    monkeypatch.delenv("REQUESTS_CA_BUNDLE", raising=False)
+    monkeypatch.delenv("HTTP_PROXY", raising=False)
     monkeypatch.delenv("HTTPS_PROXY", raising=False)
+    monkeypatch.delenv("NO_PROXY", raising=False)
+
+    # (c) Active worker shell -> always refused even with NO proxy and NO CA override!
+    from ztc_workfusion.fsutil import FileLock as _FL
+    wk_jid = "wf_20261209_161500_wkgd1"
+    wk_jf, _ = _register_job(cfg, wk_jid)
+    wk_lock = _FL(wk_jf.runner_lock)
+    assert wk_lock.acquire(timeout=2.0)
+    try:
+        monkeypatch.setenv("ZTC_WF_JOB_DIR", str(wk_jf.dir))
+        with pytest.raises(colab.ColabPolicyError, match="active worker shell"):
+            colab_rclone._assert_rclone_safe_env(cfg_real)
+    finally:
+        monkeypatch.delenv("ZTC_WF_JOB_DIR", raising=False)
+        wk_lock.release()
 
     # Finding #3: drive-pull early receiver exit (large multi-MB tar + insufficient_disk) returns fast without hang!
     srv_root = tmp_path / "ssh_srv_reg"
