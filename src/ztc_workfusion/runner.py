@@ -34,14 +34,15 @@ from .agy_runner import (StreamTracker, build_agy_command, build_clean_worker_en
                          build_stall_resume_prompt, classify_failure, extract_report,
                          probe_agy_version)
 from .colab import (ColabWatchdog, config_from_runner_rt, fetch_colab_wake_snapshots,
-                    job_cu_spent, job_has_active_runtimes, owned_sessions_for_job,
-                    probe_colab_session_conditions, reap_job_runtimes,
+                    job_colab_runtimes_summary, job_cu_spent, job_has_active_runtimes,
+                    owned_sessions_for_job, probe_colab_session_conditions, reap_job_runtimes,
                     remaining_budget_hours_for_job)
 from .config import (AGY_DEFAULT_MCP_TIMEOUT_S, ALLOWED_MODELS, BACKSTOP_CPU_THRESHOLD_S,
-                     BACKSTOP_CPU_WINDOW_S, BACKSTOP_MAX_NUDGES, DEFAULT_AGY_MCP_CONFIG,
-                     DEFAULT_QUOTA_MAX_HOURS, DEFAULT_QUOTA_POLL_SEC, DEFAULT_QUOTA_RESUME_GAP_SEC,
-                     DEFAULT_STALL_SECONDS, DEFAULT_UNATTENDED_SECONDS, MAX_CONCURRENT_CAP,
-                     MAX_QUOTA_MAX_HOURS, MAX_STALL_MINUTES, MCP_STALL_GRACE_S, allowed_slot_indices,
+                     BACKSTOP_CPU_WINDOW_S, BACKSTOP_MAX_NUDGES, COLAB_WORKER_STRIP_PREFIXES,
+                     DEFAULT_AGY_MCP_CONFIG, DEFAULT_QUOTA_MAX_HOURS, DEFAULT_QUOTA_POLL_SEC,
+                     DEFAULT_QUOTA_RESUME_GAP_SEC, DEFAULT_STALL_SECONDS,
+                     DEFAULT_UNATTENDED_SECONDS, MAX_CONCURRENT_CAP, MAX_QUOTA_MAX_HOURS,
+                     MAX_STALL_MINUTES, MCP_STALL_GRACE_S, allowed_slot_indices,
                      effective_reserved_slots, effective_unattended_seconds,
                      mcp_timeout_from_servers, normalize_priority_safe, read_mcp_servers)
 from .diagnostics import ProcessActivityTracker, collect_diagnostics
@@ -1349,7 +1350,7 @@ def _run_attempt(
             if isinstance(spec, dict) and spec.get("colab") is True:
                 rt_s = spec.get("runtime") if isinstance(spec.get("runtime"), dict) else {}
                 sd_str = str(rt_s.get("state_dir") or (Path(rt_s["sessions_file"]).parent if rt_s.get("sessions_file") else ""))
-                worker_strip = ("ZTC_WF_COLAB_", "ZTC_WF_DRIVE_CACHE_GB")
+                worker_strip = COLAB_WORKER_STRIP_PREFIXES
                 worker_extra_env = {
                     "ZTC_WF_JOB_ID": str(spec.get("job_id") or ""),
                     "ZTC_WF_JOB_DIR": str(files.dir),
@@ -5143,6 +5144,15 @@ def write_full_result(files: JobFiles, spec: dict[str, Any], status: dict[str, A
         payload["colab"] = True
         if spec.get("colab_budget_cu") is not None:
             payload["colab_budget_cu"] = spec["colab_budget_cu"]
+        rt_spec = spec.get("runtime") if isinstance(spec.get("runtime"), dict) else {}
+        sd_raw = rt_spec.get("state_dir") or (
+            str(Path(rt_spec["sessions_file"]).parent) if rt_spec.get("sessions_file") else None
+        )
+        jid_cur = str(spec.get("job_id") or status.get("job_id") or "")
+        if sd_raw and jid_cur:
+            rts = job_colab_runtimes_summary(Path(sd_raw), jid_cur)
+            if rts:
+                payload["colab_runtimes"] = rts
     if status.get("colab_cu_spent") is not None:
         payload["colab_cu_spent"] = status["colab_cu_spent"]
     sv = spec.get("server_version") or status.get("server_version")

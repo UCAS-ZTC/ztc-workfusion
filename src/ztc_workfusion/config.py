@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import shutil
 import sys
 from dataclasses import dataclass, field
@@ -118,6 +119,18 @@ DEFAULT_COLAB_POLL_SEC: int = 120
 MAX_COLAB_POLL_SEC: int = 86400
 DEFAULT_DRIVE_CACHE_GB: float = 2000.0
 MAX_DRIVE_CACHE_GB: float = 100000.0
+DEFAULT_DATA_DRIVE_REMOTE: str = "wfdrive"
+DATA_DRIVE_REMOTE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+DEFAULT_PUSH_MAX_GB: float = 0.0  # 0 = unlimited
+MAX_PUSH_MAX_GB: float = 100000.0
+COLAB_WORKER_STRIP_PREFIXES: tuple[str, ...] = (
+    "ZTC_WF_COLAB_",
+    "ZTC_WF_DRIVE_",
+    "ZTC_WF_DATA_DRIVE_",
+    "ZTC_WF_RCLONE",
+    "ZTC_WF_PUSH_MAX_GB",
+    "RCLONE_",
+)
 VALID_COLAB_AUTH: tuple[str, ...] = ("oauth2", "adc")
 _DISALLOWED_WIN_SHIM_EXTS: frozenset[str] = frozenset({".bat", ".cmd", ".com", ".vbs", ".js", ".ps1"})
 
@@ -371,6 +384,117 @@ def resolve_default_colab_cli(raw: Optional[str] = None) -> Optional[str]:
     return None
 
 
+def resolve_default_rclone(raw: Optional[str] = None) -> Optional[str]:
+    """Resolve `rclone` executable to an absolute path, excluding CWD on Windows and rejecting script shims.
+
+    Checks `ZTC_WF_RCLONE` (or `raw`), then `PATH` (skipping `.`/CWD on Windows), then Windows
+    WinGet Links (`%LOCALAPPDATA%/Microsoft/WinGet/Links/rclone.exe`). Returns `None` if disabled/missing.
+    """
+    spec = (raw if raw is not None else os.environ.get("ZTC_WF_RCLONE", "")).strip()
+    if spec.lower() in {"off", "none", "-"}:
+        return None
+    if spec:
+        has_sep = ("/" in spec) or ("\\" in spec) or (os.name == "nt" and len(spec) >= 2 and spec[1] == ":")
+        if has_sep:
+            cand = Path(spec).expanduser()
+            if os.name == "nt" and cand.suffix.lower() in _DISALLOWED_WIN_SHIM_EXTS:
+                return None
+            try:
+                if cand.is_file():
+                    return str(cand.resolve())
+            except OSError:
+                return None
+            return None
+        name = spec
+    else:
+        name = "rclone"
+
+    if os.name == "nt" and Path(name).suffix.lower() in _DISALLOWED_WIN_SHIM_EXTS:
+        return None
+
+    path_env = os.environ.get("PATH", "")
+    try:
+        cwd_norm = os.path.normcase(os.path.normpath(os.getcwd()))
+    except OSError:
+        cwd_norm = ""
+
+    suffixes = ("",) if (os.name != "nt" or Path(name).suffix) else (".exe",)
+    if path_env:
+        for entry in path_env.split(os.pathsep):
+            d = entry.strip().strip('"')
+            if not d or d == ".":
+                continue
+            if os.name == "nt":
+                try:
+                    d_norm = os.path.normcase(os.path.normpath(os.path.abspath(d)))
+                except OSError:
+                    continue
+                if cwd_norm and d_norm == cwd_norm:
+                    continue
+            for ext in suffixes:
+                cand = Path(d) / f"{name}{ext}"
+                if os.name == "nt" and cand.suffix.lower() in _DISALLOWED_WIN_SHIM_EXTS:
+                    continue
+                try:
+                    if cand.is_file() and (os.name == "nt" or os.access(cand, os.X_OK)):
+                        return str(cand.resolve())
+                except OSError:
+                    continue
+
+    # Windows fallback: standard WinGet Links directory when PATH was not refreshed.
+    if os.name == "nt" and not spec:
+        local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        winget_cand = Path(local_app) / "Microsoft" / "WinGet" / "Links" / "rclone.exe"
+        try:
+            if winget_cand.is_file():
+                return str(winget_cand.resolve())
+        except OSError:
+            pass
+    return None
+
+
+def normalize_data_drive_remote(raw: Optional[str], *, default: Optional[str] = DEFAULT_DATA_DRIVE_REMOTE) -> Optional[str]:
+    """Validate and normalize an rclone remote name (or `None` when disabled via off/none/-)."""
+    if raw is None:
+        return default
+    s = str(raw).strip().rstrip(":")
+    if not s:
+        return default
+    if s.lower() in {"off", "none", "-"}:
+        return None
+    if not DATA_DRIVE_REMOTE_RE.match(s):
+        raise ValueError(
+            f"Invalid ZTC_WF_DATA_DRIVE_REMOTE {raw!r}: must match {DATA_DRIVE_REMOTE_RE.pattern}."
+        )
+    return s
+
+
+def _data_drive_remote_from_env() -> Optional[str]:
+    raw = os.environ.get("ZTC_WF_DATA_DRIVE_REMOTE")
+    if raw is None or not raw.strip():
+        return DEFAULT_DATA_DRIVE_REMOTE
+    s = raw.strip().rstrip(":")
+    if s.lower() in {"off", "none", "-"}:
+        return None
+    return s if DATA_DRIVE_REMOTE_RE.match(s) else None
+
+
+def normalize_drive_deny_globs(items: tuple[str, ...] | list[str] | str | None) -> tuple[str, ...]:
+    """Normalize comma-separated or sequence Drive/server upload deny globs."""
+    if items is None:
+        return ()
+    if isinstance(items, str):
+        raw_list = items.split(",")
+    else:
+        raw_list = list(items)
+    out: list[str] = []
+    for raw in raw_list:
+        s = str(raw or "").strip()
+        if s and s not in out:
+            out.append(s)
+    return tuple(out)
+
+
 def _colab_auth_from_env() -> Optional[str]:
     raw = os.environ.get("ZTC_WF_COLAB_AUTH", "").strip().lower()
     if not raw or raw in {"off", "none", "-"}:
@@ -473,6 +597,13 @@ class WorkfusionConfig:
     quota_poll_seconds: float = float(DEFAULT_QUOTA_POLL_SEC)
     quota_max_hours: float = DEFAULT_QUOTA_MAX_HOURS
     quota_resume_gap_seconds: float = DEFAULT_QUOTA_RESUME_GAP_SEC
+    # Dedicated data Drive via rclone (v1.4.0+; ZTC_WF_DATA_DRIVE_REMOTE, ZTC_WF_RCLONE, ZTC_WF_RCLONE_CONFIG).
+    data_drive_remote: Optional[str] = DEFAULT_DATA_DRIVE_REMOTE
+    rclone_cli: Optional[str] = field(default_factory=resolve_default_rclone)
+    rclone_command_prefix: Optional[tuple[str, ...]] = None
+    rclone_config: Optional[Path] = None
+    drive_deny_globs: tuple[str, ...] = ()
+    push_max_gb: float = DEFAULT_PUSH_MAX_GB
     # Test-only Drive endpoint overrides (dataclass-only, never read from env).
     drive_api_base: Optional[str] = None
     drive_upload_base: Optional[str] = None
@@ -552,6 +683,15 @@ class WorkfusionConfig:
                 f"quota_resume_gap_seconds must be a finite non-negative number, got {self.quota_resume_gap_seconds!r}."
             )
         object.__setattr__(self, "quota_resume_gap_seconds", min(qg, MAX_QUOTA_RESUME_GAP_SEC))
+        if self.data_drive_remote is not None:
+            object.__setattr__(
+                self, "data_drive_remote", normalize_data_drive_remote(self.data_drive_remote, default=None)
+            )
+        object.__setattr__(self, "drive_deny_globs", normalize_drive_deny_globs(self.drive_deny_globs))
+        pm = float(self.push_max_gb)
+        if not math.isfinite(pm) or pm < 0.0:
+            raise ValueError(f"push_max_gb must be a finite non-negative number, got {self.push_max_gb!r}.")
+        object.__setattr__(self, "push_max_gb", min(pm, MAX_PUSH_MAX_GB))
 
     # ---- derived paths -------------------------------------------------
     @property
@@ -661,6 +801,28 @@ class WorkfusionConfig:
     @property
     def colab_relay_work_dir(self) -> Path:
         return self.colab_dir / "relay_work"
+
+    @property
+    def colab_rclone_sha256_cache_file(self) -> Path:
+        return self.colab_dir / "rclone_sha256_cache.json"
+
+    def rclone_argv(self) -> Optional[list[str]]:
+        """Base argv prefix for invoking `rclone` (None if unresolved or disallowed; never bare name)."""
+        if self.rclone_command_prefix:
+            return list(self.rclone_command_prefix)
+        if not self.rclone_cli:
+            return None
+        p = Path(self.rclone_cli)
+        if os.name == "nt" and p.suffix.lower() in _DISALLOWED_WIN_SHIM_EXTS:
+            return None
+        if not p.is_absolute():
+            resolved = resolve_default_rclone(self.rclone_cli)
+            if not resolved:
+                return None
+            p = Path(resolved)
+        if p.suffix.lower() == ".py":
+            return [self.python_exe, str(p)]
+        return [str(p)]
 
     def colab_argv(self) -> Optional[list[str]]:
         """Base argv prefix for invoking the Colab CLI (None if unresolved or disallowed)."""
@@ -791,4 +953,9 @@ class WorkfusionConfig:
             quota_resume_gap_seconds=_env_float(
                 "ZTC_WF_QUOTA_RESUME_GAP_SEC", DEFAULT_QUOTA_RESUME_GAP_SEC, 1.0, MAX_QUOTA_RESUME_GAP_SEC,
             ),
+            data_drive_remote=_data_drive_remote_from_env(),
+            rclone_cli=resolve_default_rclone(),
+            rclone_config=_optional_path_from_env("ZTC_WF_RCLONE_CONFIG"),
+            drive_deny_globs=normalize_drive_deny_globs(os.environ.get("ZTC_WF_DRIVE_DENY_GLOBS", "")),
+            push_max_gb=_env_float("ZTC_WF_PUSH_MAX_GB", DEFAULT_PUSH_MAX_GB, 0.0, MAX_PUSH_MAX_GB),
         )

@@ -85,6 +85,7 @@ APP_PROP_EPHEMERAL = "ztc_wf_ephemeral"
 APP_PROP_JOB = "ztc_wf_job"
 APP_PROP_SRC_FILES = "ztc_wf_files"
 APP_PROP_SRC_BYTES = "ztc_wf_src_bytes"
+APP_PROP_DEREF = "ztc_wf_deref"
 APP_PROP_MAC = "ztc_wf_mac"
 
 CACHE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -441,13 +442,15 @@ def compute_entry_mac(
     name: str = "",
     job_id: str = "",
     ephemeral: bool = False,
+    dereference: bool = True,
 ) -> str:
-    """Compute local HMAC-SHA256 (`v2|`) over identity, integrity, alias, owner, and ephemeral flags."""
+    """Compute local HMAC-SHA256 (`v2|`) over identity, integrity, alias, owner, and flags."""
     eph_flag = "1" if ephemeral else "0"
+    suffix = "" if dereference else "|noderef"
     msg = (
         f"v2|{file_id}|{manifest_key.lower()}|{int(size)}|"
         f"{md5_hex.lower()}|{tar_sha256.lower()}|{base_name}|"
-        f"{name or ''}|{job_id or ''}|{eph_flag}"
+        f"{name or ''}|{job_id or ''}|{eph_flag}{suffix}"
     ).encode("utf-8")
     return hmac.new(hmac_key, msg, hashlib.sha256).hexdigest()
 
@@ -478,6 +481,10 @@ def verify_entry_mac(hmac_key: bytes, meta: dict[str, Any]) -> tuple[bool, list[
     base_name = str(props.get(APP_PROP_BASE) or "")
     if not base_name or "/" in base_name or "\\" in base_name or base_name in (".", ".."):
         reasons.append("invalid_base_name")
+    deref_raw = props.get(APP_PROP_DEREF)
+    if deref_raw not in (None, "1", "0"):
+        reasons.append("invalid_deref_flag")
+    deref_flag = (deref_raw != "0")
     try:
         sz = int(meta.get("size"))  # type: ignore[arg-type]
     except (TypeError, ValueError):
@@ -505,6 +512,7 @@ def verify_entry_mac(hmac_key: bytes, meta: dict[str, Any]) -> tuple[bool, list[
             name=str(props.get(APP_PROP_NAME) or ""),
             job_id=str(props.get(APP_PROP_JOB) or ""),
             ephemeral=(props.get(APP_PROP_EPHEMERAL) == "1"),
+            dereference=deref_flag,
         )
         if not hmac.compare_digest(stored_mac, expected):
             reasons.append("mac_mismatch")
@@ -1286,29 +1294,26 @@ def _compute_server_manifest(
     *,
     ssh_builder: Callable[[str, str], list[str]],
     timeout: float,
+    dereference: bool = True,
+    deny_globs: tuple[str, ...] = (),
+    max_bytes: int = 0,
 ) -> tuple[str, int, int, str]:
-    """Run `_MANIFEST_PY` over SSH. Returns `(manifest_key, files, total_bytes, real_root)`."""
+    """Run server manifest + symlink/credential/glob validator over SSH."""
     from .colab import (
-        _MANIFEST_PY,
-        ColabError,
-        ColabPolicyError,
+        _build_server_manifest_script,
         _parse_kv_lines,
+        _raise_manifest_error,
         _remote_python_exec,
-        sanitize_diagnostic,
     )
 
+    script = _build_server_manifest_script(
+        dereference=bool(dereference), deny_globs=deny_globs, check_credentials=True, max_bytes=max_bytes
+    )
     rc_m, out_m, err_m = _remote_python_exec(
-        host, _MANIFEST_PY, [clean_src], ssh_builder=ssh_builder, timeout=max(60.0, timeout)
+        host, script, [clean_src], ssh_builder=ssh_builder, timeout=max(60.0, timeout)
     )
     kv = _parse_kv_lines(out_m)
-    err_tag = kv.get("WF_ERR")
-    if err_tag in ("symlink_refused", "special_file_refused", "unsupported_type", "bad_symlink"):
-        raise ColabPolicyError(
-            f"Refused source on {host}:{clean_src}: {err_tag} (symlinks and special files are not allowed in cache)."
-        )
-    if rc_m != 0 or "WF_MANIFEST" not in kv:
-        why = err_tag or sanitize_diagnostic(err_m or out_m, limit=200)
-        raise ColabError(f"Failed to compute source manifest on {host}:{clean_src}: {why}")
+    _raise_manifest_error(host, clean_src, kv, rc_m, err_m, out_m)
     return (
         kv["WF_MANIFEST"].lower(),
         int(kv.get("WF_FILES") or 0),
@@ -1345,13 +1350,14 @@ def _stream_ssh_tar_to_drive(
     metadata: dict[str, Any],
     chunk_bytes: int,
     deadline: float,
+    stdin_bytes: Optional[bytes] = None,
     abort_cb: Optional[Callable[[], bool]] = None,
 ) -> tuple[dict[str, Any], int, str, str, int, int]:
     """Stream `ssh tar` stdout directly into a Drive resumable upload with ZERO PC disk writes.
 
     Returns `(file_meta, tar_bytes, tar_sha256, tar_md5, chunks_sent, restarts)`.
     """
-    from .colab import ColabError, _read_exact_chunk, sanitize_diagnostic
+    from .colab import ColabError, _read_exact_chunk, _write_stdin_bytes, sanitize_diagnostic
     from .colab_relay import _HeadTailByteBuffer
 
     last_err = "resumable upload failed"
@@ -1366,6 +1372,7 @@ def _stream_ssh_tar_to_drive(
         job = KillOnCloseJob()
         err_buf = _HeadTailByteBuffer(half_bytes=16_384)
         t_err: Optional[threading.Thread] = None
+        t_in: Optional[threading.Thread] = None
         uploaded_file_id: Optional[str] = None
         need_restart = False
 
@@ -1376,7 +1383,7 @@ def _stream_ssh_tar_to_drive(
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
             proc = subprocess.Popen(
                 ssh_argv,
-                stdin=subprocess.DEVNULL,
+                stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 bufsize=0,
@@ -1385,6 +1392,11 @@ def _stream_ssh_tar_to_drive(
             with contextlib.suppress(OSError):
                 job.assign(proc.pid)
             assert proc.stdout is not None and proc.stderr is not None
+            if stdin_bytes is not None and proc.stdin is not None:
+                t_in = threading.Thread(
+                    target=_write_stdin_bytes, args=(proc.stdin, stdin_bytes), daemon=True
+                )
+                t_in.start()
 
             def _drain_err(stream: Any, target: _HeadTailByteBuffer) -> None:
                 while True:
@@ -1624,6 +1636,8 @@ def _stream_ssh_tar_to_drive(
             raise
         finally:
             _kill_proc_quiet(proc, job)
+            if t_in is not None and t_in.is_alive():
+                t_in.join(timeout=1.5)
             if t_err is not None and t_err.is_alive():
                 t_err.join(timeout=2.0)
 
@@ -1646,6 +1660,7 @@ def cache_put(
     name: Optional[str] = None,
     chunk_bytes: int = DEFAULT_DRIVE_CHUNK_BYTES,
     ephemeral: bool = False,
+    dereference: bool = True,
     timeout: float = 3600.0,
     token_provider: Optional[TokenProvider] = None,
     ssh_builder: Optional[Callable[[str, str], list[str]]] = None,
@@ -1654,18 +1669,23 @@ def cache_put(
     _spec_override: Optional[dict[str, Any]] = None,
     _policy_override: Optional[Any] = None,
 ) -> dict[str, Any]:
-    """Stream `<host>:<src>` over SSH directly into Google Drive cache (`ztc-wf-cache`).
+    """Stream `<host>:<src>` over SSH directly into the Colab login account's Google Drive cache (`ztc-wf-cache`).
 
     Content-addressed by the deterministic SHA-256 of `(relpath, size, sha256)`. Zero PC disk writes.
+    Dereferences valid symlinks by default (`dereference=True`, failing clearly on dangling links/cycles);
+    pass `dereference=False` (`--no-dereference`) to preserve safe relative intra-tree symlinks.
     Deduplicates identical keys automatically; refuses uploads exceeding `ZTC_WF_DRIVE_CACHE_GB`.
     """
     from .colab import (
         ColabError,
         ColabPolicyError,
+        _build_server_tar_stream_cmd,
+        _build_server_tar_stream_script,
+        _check_push_max_bytes,
         _ordered_lock,
-        _q_remote,
         _split_remote_parent_base,
         _validate_ssh_host_for_transfer,
+        check_drive_deny_globs,
         check_push_path_allowed,
         default_ssh_cmd,
         load_effective_policy,
@@ -1681,6 +1701,7 @@ def cache_put(
             name=name,
             chunk_bytes=int(chunk_bytes),
             ephemeral=bool(ephemeral),
+            dereference=bool(dereference),
             timeout=float(timeout),
         )
 
@@ -1694,7 +1715,10 @@ def cache_put(
     canon_host = _validate_ssh_host_for_transfer(host, policy, spec)
     clean_src = validate_server_path(src, label="src")
     check_push_path_allowed(clean_src)
+    check_drive_deny_globs(clean_src, policy.drive_deny_globs, target_kind="server", label="cache put src")
     clean_name = _validate_cache_name(name)
+    if clean_name:
+        check_drive_deny_globs(clean_name, policy.drive_deny_globs, target_kind="drive", label="cache name")
     if clean_name and ephemeral:
         raise ColabPolicyError("Ephemeral cache entries cannot bind a persistent --name.")
     parent_src, base_src = _split_remote_parent_base(clean_src)
@@ -1712,11 +1736,20 @@ def cache_put(
     build_ssh = ssh_builder or default_ssh_cmd
 
     if _precomputed_manifest is not None:
-        manifest_key, src_files, src_bytes, _ = _precomputed_manifest
+        manifest_key, src_files, src_bytes, src_real = _precomputed_manifest
     else:
-        manifest_key, src_files, src_bytes, _ = _compute_server_manifest(
-            canon_host, clean_src, ssh_builder=build_ssh, timeout=max(60.0, deadline - time.monotonic())
+        max_b = int(round(policy.push_max_gb * 1_000_000_000)) if policy.push_max_gb > 0.0 else 0
+        manifest_key, src_files, src_bytes, src_real = _compute_server_manifest(
+            canon_host,
+            clean_src,
+            ssh_builder=build_ssh,
+            timeout=max(60.0, deadline - time.monotonic()),
+            dereference=bool(dereference),
+            deny_globs=policy.drive_deny_globs,
+            max_bytes=max_b,
         )
+    check_drive_deny_globs(src_real, policy.drive_deny_globs, target_kind="server", label="cache put src (resolved)")
+    _check_push_max_bytes(src_bytes, policy.push_max_gb, label="cache put")
 
     # Best-effort live sync to discover existing entries (dedupe, name conflicts, accurate cap used_bytes incl. trash).
     idx, used_bytes, skipped_unauth = _sync_index_from_drive(cfg, drive, hmac_key)
@@ -1751,6 +1784,7 @@ def cache_put(
                     name=clean_name,
                     job_id=str(lp.get(APP_PROP_JOB) or ""),
                     ephemeral=(lp.get(APP_PROP_EPHEMERAL) == "1"),
+                    dereference=(lp.get(APP_PROP_DEREF) != "0"),
                 )
                 patched = drive.patch_file_metadata(
                     fid_ex, {"appProperties": {APP_PROP_NAME: clean_name, APP_PROP_MAC: new_mac}}
@@ -1774,6 +1808,7 @@ def cache_put(
                 "tar_md5": updated_rec.get("tar_md5"),
                 "src_files": src_files,
                 "src_bytes": src_bytes,
+                "dereference": bool(dereference),
                 "seconds": 0.0,
                 "mb_per_s": 0.0,
                 "chunks_sent": 0,
@@ -1844,6 +1879,8 @@ def cache_put(
             init_props[APP_PROP_NAME] = clean_name
         if job_tag:
             init_props[APP_PROP_JOB] = job_tag
+        if not dereference:
+            init_props[APP_PROP_DEREF] = "0"
 
         metadata = {
             "name": drive_fname,
@@ -1851,7 +1888,10 @@ def cache_put(
             "mimeType": CACHE_TAR_MIME,
             "appProperties": init_props,
         }
-        tar_cmd = f"tar -cf - -C {_q_remote(parent_src)} -- {shlex.quote(base_src)}"
+        tar_cmd = _build_server_tar_stream_cmd(parent_src, base_src)
+        tar_script_bytes = _build_server_tar_stream_script(
+            dereference=bool(dereference), deny_globs=policy.drive_deny_globs
+        ).encode("utf-8")
         ssh_argv = build_ssh(canon_host, tar_cmd)
 
         t0 = time.monotonic()
@@ -1861,6 +1901,7 @@ def cache_put(
             metadata=metadata,
             chunk_bytes=csize,
             deadline=deadline,
+            stdin_bytes=tar_script_bytes,
             abort_cb=abort_cb,
         )
         fid = str(file_meta.get("id") or "")
@@ -1885,7 +1926,12 @@ def cache_put(
 
         # Post-tar manifest re-check (H3): reject & delete if source mutated between manifest and tar stream!
         post_key, _, _, _ = _compute_server_manifest(
-            canon_host, clean_src, ssh_builder=build_ssh, timeout=max(60.0, deadline - time.monotonic())
+            canon_host,
+            clean_src,
+            ssh_builder=build_ssh,
+            timeout=max(60.0, deadline - time.monotonic()),
+            dereference=bool(dereference),
+            deny_globs=policy.drive_deny_globs,
         )
         if post_key != manifest_key:
             with contextlib.suppress(Exception):
@@ -1905,6 +1951,7 @@ def cache_put(
             name=clean_name or "",
             job_id=job_tag,
             ephemeral=bool(ephemeral),
+            dereference=bool(dereference),
         )
         try:
             final_meta = drive.patch_file_metadata(
@@ -1961,6 +2008,7 @@ def cache_put(
             "tar_md5": tar_md5,
             "src_files": src_files,
             "src_bytes": src_bytes,
+            "dereference": bool(dereference),
             "seconds": round(elapsed, 3),
             "mb_per_s": mb_s,
             "chunks_sent": chunks_sent,
@@ -2281,6 +2329,7 @@ def _build_remote_fetch_script(
     status_path: str,
     run_dir: str,
     allow_loopback: bool,
+    allow_symlinks: bool = False,
 ) -> str:
     """Build standalone `python3 -I` script executed detached on the Colab runtime.
 
@@ -2288,6 +2337,8 @@ def _build_remote_fetch_script(
     immediately zero-overwritten + unlinked BEFORE opening any HTTP request, and never written to
     status JSON, stdout, or IPython globals.
     """
+    from .colab import SAFE_EXTRACT_STREAM_PY
+
     cfg_lit = json.dumps(
         {
             "file_id": file_id,
@@ -2303,12 +2354,15 @@ def _build_remote_fetch_script(
             "status_path": status_path,
             "run_dir": run_dir,
             "allow_loopback": bool(allow_loopback),
+            "allow_symlinks": bool(allow_symlinks),
         },
         ensure_ascii=True,
     )
     return (
         "import contextlib, hashlib, http.client, json, os, random, re, shutil, stat, sys, "
         "tarfile, time, urllib.error, urllib.parse, urllib.request\n\n"
+        + SAFE_EXTRACT_STREAM_PY
+        + "\n\n"
         f"CFG = json.loads({cfg_lit!r})\n"
         "_SECRET = ''\n\n"
         "def _wipe_token():\n"
@@ -2449,8 +2503,10 @@ def _build_remote_fetch_script(
         "            if not self.read(1048576):\n"
         "                break\n"
         "        self._close_resp()\n\n"
-        "def _manifest_hash(root):\n"
+        "def _manifest_hash(root, allow_symlinks=False):\n"
         "    h_all = hashlib.sha256()\n"
+        "    if allow_symlinks:\n"
+        "        h_all.update(b'M\\tnoderef\\n')\n"
         "    def _hf(fp):\n"
         "        h = hashlib.sha256()\n"
         "        sz = 0\n"
@@ -2474,59 +2530,41 @@ def _build_remote_fetch_script(
         "        dns.sort()\n"
         "        fns.sort()\n"
         "        rel_dir = os.path.relpath(dp, root).replace(os.sep, '/')\n"
-        "        for dn in dns:\n"
+        "        for dn in list(dns):\n"
         "            fd = os.path.join(dp, dn)\n"
-        "            if os.path.islink(fd):\n"
-        "                raise RuntimeError('symlink_in_extracted_tree')\n"
         "            r = dn if rel_dir == '.' else f'{rel_dir}/{dn}'\n"
+        "            if os.path.islink(fd):\n"
+        "                if not allow_symlinks:\n"
+        "                    raise RuntimeError('symlink_in_extracted_tree')\n"
+        "                entries.append(('L', f'{base}/{r}', os.readlink(fd)))\n"
+        "                dns.remove(dn)\n"
+        "                continue\n"
         "            entries.append(('D', f'{base}/{r}', fd))\n"
         "        for fn in fns:\n"
         "            ff = os.path.join(dp, fn)\n"
-        "            if os.path.islink(ff) or not os.path.isfile(ff):\n"
-        "                raise RuntimeError('unsafe_extracted_file')\n"
         "            r = fn if rel_dir == '.' else f'{rel_dir}/{fn}'\n"
+        "            if os.path.islink(ff):\n"
+        "                if not allow_symlinks:\n"
+        "                    raise RuntimeError('unsafe_extracted_file')\n"
+        "                entries.append(('L', f'{base}/{r}', os.readlink(ff)))\n"
+        "                continue\n"
+        "            if not os.path.isfile(ff):\n"
+        "                raise RuntimeError('unsafe_extracted_file')\n"
         "            entries.append(('F', f'{base}/{r}', ff))\n"
         "    entries.sort(key=lambda x: (x[1], x[0]))\n"
         "    for kind, rpath, fpath in entries:\n"
         "        if kind == 'D':\n"
         "            h_all.update(f'D\\t{rpath}\\n'.encode('utf-8'))\n"
+        "        elif kind == 'L':\n"
+        "            h_all.update(f'L\\t{rpath}\\t{fpath}\\n'.encode('utf-8'))\n"
         "        else:\n"
         "            hx, sz = _hf(fpath)\n"
         "            h_all.update(f'F\\t{rpath}\\t{sz}\\t{hx}\\n'.encode('utf-8'))\n"
         "    return h_all.hexdigest()\n\n"
         "def _safe_extract_stream(stream, stage_dir, expect_base):\n"
-        "    stage_real = os.path.realpath(stage_dir)\n"
-        "    files_out = 0\n"
-        "    with tarfile.open(fileobj=stream, mode='r|', bufsize=1048576) as tf:\n"
-        "        for m in tf:\n"
-        "            nm = m.name.replace('\\\\', '/')\n"
-        "            while nm.startswith('./'):\n"
-        "                nm = nm[2:]\n"
-        "            nm = nm.rstrip('/')\n"
-        "            if not nm or nm == '.':\n"
-        "                continue\n"
-        "            if nm.startswith('/') or any(p in ('', '.', '..') for p in nm.split('/')):\n"
-        "                raise RuntimeError('unsafe_tar_member_path')\n"
-        "            if any(ord(c) < 32 or ord(c) == 127 for c in nm):\n"
-        "                raise RuntimeError('unsafe_tar_member_ctrl')\n"
-        "            top = nm.split('/', 1)[0]\n"
-        "            if top != expect_base:\n"
-        "                raise RuntimeError(f'unexpected_tar_root:{top}')\n"
-        "            out_p = os.path.realpath(os.path.join(stage_real, *nm.split('/')))\n"
-        "            if out_p != stage_real and not out_p.startswith(stage_real + os.sep):\n"
-        "                raise RuntimeError('tar_path_escape')\n"
-        "            if m.isdir():\n"
-        "                os.makedirs(out_p, exist_ok=True)\n"
-        "            elif m.isreg():\n"
-        "                os.makedirs(os.path.dirname(out_p), exist_ok=True)\n"
-        "                src_f = tf.extractfile(m)\n"
-        "                if src_f is None:\n"
-        "                    raise RuntimeError('tar_extractfile_none')\n"
-        "                with open(out_p, 'wb') as dst_f:\n"
-        "                    shutil.copyfileobj(src_f, dst_f, length=1048576)\n"
-        "                files_out += 1\n"
-        "            else:\n"
-        "                raise RuntimeError(f'refused_tar_member_type:{m.type!r}')\n"
+        "    files_out, _, _ = safe_extract_tar_stream(\n"
+        "        stream, stage_dir, expect_base=expect_base, allow_symlinks=bool(CFG.get('allow_symlinks')), tar_mode='r|'\n"
+        "    )\n"
         "    return files_out\n\n"
         "def main():\n"
         "    global _SECRET\n"
@@ -2573,7 +2611,7 @@ def _build_remote_fetch_script(
         "            raise RuntimeError('missing_extracted_target')\n"
         "        got_manifest = None\n"
         "        if CFG['verify_manifest']:\n"
-        "            got_manifest = _manifest_hash(staged_target)\n"
+        "            got_manifest = _manifest_hash(staged_target, allow_symlinks=bool(CFG.get('allow_symlinks')))\n"
         "            if got_manifest != CFG['expect_key']:\n"
         "                raise RuntimeError('manifest_sha256_mismatch')\n"
         "        final_target = os.path.join(dst, CFG['base_name'])\n"
@@ -2723,6 +2761,7 @@ def fetch_to_runtime(
     expect_size = int(live["size"])
     base_name = str(props[APP_PROP_BASE])
     entry_name = str(props.get(APP_PROP_NAME) or "") or None
+    allow_symlinks = (props.get(APP_PROP_DEREF) == "0")
 
     # Always mint a FRESH narrowed `drive.file` token dedicated to this fetch!
     fetch_tok = _verify_narrowed_scope(
@@ -2756,6 +2795,7 @@ def fetch_to_runtime(
         status_path=status_path,
         run_dir=run_dir,
         allow_loopback=bool(cfg.allow_loopback_colab_url),
+        allow_symlinks=allow_symlinks,
     )
 
     prep_code = (
@@ -2936,12 +2976,13 @@ def push_via_drive(
     chunk_bytes: int = DEFAULT_DRIVE_CHUNK_BYTES,
     timeout: float = 3600.0,
     verify_manifest: bool = True,
+    dereference: bool = True,
     client_factory: Optional[Callable[[WorkfusionConfig, Any], Any]] = None,
     token_provider: Optional[TokenProvider] = None,
     ssh_builder: Optional[Callable[[str, str], list[str]]] = None,
     _precomputed_manifest: Optional[tuple[str, int, int, str]] = None,
 ) -> dict[str, Any]:
-    """Push `<host>:<src>` to Colab `<session>:<dst>` via Google Drive staging.
+    """Push `<host>:<src>` to Colab `<session>:<dst>` via Google Drive staging (Colab login account `ztc-wf-cache`).
 
     - Reuses an existing complete MAC-valid permanent cache entry if the content key matches
       (and does NOT delete it afterwards!).
@@ -2960,6 +3001,7 @@ def push_via_drive(
         name=None,
         chunk_bytes=chunk_bytes,
         ephemeral=True,
+        dereference=bool(dereference),
         timeout=timeout,
         token_provider=token_provider,
         ssh_builder=ssh_builder,

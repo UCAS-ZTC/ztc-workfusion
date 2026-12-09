@@ -53,6 +53,7 @@ import posixpath
 import random
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import threading
@@ -74,14 +75,19 @@ from .config import (
     DEFAULT_COLAB_IDLE_MIN,
     DEFAULT_COLAB_MAX_RUNTIMES,
     DEFAULT_COLAB_POLL_SEC,
+    DEFAULT_DATA_DRIVE_REMOTE,
     DEFAULT_DRIVE_CACHE_GB,
+    DEFAULT_PUSH_MAX_GB,
     KNOWN_COLAB_ACCELERATORS,
     KNOWN_COLAB_GPU_ACCELERATORS,
     KNOWN_COLAB_TPU_ACCELERATORS,
     WorkfusionConfig,
     load_local_env,
     normalize_colab_allowed,
+    normalize_data_drive_remote,
+    normalize_drive_deny_globs,
     resolve_default_colab_cli,
+    resolve_default_rclone,
     validate_colab_budget_cu,
 )
 from .fsutil import FileLock, atomic_write_json, read_json
@@ -125,6 +131,9 @@ DEFAULT_RATES_CU_H: dict[str, float] = {
     "V5E1": 3.50,
     "V6E1": 7.00,
 }
+MAX_KNOWN_ACCEL_RATE_CU_H: float = max(DEFAULT_RATES_CU_H.values())
+FORFEITURE_SLACK_CU: float = 1.0
+MAX_BALANCE_EVENTS: int = 200
 
 # Minimum remaining budget window (minutes of estimated burn) required to admit a new runtime.
 MIN_ADMISSION_MINUTES: float = 5.0
@@ -175,6 +184,7 @@ _DENIED_PUSH_SEGMENTS = frozenset({
 _DENIED_PUSH_SUBPATHS = (
     (".config", "gcloud"),
     (".config", "colab-cli"),
+    (".config", "rclone"),
     (".config", "gh"),
     ("etc", "shadow"),
     ("etc", "gshadow"),
@@ -188,6 +198,7 @@ _DENIED_PUSH_FILE_EXACT = frozenset({
     ".env.production",
     "token.json",
     "credentials.json",
+    "rclone.conf",
     "application_default_credentials.json",
     "authorized_keys",
     "id_rsa",
@@ -211,10 +222,17 @@ _REDACT_RE = re.compile(
     r"|((?:colab-runtime-proxy-token|access_token|refresh_token|id_token|client_secret|upload_id|token)"
     r"(?:=|%(?:25)?3D))[^\s&'\"#\r\n]+"
     r"|(['\"](?:access_token|refresh_token|id_token|client_secret|proxy_token|token)['\"]\s*:\s*['\"])[^'\"\r\n]+"
+    r'|(\\"(?:access_token|refresh_token|id_token|client_secret|proxy_token|token)\\"\s*:\s*\\")[^"\\\r\n]+'
     r"|(\b(?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]{8,}",
     re.IGNORECASE,
 )
-_GOOGLE_TOKEN_RE = re.compile(r"\b(?:ya29\.[A-Za-z0-9._-]{10,}|1//[A-Za-z0-9._-]{10,})")
+_INI_SECRET_LINE_RE = re.compile(
+    r"^([ \t]*(?:client_secret|token|refresh_token|access_token|id_token|service_account_credentials|password|password2|pass)[ \t]*=[ \t]*).+$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_GOOGLE_TOKEN_RE = re.compile(
+    r"\b(?:ya29\.[A-Za-z0-9._-]{10,}|1//[A-Za-z0-9._-]{10,}|GOCSPX-[A-Za-z0-9._-]{6,})"
+)
 
 # Strict anchored parsers for `colab usage` and `colab sessions` / `colab status`.
 _BALANCE_RE = re.compile(r"^\s*Current balance:\s*([0-9]+(?:\.[0-9]+)?)\s*compute units\s*$", re.IGNORECASE)
@@ -316,6 +334,13 @@ class ColabPolicy:
     colab_python: Optional[str] = None
     allow_loopback: bool = False
     allowed_ssh_hosts: tuple[str, ...] = ()
+    data_drive_remote: Optional[str] = DEFAULT_DATA_DRIVE_REMOTE
+    rclone_cli: Optional[str] = None
+    rclone_command_prefix: Optional[tuple[str, ...]] = None
+    rclone_config: Optional[str] = None
+    drive_deny_globs: tuple[str, ...] = ()
+    push_max_gb: float = DEFAULT_PUSH_MAX_GB
+    allow_datasets: bool = False
 
 
 TickCallback = Callable[[], bool]
@@ -328,13 +353,14 @@ def strip_ansi(text: str) -> str:
 
 
 def redact_secrets(text: Any, extra_secrets: Iterable[str] = ()) -> str:
-    """Mask OAuth tokens, runtime proxy tokens, auth headers, and caller-supplied literal secrets."""
+    """Mask OAuth tokens, client secrets, INI credentials, runtime proxy tokens, auth headers, and literal secrets."""
     s = str(text or "")
     if not s:
         return ""
     for sec in extra_secrets:
         if isinstance(sec, str) and len(sec) >= 6 and sec in s:
             s = s.replace(sec, "REDACTED")
+    s = _INI_SECRET_LINE_RE.sub(lambda m: m.group(1) + "REDACTED", s)
     s = _REDACT_RE.sub(lambda m: (m.group(m.lastindex) or "") + "REDACTED", s)
     s = _GOOGLE_TOKEN_RE.sub("REDACTED", s)
     return s
@@ -613,6 +639,248 @@ def _validate_base_name(base: str) -> str:
             or base.startswith("-") or _CTRL_STRICT_RE.search(base)):
         raise ColabPolicyError(f"Unsafe transfer basename: {base!r}.")
     return base
+
+
+# ---------------------------------------------------------------------------- MSYS path restoration & deny globs (v1.4.0)
+
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[/\\]")
+
+
+def _norm_win_prefix(p: str) -> str:
+    return p.strip().replace("\\", "/").rstrip("/")
+
+
+def detect_git_for_windows_roots() -> tuple[str, ...]:
+    """Return known Git-for-Windows / MSYS2 installation roots on Windows for CLI path restoration."""
+    roots: list[str] = []
+    seen: set[str] = set()
+
+    def _add(cand: Optional[str]) -> None:
+        if not cand:
+            return
+        norm = _norm_win_prefix(cand)
+        if not norm or not _WIN_DRIVE_RE.match(norm + "/"):
+            return
+        low = norm.lower()
+        if low not in seen:
+            seen.add(low)
+            roots.append(norm)
+
+    _add(os.environ.get("EXEPATH"))
+    msys_pref = os.environ.get("MSYSTEM_PREFIX", "").strip()
+    if msys_pref:
+        p = Path(msys_pref)
+        if p.name.lower() in ("mingw64", "mingw32", "ucrt64", "clang64", "usr"):
+            _add(str(p.parent))
+        else:
+            _add(str(p))
+
+    git_exe = shutil.which("git")
+    if git_exe:
+        gp = Path(git_exe).resolve()
+        if gp.parent.name.lower() == "cmd":
+            _add(str(gp.parent.parent))
+        elif gp.parent.name.lower() == "bin" and gp.parent.parent.name.lower() in ("mingw64", "mingw32", "ucrt64", "usr"):
+            _add(str(gp.parent.parent.parent))
+
+    if os.name == "nt":
+        for env_k, rel in (
+            ("ProgramFiles", "Git"),
+            ("ProgramFiles(x86)", "Git"),
+            ("LOCALAPPDATA", "Programs/Git"),
+        ):
+            base = os.environ.get(env_k)
+            if base:
+                cand = Path(base) / rel
+                if cand.is_dir():
+                    _add(str(cand))
+        for fallback in ("C:/Program Files/Git", "C:/Program Files (x86)/Git"):
+            if Path(fallback).is_dir():
+                _add(fallback)
+    return tuple(roots)
+
+
+def detect_msys_tmp_roots() -> tuple[str, ...]:
+    """Return normalized Windows temp dir prefixes when running inside MSYS/Git Bash (`MSYSTEM` set)."""
+    if not os.environ.get("MSYSTEM", "").strip():
+        return ()
+    roots: list[str] = []
+    seen: set[str] = set()
+    for env_k in ("TEMP", "TMP"):
+        raw = os.environ.get(env_k, "").strip()
+        if not raw:
+            continue
+        for variant in (raw, str(Path(raw).resolve()) if Path(raw).exists() else ""):
+            if not variant:
+                continue
+            norm = _norm_win_prefix(variant)
+            if _WIN_DRIVE_RE.match(norm + "/") and norm.lower() not in seen:
+                seen.add(norm.lower())
+                roots.append(norm)
+    return tuple(roots)
+
+
+def restore_msys_posix_path(
+    raw: str,
+    *,
+    git_roots: Optional[Iterable[str]] = None,
+    tmp_roots: Optional[Iterable[str]] = None,
+) -> tuple[str, Optional[str]]:
+    """Restore a Git-Bash/MSYS2-mangled remote POSIX path at the CLI layer.
+
+    Only rewrites paths under a detected Git-for-Windows root (e.g. `C:/Program Files/Git/content/data`
+    -> `/content/data`) or under an MSYS `/tmp` mount (`%TEMP%/...` -> `/tmp/...` when `MSYSTEM` is set).
+    Other Windows drive paths are returned unchanged so path validators still reject them cleanly.
+    """
+    if not isinstance(raw, str) or not _WIN_DRIVE_RE.match(raw):
+        return raw, None
+    norm = raw.replace("\\", "/")
+    norm_low = norm.lower()
+
+    g_roots = list(detect_git_for_windows_roots() if git_roots is None else git_roots)
+    # Longest root first so nested roots match accurately.
+    g_roots_clean = sorted(
+        {_norm_win_prefix(r) for r in g_roots if r and _norm_win_prefix(r)},
+        key=len,
+        reverse=True,
+    )
+    for root in g_roots_clean:
+        rlow = root.lower()
+        if norm_low == rlow:
+            restored = "/"
+            return restored, (
+                f"Restored MSYS-mangled path '{raw}' -> '{restored}' "
+                "(tip: set MSYS_NO_PATHCONV=1 in Git Bash)."
+            )
+        if norm_low.startswith(rlow + "/"):
+            restored = "/" + norm[len(root) + 1 :].lstrip("/")
+            return restored, (
+                f"Restored MSYS-mangled path '{raw}' -> '{restored}' "
+                "(tip: set MSYS_NO_PATHCONV=1 in Git Bash)."
+            )
+
+    t_roots = list(detect_msys_tmp_roots() if tmp_roots is None else tmp_roots)
+    t_roots_clean = sorted(
+        {_norm_win_prefix(r) for r in t_roots if r and _norm_win_prefix(r)},
+        key=len,
+        reverse=True,
+    )
+    for troot in t_roots_clean:
+        tlow = troot.lower()
+        if norm_low == tlow:
+            restored = "/tmp"
+            return restored, (
+                f"Restored MSYS /tmp-mangled path '{raw}' -> '{restored}' "
+                "(tip: set MSYS_NO_PATHCONV=1 in Git Bash)."
+            )
+        if norm_low.startswith(tlow + "/"):
+            restored = "/tmp/" + norm[len(troot) + 1 :].lstrip("/")
+            return restored, (
+                f"Restored MSYS /tmp-mangled path '{raw}' -> '{restored}' "
+                "(tip: set MSYS_NO_PATHCONV=1 in Git Bash)."
+            )
+    return raw, None
+
+
+def _glob_pattern_to_regex(pat: str, *, case_insensitive: bool = False) -> re.Pattern[str]:
+    """Translate a POSIX glob (`**`, `*`, `?`) into a full-string regex without backtracking traps."""
+    i = 0
+    n = len(pat)
+    out = ["^"]
+    while i < n:
+        ch = pat[i]
+        if ch == "*":
+            if i + 1 < n and pat[i + 1] == "*":
+                while i + 1 < n and pat[i + 1] == "*":
+                    i += 1
+                if i + 1 < n and pat[i + 1] == "/":
+                    out.append("(?:.*/)?")
+                    i += 2
+                    continue
+                out.append(".*")
+                i += 1
+                continue
+            out.append("[^/]*")
+            i += 1
+        elif ch == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(ch))
+            i += 1
+    out.append("$")
+    flags = re.IGNORECASE if case_insensitive else 0
+    return re.compile("".join(out), flags)
+
+
+def _split_deny_glob_scope(pattern: str) -> tuple[Optional[str], str]:
+    s = str(pattern or "").strip()
+    low = s.lower()
+    if low.startswith("drive:"):
+        return "drive", s[6:].strip()
+    if low.startswith("server:"):
+        return "server", s[7:].strip()
+    return None, s
+
+
+def match_drive_deny_glob(path: str, pattern: str, *, target_kind: str = "server") -> bool:
+    """Match a POSIX server or Drive path against one `ZTC_WF_DRIVE_DENY_GLOBS` rule.
+
+    Supports optional `drive:` / `server:` prefix; unprefixed rules apply to both.
+    Drive paths match case-insensitively; server paths match case-sensitively.
+    """
+    scope, body = _split_deny_glob_scope(pattern)
+    if scope is not None and scope != target_kind:
+        return False
+    if not body:
+        return False
+
+    norm_path = str(path or "").strip().replace("\\", "/")
+    if norm_path.startswith("~/"):
+        norm_path = norm_path[2:]
+    norm_path = re.sub(r"/+", "/", norm_path).strip("/")
+    if not norm_path:
+        return False
+
+    ci = target_kind == "drive"
+    segs = [s for s in norm_path.split("/") if s]
+    pat_clean = body.replace("\\", "/")
+    anchored = pat_clean.startswith("/")
+    dir_prefix = pat_clean.endswith("/")
+    pat_stripped = pat_clean.lstrip("/").rstrip("/")
+    if not pat_stripped:
+        return False
+
+    # Bare name / filename glob without `/` -> matches any path segment (or basename).
+    if "/" not in pat_stripped:
+        rx = _glob_pattern_to_regex(pat_stripped, case_insensitive=ci)
+        return any(rx.match(seg) is not None for seg in segs)
+
+    # Path pattern containing `/`: anchored if pattern began with `/` (or `**/`), otherwise unanchored like rclone (`(?:.*/)?`).
+    eff_pat = pat_stripped if (anchored or pat_stripped.startswith("**/")) else ("**/" + pat_stripped)
+    rx_exact = _glob_pattern_to_regex(eff_pat, case_insensitive=ci)
+    if rx_exact.match(norm_path) is not None:
+        return True
+    if dir_prefix or not pat_stripped.endswith("/**"):
+        rx_under = _glob_pattern_to_regex(eff_pat + "/**", case_insensitive=ci)
+        if rx_under.match(norm_path) is not None:
+            return True
+    return False
+
+
+def check_drive_deny_globs(
+    path: str,
+    deny_globs: Iterable[str],
+    *,
+    target_kind: str = "server",
+    label: str = "path",
+) -> None:
+    """Raise `ColabPolicyError` if `path` matches any configured `ZTC_WF_DRIVE_DENY_GLOBS` rule."""
+    for pat in deny_globs or ():
+        if match_drive_deny_glob(path, pat, target_kind=target_kind):
+            raise ColabPolicyError(
+                f"Refused {label} '{path}': matches ZTC_WF_DRIVE_DENY_GLOBS rule {pat!r}."
+            )
 
 
 # ---------------------------------------------------------------------------- colab_cli discovery & shim
@@ -1670,13 +1938,20 @@ def policy_from_config(config: WorkfusionConfig) -> ColabPolicy:
         colab_python=config.colab_python,
         allow_loopback=bool(config.allow_loopback_colab_url or config.colab_command_prefix is not None),
         allowed_ssh_hosts=tuple(config.allowed_ssh_hosts),
+        data_drive_remote=config.data_drive_remote,
+        rclone_cli=config.rclone_cli,
+        rclone_command_prefix=tuple(config.rclone_command_prefix) if config.rclone_command_prefix else None,
+        rclone_config=str(config.rclone_config) if config.rclone_config else None,
+        drive_deny_globs=tuple(config.drive_deny_globs),
+        push_max_gb=float(config.push_max_gb),
+        allow_datasets=False,
     )
 
 
 def policy_to_runtime_dict(config: WorkfusionConfig) -> dict[str, Any]:
     """Compact JSON-safe dict stored inside `spec.json['runtime']['colab']` and `colab/policy.json`.
 
-    Never stores secrets or `colab_quota_project`.
+    Never stores secrets, rclone tokens/config content, or `colab_quota_project`.
     """
     return {
         "daily_cu": float(config.colab_daily_cu),
@@ -1692,6 +1967,13 @@ def policy_to_runtime_dict(config: WorkfusionConfig) -> dict[str, Any]:
         "allow_loopback": bool(config.allow_loopback_colab_url or config.colab_command_prefix is not None),
         "allowed_ssh_hosts": list(config.allowed_ssh_hosts),
         "drive_cache_gb": float(config.drive_cache_gb),
+        "data_drive_remote": config.data_drive_remote,
+        "rclone_cli": config.rclone_cli,
+        "rclone_command_prefix": list(config.rclone_command_prefix) if config.rclone_command_prefix else None,
+        "rclone_config": str(config.rclone_config) if config.rclone_config else None,
+        "drive_deny_globs": list(config.drive_deny_globs),
+        "push_max_gb": float(config.push_max_gb),
+        "allow_datasets": False,
     }
 
 
@@ -1728,6 +2010,41 @@ def policy_from_dict(raw: Any, fallback: WorkfusionConfig) -> ColabPolicy:
         tuple(str(x) for x in hosts_raw if isinstance(x, str) and x.strip())
         if isinstance(hosts_raw, list) else base.allowed_ssh_hosts
     )
+    # Fail closed on legacy frozen dicts lacking `data_drive_remote` (do not silently inherit ambient default).
+    if "data_drive_remote" in raw:
+        ddr_raw = raw.get("data_drive_remote")
+        data_drive_remote = (
+            normalize_data_drive_remote(str(ddr_raw), default=None)
+            if isinstance(ddr_raw, str) and ddr_raw.strip()
+            else None
+        )
+    else:
+        data_drive_remote = None
+    rc_pref = raw.get("rclone_command_prefix")
+    rclone_cmd_prefix = (
+        tuple(str(x) for x in rc_pref if isinstance(x, str))
+        if isinstance(rc_pref, list) and rc_pref else None
+    )
+    if "rclone_cli" in raw:
+        rclone_cli = str(raw["rclone_cli"]) if isinstance(raw.get("rclone_cli"), str) and raw["rclone_cli"] else None
+    else:
+        rclone_cli = None
+    rclone_cfg = (
+        str(raw["rclone_config"])
+        if isinstance(raw.get("rclone_config"), str) and raw["rclone_config"]
+        else None
+    )
+    dg_raw = raw.get("drive_deny_globs")
+    deny_globs = (
+        normalize_drive_deny_globs([str(x) for x in dg_raw])
+        if isinstance(dg_raw, list) else base.drive_deny_globs
+    )
+    push_max = base.push_max_gb
+    if isinstance(raw.get("push_max_gb"), (int, float)) and not isinstance(raw["push_max_gb"], bool):
+        v_pm = float(raw["push_max_gb"])
+        if math.isfinite(v_pm) and v_pm >= 0.0:
+            push_max = v_pm
+    allow_ds = bool(raw.get("allow_datasets", False)) if isinstance(raw.get("allow_datasets"), bool) else False
     return ColabPolicy(
         daily_cu=daily,
         max_runtimes=max_rt,
@@ -1741,6 +2058,13 @@ def policy_from_dict(raw: Any, fallback: WorkfusionConfig) -> ColabPolicy:
         colab_python=str(raw["colab_python"]) if isinstance(raw.get("colab_python"), str) and raw["colab_python"] else None,
         allow_loopback=bool(raw.get("allow_loopback", False) or cmd_prefix is not None),
         allowed_ssh_hosts=hosts,
+        data_drive_remote=data_drive_remote,
+        rclone_cli=rclone_cli,
+        rclone_command_prefix=rclone_cmd_prefix,
+        rclone_config=rclone_cfg,
+        drive_deny_globs=deny_globs,
+        push_max_gb=push_max,
+        allow_datasets=allow_ds,
     )
 
 
@@ -1760,6 +2084,30 @@ def config_from_runner_rt(rt: dict[str, Any]) -> WorkfusionConfig:
     hosts_raw = cr.get("allowed_ssh_hosts")
     hosts = tuple(str(x) for x in hosts_raw) if isinstance(hosts_raw, list) else ()
     qp = os.environ.get("ZTC_WF_COLAB_QUOTA_PROJECT", "").strip() or None
+    if "data_drive_remote" in cr:
+        ddr_raw = cr.get("data_drive_remote")
+        data_drive_remote = (
+            normalize_data_drive_remote(str(ddr_raw), default=None)
+            if isinstance(ddr_raw, str) and ddr_raw.strip()
+            else None
+        )
+    else:
+        data_drive_remote = None
+    rc_pref = cr.get("rclone_command_prefix")
+    rclone_cmd_prefix = tuple(str(x) for x in rc_pref) if isinstance(rc_pref, list) and rc_pref else None
+    rclone_cli = (
+        str(cr["rclone_cli"])
+        if isinstance(cr.get("rclone_cli"), str) and cr["rclone_cli"]
+        else (None if "rclone_cli" in cr else resolve_default_rclone())
+    )
+    rclone_cfg = (
+        Path(cr["rclone_config"])
+        if isinstance(cr.get("rclone_config"), str) and cr["rclone_config"]
+        else None
+    )
+    dg_raw = cr.get("drive_deny_globs")
+    deny_globs = normalize_drive_deny_globs([str(x) for x in dg_raw]) if isinstance(dg_raw, list) else ()
+    push_max_gb = float(cr.get("push_max_gb", DEFAULT_PUSH_MAX_GB))
     return WorkfusionConfig(
         state_dir=state_dir,
         allowed_ssh_hosts=hosts,
@@ -1776,6 +2124,12 @@ def config_from_runner_rt(rt: dict[str, Any]) -> WorkfusionConfig:
         colab_poll_seconds=int(cr.get("poll_seconds", DEFAULT_COLAB_POLL_SEC)),
         allow_loopback_colab_url=bool(cr.get("allow_loopback", False) or cmd_prefix is not None),
         drive_cache_gb=float(cr.get("drive_cache_gb", DEFAULT_DRIVE_CACHE_GB)),
+        data_drive_remote=data_drive_remote,
+        rclone_cli=rclone_cli,
+        rclone_command_prefix=rclone_cmd_prefix,
+        rclone_config=rclone_cfg,
+        drive_deny_globs=deny_globs,
+        push_max_gb=push_max_gb,
     )
 
 
@@ -1935,14 +2289,22 @@ def load_effective_policy(config: WorkfusionConfig, ctx: CallerContext, spec: Op
         frozen = read_json(cfg_for_sd.colab_policy_file, default=None)
         if isinstance(rt_colab, dict):
             pol = policy_from_dict(rt_colab, cfg_for_sd)
-            # If global frozen policy lowered caps since job submit, take the stricter bound.
+            # If global frozen policy tightened caps/globs since job submit, take the stricter bound.
             if isinstance(frozen, dict):
                 fpol = policy_from_dict(frozen, cfg_for_sd)
+                union_globs = tuple(dict.fromkeys((*pol.drive_deny_globs, *fpol.drive_deny_globs)))
+                pos_caps = [x for x in (pol.push_max_gb, fpol.push_max_gb) if x > 0.0]
+                stricter_push_max = min(pos_caps) if pos_caps else 0.0
+                ddr = pol.data_drive_remote if fpol.data_drive_remote is not None else None
                 pol = dataclasses.replace(
                     pol,
                     daily_cu=min(pol.daily_cu, fpol.daily_cu),
                     max_runtimes=min(pol.max_runtimes, fpol.max_runtimes),
                     allowed=tuple(a for a in pol.allowed if a in fpol.allowed),
+                    data_drive_remote=ddr,
+                    drive_deny_globs=union_globs,
+                    push_max_gb=stricter_push_max,
+                    allow_datasets=bool(pol.allow_datasets and fpol.allow_datasets),
                 )
             return pol
         if isinstance(frozen, dict):
@@ -1958,11 +2320,18 @@ def _empty_registry() -> dict[str, Any]:
         "runtimes": {},
         "daily_cu": {},
         "daily_balance_start": {},
+        "daily_balance_spent": {},
         "job_seq": {},
         "job_cu": {},
         "job_budgets": {},
         "closed_jobs": {},
         "last_balance_cu": None,
+        "last_balance_at": None,
+        "last_burn_rate_cu_h": None,
+        "explainable_credit_cu": 0.0,
+        "observed_credit_cu": 0.0,
+        "explainable_window_start": None,
+        "balance_events": [],
         "last_non_wf_warning": None,
     }
 
@@ -1971,11 +2340,36 @@ def _load_registry_unlocked(path: Path) -> dict[str, Any]:
     raw = read_json(path, default=None)
     reg = _empty_registry()
     if isinstance(raw, dict):
-        for k in ("runtimes", "daily_cu", "daily_balance_start", "job_seq", "job_cu", "job_budgets", "closed_jobs"):
+        # Preserve any unknown/extra top-level keys (e.g. `notes` or future metadata) across save cycles!
+        known_keys = set(reg.keys())
+        for k, v in raw.items():
+            if k not in known_keys:
+                reg[k] = v
+        for k in (
+            "runtimes",
+            "daily_cu",
+            "daily_balance_start",
+            "daily_balance_spent",
+            "job_seq",
+            "job_cu",
+            "job_budgets",
+            "closed_jobs",
+        ):
             if isinstance(raw.get(k), dict):
                 reg[k] = dict(raw[k])
-        if isinstance(raw.get("last_balance_cu"), (int, float)) and not isinstance(raw["last_balance_cu"], bool):
-            reg["last_balance_cu"] = float(raw["last_balance_cu"])
+        for fk in (
+            "last_balance_cu",
+            "last_balance_at",
+            "last_burn_rate_cu_h",
+            "explainable_window_start",
+        ):
+            if isinstance(raw.get(fk), (int, float)) and not isinstance(raw[fk], bool) and math.isfinite(float(raw[fk])):
+                reg[fk] = float(raw[fk])
+        for ck in ("explainable_credit_cu", "observed_credit_cu"):
+            if isinstance(raw.get(ck), (int, float)) and not isinstance(raw[ck], bool) and math.isfinite(float(raw[ck])):
+                reg[ck] = max(0.0, float(raw[ck]))
+        if isinstance(raw.get("balance_events"), list):
+            reg["balance_events"] = [dict(e) for e in raw["balance_events"] if isinstance(e, dict)][-MAX_BALANCE_EVENTS:]
         if isinstance(raw.get("last_non_wf_warning"), str):
             reg["last_non_wf_warning"] = raw["last_non_wf_warning"]
     return reg
@@ -2136,34 +2530,357 @@ def _accrue_all_unlocked(reg: dict[str, Any], now_epoch: float) -> set[tuple[str
                 touched.add((jid, rec.get("job_dir")))
     _prune_old_daily(reg["daily_cu"], now_epoch)
     _prune_old_daily(reg["daily_balance_start"], now_epoch)
+    _prune_old_daily(reg.setdefault("daily_balance_spent", {}), now_epoch)
     return touched
 
 
-def _record_balance_unlocked(reg: dict[str, Any], balance_cu: Optional[float], now_epoch: float) -> None:
-    if balance_cu is None or not math.isfinite(float(balance_cu)):
+def _active_tracked_rate_unlocked(reg: dict[str, Any]) -> float:
+    total = 0.0
+    for rec in (reg.get("runtimes") or {}).values():
+        if not isinstance(rec, dict):
+            continue
+        if rec.get("state") in ("active", "stopping", "stop_pending"):
+            r = rec.get("rate_cu_h")
+            if isinstance(r, (int, float)) and not isinstance(r, bool) and math.isfinite(float(r)) and r > 0.0:
+                total += float(r)
+    return total
+
+
+def _split_amount_across_utc_days(daily_map: dict[str, float], t0: float, t1: float, amount: float) -> None:
+    amt = float(amount)
+    if amt <= 0.0 or not math.isfinite(amt):
         return
+    if t1 <= t0 or utc_day_key(t0) == utc_day_key(t1):
+        d = utc_day_key(t1)
+        daily_map[d] = round(float(daily_map.get(d) or 0.0) + amt, 6)
+        return
+    dt_h = (t1 - t0) / 3600.0
+    _add_daily_split(daily_map, t0, t1, amt / dt_h)
+
+
+def _append_balance_event_unlocked(reg: dict[str, Any], event: dict[str, Any]) -> None:
+    events = reg.setdefault("balance_events", [])
+    if not isinstance(events, list):
+        events = []
+        reg["balance_events"] = events
+    events.append(event)
+    if len(events) > MAX_BALANCE_EVENTS:
+        del events[:-MAX_BALANCE_EVENTS]
+
+
+def _compute_balance_transition(
+    reg: dict[str, Any],
+    balance_cu: Optional[float],
+    now_epoch: float,
+    *,
+    burn_rate_cu_h: Optional[float] = None,
+    mutate: bool = False,
+) -> tuple[dict[str, float], Optional[dict[str, Any]]]:
+    """Two-tier credit accumulator distinguishing real CU consumption from credit forfeiture/expiry and top-ups."""
+    daily_spent = dict(reg.get("daily_balance_spent") or {})
+    daily_start = dict(reg.get("daily_balance_start") or {})
+    if balance_cu is None or isinstance(balance_cu, bool) or not math.isfinite(float(balance_cu)):
+        return daily_spent, None
+
     day = utc_day_key(now_epoch)
     bal = round(float(balance_cu), 4)
-    reg["last_balance_cu"] = bal
-    if day not in reg["daily_balance_start"]:
-        reg["daily_balance_start"][day] = bal
-    elif bal > float(reg["daily_balance_start"][day]):
-        # Account was topped up today; raise baseline so refill doesn't hide subsequent drops.
-        reg["daily_balance_start"][day] = bal
+    curr_rate = (
+        float(burn_rate_cu_h)
+        if (isinstance(burn_rate_cu_h, (int, float)) and not isinstance(burn_rate_cu_h, bool)
+            and math.isfinite(float(burn_rate_cu_h)) and float(burn_rate_cu_h) >= 0.0)
+        else 0.0
+    )
+    tracked_rate = _active_tracked_rate_unlocked(reg)
+
+    prev_bal = reg.get("last_balance_cu")
+    prev_at = reg.get("last_balance_at")
+    prev_rate = float(reg.get("last_burn_rate_cu_h") or 0.0)
+    exp_credit = max(0.0, float(reg.get("explainable_credit_cu") or 0.0))
+    obs_credit = max(0.0, float(reg.get("observed_credit_cu") or 0.0))
+    win_start = reg.get("explainable_window_start")
+    if not isinstance(win_start, (int, float)) or not math.isfinite(float(win_start)):
+        win_start = float(prev_at) if isinstance(prev_at, (int, float)) else float(now_epoch)
+    else:
+        win_start = float(win_start)
+
+    # One-time migration from legacy v1.2/v1.3 registries that only wrote `daily_balance_start`.
+    if prev_at is None and day in daily_start and day not in daily_spent and isinstance(prev_bal, (int, float)):
+        prior_drop = max(0.0, float(daily_start[day]) - float(prev_bal))
+        if prior_drop <= (MAX_KNOWN_ACCEL_RATE_CU_H * 24.0 + FORFEITURE_SLACK_CU):
+            daily_spent[day] = round(prior_drop, 4)
+
+    event: Optional[dict[str, Any]] = None
+    new_exp = exp_credit
+    new_obs = obs_credit
+    new_win = win_start
+
+    if not isinstance(prev_bal, (int, float)) or isinstance(prev_bal, bool):
+        daily_start.setdefault(day, bal)
+        daily_spent.setdefault(day, 0.0)
+        new_exp = 0.0
+        new_obs = 0.0
+        new_win = round(now_epoch, 2)
+    elif prev_at is None or not isinstance(prev_at, (int, float)) or isinstance(prev_at, bool):
+        # First poll after upgrading a legacy registry with `last_balance_cu` but no `last_balance_at`.
+        drop = round(float(prev_bal) - bal, 4)
+        daily_start.setdefault(day, float(prev_bal))
+        daily_spent.setdefault(day, 0.0)
+        if drop > 0.0:
+            max_day_burn = MAX_KNOWN_ACCEL_RATE_CU_H * 24.0 + FORFEITURE_SLACK_CU
+            if drop > max_day_burn:
+                event = {
+                    "ts": round(now_epoch, 2),
+                    "at": utc_iso_now(now_epoch),
+                    "day": day,
+                    "kind": "forfeiture",
+                    "prev_balance_cu": round(float(prev_bal), 4),
+                    "new_balance_cu": bal,
+                    "drop_cu": drop,
+                    "forfeited_cu": drop,
+                    "consumed_cu": 0.0,
+                    "explainable_max_cu": round(max_day_burn, 4),
+                    "note": (
+                        f"Balance dropped by {drop:.2f} CU ({drop:.2f} CU classified as expiration/forfeiture, "
+                        "not counted toward daily spend)."
+                    ),
+                }
+                daily_start[day] = bal
+            else:
+                daily_spent[day] = round(float(daily_spent.get(day) or 0.0) + drop, 4)
+        elif drop < -0.01:
+            added_cu = round(bal - float(prev_bal), 4)
+            event = {
+                "ts": round(now_epoch, 2),
+                "at": utc_iso_now(now_epoch),
+                "day": day,
+                "kind": "top_up",
+                "prev_balance_cu": round(float(prev_bal), 4),
+                "new_balance_cu": bal,
+                "delta_cu": added_cu,
+                "note": f"Colab balance increased by +{added_cu:.2f} CU (top-up/grant).",
+            }
+            daily_start[day] = max(bal, float(daily_start.get(day, bal)))
+        new_exp = 0.0
+        new_obs = 0.0
+        new_win = round(now_epoch, 2)
+    elif now_epoch < float(prev_at):
+        # Wall clock jumped backward: book any drop conservatively as consumption and log clock skew.
+        drop = round(float(prev_bal) - bal, 4)
+        daily_start.setdefault(day, bal)
+        daily_spent.setdefault(day, 0.0)
+        if drop > 0.0:
+            daily_spent[day] = round(float(daily_spent.get(day) or 0.0) + drop, 4)
+            event = {
+                "ts": round(now_epoch, 2),
+                "at": utc_iso_now(now_epoch),
+                "day": day,
+                "kind": "ambiguous_clock_skew",
+                "prev_balance_cu": round(float(prev_bal), 4),
+                "new_balance_cu": bal,
+                "drop_cu": drop,
+                "note": f"Clock moved backward by {float(prev_at) - now_epoch:.1f}s; booked {drop:.2f} CU drop as spend.",
+            }
+        new_exp = 0.0
+        new_obs = 0.0
+        new_win = round(now_epoch, 2)
+    else:
+        dt_h = max(0.0, (now_epoch - float(prev_at)) / 3600.0)
+        obs_rate = max(prev_rate, curr_rate, tracked_rate)
+        upper_rate = max(obs_rate, MAX_KNOWN_ACCEL_RATE_CU_H)
+        exp_tick = exp_credit + dt_h * upper_rate
+        obs_tick = obs_credit + dt_h * obs_rate
+        drop = round(float(prev_bal) - bal, 4)
+
+        daily_start.setdefault(day, round(float(prev_bal), 4))
+        daily_spent.setdefault(day, 0.0)
+
+        if drop > 0.0:
+            max_explainable = exp_tick + FORFEITURE_SLACK_CU
+            if drop <= max_explainable:
+                _split_amount_across_utc_days(daily_spent, win_start, now_epoch, drop)
+                # Carry unconsumed residual explainable/observed credit so split/delayed batch deductions
+                # arriving after a runtime stops are still recognized as consumption rather than forfeiture.
+                idle_cap = MAX_KNOWN_ACCEL_RATE_CU_H * 0.5
+                rem_exp = max(0.0, exp_tick - drop)
+                new_exp = round(rem_exp if obs_rate > 0.0 else min(rem_exp, idle_cap), 6)
+                new_obs = round(max(0.0, obs_tick - drop), 6)
+                new_win = win_start if new_exp > 0.0 else round(now_epoch, 2)
+            else:
+                consumed = round(min(drop, obs_tick), 4)
+                forfeited = round(max(0.0, drop - consumed), 4)
+                if consumed > 0.0:
+                    _split_amount_across_utc_days(daily_spent, win_start, now_epoch, consumed)
+                event = {
+                    "ts": round(now_epoch, 2),
+                    "at": utc_iso_now(now_epoch),
+                    "day": day,
+                    "kind": "forfeiture",
+                    "prev_balance_cu": round(float(prev_bal), 4),
+                    "new_balance_cu": bal,
+                    "drop_cu": drop,
+                    "forfeited_cu": forfeited,
+                    "consumed_cu": consumed,
+                    "explainable_max_cu": round(max_explainable, 4),
+                    "note": (
+                        f"Balance dropped by {drop:.2f} CU ({forfeited:.2f} CU classified as expiration/forfeiture, "
+                        f"{consumed:.2f} CU counted as spend)."
+                    ),
+                }
+                if day in daily_start:
+                    daily_start[day] = round(max(bal, float(daily_start[day]) - forfeited), 4)
+                else:
+                    daily_start[day] = bal
+                new_exp = 0.0
+                new_obs = 0.0
+                new_win = round(now_epoch, 2)
+        elif drop < 0.0:
+            # Top-up / grant renewal: book any observed active burn before top-up, never negative spend.
+            if obs_tick > 0.0:
+                _split_amount_across_utc_days(daily_spent, win_start, now_epoch, round(obs_tick, 4))
+            added_cu = round(bal - float(prev_bal), 4)
+            if added_cu > 0.01:
+                event = {
+                    "ts": round(now_epoch, 2),
+                    "at": utc_iso_now(now_epoch),
+                    "day": day,
+                    "kind": "top_up",
+                    "prev_balance_cu": round(float(prev_bal), 4),
+                    "new_balance_cu": bal,
+                    "delta_cu": added_cu,
+                    "note": f"Colab balance increased by +{added_cu:.2f} CU (top-up/grant).",
+                }
+            daily_start[day] = round(max(bal, float(daily_start.get(day, bal)) + added_cu), 4)
+            new_exp = 0.0
+            new_obs = 0.0
+            new_win = round(now_epoch, 2)
+        else:
+            # Balance unchanged across tick: accumulate credits for batched deductions, but cap idle drift.
+            new_obs = round(obs_tick, 6)
+            if obs_rate > 0.0:
+                new_exp = round(exp_tick, 6)
+                new_win = win_start
+            else:
+                idle_cap = MAX_KNOWN_ACCEL_RATE_CU_H * 0.5
+                new_exp = round(min(exp_tick, idle_cap), 6)
+                new_win = round(max(win_start, now_epoch - 1800.0), 2)
+
+    if mutate:
+        reg["last_balance_cu"] = bal
+        reg["last_balance_at"] = round(now_epoch, 2)
+        reg["last_burn_rate_cu_h"] = round(curr_rate, 4)
+        reg["explainable_credit_cu"] = round(new_exp, 6)
+        reg["observed_credit_cu"] = round(new_obs, 6)
+        reg["explainable_window_start"] = round(new_win, 2)
+        reg["daily_balance_start"] = daily_start
+        reg["daily_balance_spent"] = daily_spent
+        _prune_old_daily(reg["daily_balance_start"], now_epoch)
+        _prune_old_daily(reg["daily_balance_spent"], now_epoch)
+        if event is not None:
+            _append_balance_event_unlocked(reg, event)
+    return daily_spent, event
+
+
+def _record_balance_unlocked(
+    reg: dict[str, Any],
+    balance_cu: Optional[float],
+    now_epoch: float,
+    *,
+    burn_rate_cu_h: Optional[float] = None,
+) -> Optional[dict[str, Any]]:
+    _, event = _compute_balance_transition(
+        reg, balance_cu, now_epoch, burn_rate_cu_h=burn_rate_cu_h, mutate=True
+    )
+    return event
+
+
+def today_balance_warnings_unlocked(reg: dict[str, Any], now_epoch: float) -> list[str]:
+    """Return user-visible warnings for any credit forfeiture / clock-skew events on today's UTC day."""
+    day = utc_day_key(now_epoch)
+    out: list[str] = []
+    for ev in (reg.get("balance_events") or ()):
+        if not isinstance(ev, dict) or ev.get("day") != day:
+            continue
+        if ev.get("kind") in ("forfeiture", "ambiguous_clock_skew"):
+            note = str(ev.get("note") or "").strip()
+            if note and note not in out:
+                out.append(note)
+    return out[-5:]
 
 
 def effective_daily_spent_unlocked(
-    reg: dict[str, Any], now_epoch: float, *, current_balance: Optional[float] = None
+    reg: dict[str, Any],
+    now_epoch: float,
+    *,
+    current_balance: Optional[float] = None,
+    current_burn_rate: Optional[float] = None,
 ) -> float:
-    """Conservative today's UTC CU spend: max(sum of runtime estimates, observed balance drop today)."""
+    """Conservative today's UTC CU spend: max(sum of runtime estimates, observed consumption excluding forfeiture)."""
     day = utc_day_key(now_epoch)
-    est = float(reg["daily_cu"].get(day) or 0.0)
-    bal = current_balance if current_balance is not None else reg.get("last_balance_cu")
-    start_bal = reg["daily_balance_start"].get(day)
-    drop = 0.0
-    if isinstance(bal, (int, float)) and isinstance(start_bal, (int, float)):
-        drop = max(0.0, float(start_bal) - float(bal))
-    return round(max(est, drop), 4)
+    est = float((reg.get("daily_cu") or {}).get(day) or 0.0)
+    spent_map = reg.get("daily_balance_spent") if isinstance(reg.get("daily_balance_spent"), dict) else {}
+    start_map = reg.get("daily_balance_start") if isinstance(reg.get("daily_balance_start"), dict) else {}
+
+    # Read-only transition if a fresh current_balance is supplied (does NOT mutate `reg`).
+    if current_balance is not None and not isinstance(current_balance, bool) and math.isfinite(float(current_balance)):
+        sim_spent, _ = _compute_balance_transition(
+            reg, current_balance, now_epoch, burn_rate_cu_h=current_burn_rate, mutate=False
+        )
+        bal_spent = float(sim_spent.get(day) or 0.0)
+        # Backward-compatible fallback when a legacy registry (or test) populated `daily_balance_start[day]`
+        # without ever recording `daily_balance_spent[day]`:
+        if day in start_map and day not in spent_map:
+            raw_drop = max(0.0, float(start_map[day]) - float(current_balance))
+            if raw_drop <= (MAX_KNOWN_ACCEL_RATE_CU_H * 24.0 + FORFEITURE_SLACK_CU):
+                bal_spent = max(bal_spent, raw_drop)
+    else:
+        bal_spent = float(spent_map.get(day) or 0.0)
+        if day in start_map and day not in spent_map and isinstance(reg.get("last_balance_cu"), (int, float)):
+            raw_drop = max(0.0, float(start_map[day]) - float(reg["last_balance_cu"]))
+            if raw_drop <= (MAX_KNOWN_ACCEL_RATE_CU_H * 24.0 + FORFEITURE_SLACK_CU):
+                bal_spent = max(bal_spent, raw_drop)
+    return round(max(est, bal_spent), 4)
+
+
+def normalize_runtime_shape(raw: Any, *, high_mem: bool = False) -> str:
+    """Normalize server-reported runtime shape into canonical bounded label ('Standard' or 'High-RAM')."""
+    s = str(raw or "").strip()
+    if not s:
+        return "High-RAM" if high_mem else "Standard"
+    low = re.sub(r"[\s_-]+", "", s.lower())
+    if low in ("highram", "highmem", "highmemory", "hm"):
+        return "High-RAM"
+    if low in ("standard", "default", "std", "normal"):
+        return "Standard"
+    clean = re.sub(r"[^\x20-\x7e]+", "", s).strip()[:32]
+    return clean or ("High-RAM" if high_mem else "Standard")
+
+
+def job_colab_runtimes_summary(state_dir: Path, job_id: str) -> list[dict[str, Any]]:
+    """Compact per-job runtime summary (incl. accelerator & shape) for `full_result.json`."""
+    reg_path = Path(state_dir) / "colab" / "runtimes.json"
+    if not reg_path.exists():
+        return []
+    reg = _load_registry_unlocked(reg_path)
+    items: list[dict[str, Any]] = []
+    for rec in reg["runtimes"].values():
+        if not isinstance(rec, dict) or rec.get("job_id") != job_id:
+            continue
+        high_mem = bool(rec.get("high_mem"))
+        shape = normalize_runtime_shape(rec.get("shape"), high_mem=high_mem)
+        items.append({
+            "session": str(rec.get("name") or ""),
+            "accelerator": normalize_accelerator(rec.get("accelerator")),
+            "shape": shape,
+            "high_mem": high_mem,
+            "state": rec.get("state"),
+            "rate_cu_h": rec.get("rate_cu_h"),
+            "cu_spent": round(float(rec.get("cu_spent") or 0.0), 4),
+            "created_at": utc_iso_now(rec["created_at"]) if isinstance(rec.get("created_at"), (int, float)) else None,
+            "stopped_at": utc_iso_now(rec["stopped_at"]) if isinstance(rec.get("stopped_at"), (int, float)) else None,
+            "stop_reason": rec.get("stop_reason"),
+        })
+    items.sort(key=lambda r: (str(r.get("created_at") or ""), str(r.get("session") or "")))
+    return items
 
 
 def job_cu_spent(state_dir: Path, job_id: str, *, now_epoch: Optional[float] = None) -> float:
@@ -2559,7 +3276,9 @@ def create_runtime(
         with _ordered_lock(cfg.colab_runtimes_lock, _LOCK_LEVEL_RUNTIMES, timeout=15.0):
             reg = _load_registry_unlocked(cfg.colab_runtimes_file)
             _accrue_all_unlocked(reg, now1)
-            _record_balance_unlocked(reg, usage_before.balance_cu, now1)
+            _record_balance_unlocked(
+                reg, usage_before.balance_cu, now1, burn_rate_cu_h=usage_before.burn_rate_cu_h
+            )
             if ctx.job_id in reg["closed_jobs"]:
                 raise ColabPolicyError(
                     f"Job '{ctx.job_id}' Colab lease is already closed (job terminating/reaped)."
@@ -2573,7 +3292,9 @@ def create_runtime(
             job_budget = _job_budget_from_sources(reg, ctx.job_id, spec)
             reg["job_budgets"][ctx.job_id] = round(job_budget, 4)
             job_spent = float(reg["job_cu"].get(ctx.job_id) or 0.0)
-            daily_spent = effective_daily_spent_unlocked(reg, now1, current_balance=usage_before.balance_cu)
+            daily_spent = effective_daily_spent_unlocked(
+                reg, now1, current_balance=usage_before.balance_cu, current_burn_rate=usage_before.burn_rate_cu_h
+            )
 
             # Check concurrent runtime cap across tracked live + server live wf- sessions.
             tracked_active_names: set[str] = set()
@@ -2641,6 +3362,7 @@ def create_runtime(
                     else ("TPU" if acc in KNOWN_COLAB_TPU_ACCELERATORS else "DEFAULT")
                 ),
                 "high_mem": bool(high_mem),
+                "shape": "High-RAM" if high_mem else "Standard",
                 "endpoint": None,
                 "state": "creating",
                 "pid": os.getpid(),
@@ -2668,6 +3390,7 @@ def create_runtime(
         create_ok = False
         create_err: Optional[str] = None
         endpoint: Optional[str] = None
+        shape: str = "High-RAM" if high_mem else "Standard"
         rate_cu_h = est_rate
         rate_source = "fallback_estimate"
         usage_after: Optional[UsageInfo] = None
@@ -2680,20 +3403,26 @@ def create_runtime(
                 _cleanup_aborted_create(cfg, client, session_name, res_id, acc, pre_unmapped, create_err or "failed", clock)
                 raise ColabError(create_err or "colab new failed")
 
-            # Discover endpoint from sessions.json first, falling back to `colab sessions`.
+            # Discover endpoint (and server-reported shape if present) from sessions.json first, falling back to `colab sessions`.
             ent = read_cli_session_entry(session_name, cli_config=client._cli_config)
             if isinstance(ent, dict) and isinstance(ent.get("endpoint"), str) and ent["endpoint"].strip():
                 endpoint = ent["endpoint"].strip()
+                if isinstance(ent.get("shape"), str) and ent["shape"].strip():
+                    shape = ent["shape"].strip()
             else:
                 with contextlib.suppress(ColabError):
                     live_after = client.list_sessions(timeout=30.0)
                     match = next((s for s in live_after if s.name == session_name), None)
                     if match is not None:
                         endpoint = match.endpoint
+                        if match.shape:
+                            shape = normalize_runtime_shape(match.shape, high_mem=bool(high_mem))
                     else:
                         new_u = _find_new_unmapped(live_after, pre_unmapped, acc)
                         if len(new_u) == 1:
                             endpoint = new_u[0].endpoint
+                            if new_u[0].shape:
+                                shape = normalize_runtime_shape(new_u[0].shape, high_mem=bool(high_mem))
 
             with contextlib.suppress(ColabError):
                 usage_after = client.usage(timeout=20.0)
@@ -2742,6 +3471,7 @@ def create_runtime(
                 else:
                     rec["state"] = "active"
                     rec["endpoint"] = endpoint
+                    rec["shape"] = shape
                     rec["created_at"] = round(now3, 2)
                     rec["last_activity_at"] = round(now3, 2)
                     rec["last_accounted_at"] = round(now3, 2)
@@ -2749,7 +3479,9 @@ def create_runtime(
                     rec["rate_source"] = rate_source
                     rec["miss_count"] = 0
                     if usage_after is not None:
-                        _record_balance_unlocked(reg, usage_after.balance_cu, now3)
+                        _record_balance_unlocked(
+                            reg, usage_after.balance_cu, now3, burn_rate_cu_h=usage_after.burn_rate_cu_h
+                        )
                     _save_registry_unlocked(cfg.colab_runtimes_file, reg)
                     _sync_job_mirror_unlocked(reg, ctx.job_id, ctx.job_dir)
                     final_job_spent = round(float(reg["job_cu"].get(ctx.job_id) or 0.0), 4)
@@ -2793,6 +3525,7 @@ def create_runtime(
             "session": session_name,
             "job_id": ctx.job_id,
             "accelerator": acc,
+            "shape": shape,
             "endpoint": endpoint,
             "high_mem": bool(high_mem),
             "rate_cu_h": rate_cu_h,
@@ -3283,7 +4016,7 @@ def reconcile_and_reap(
     with _ordered_lock(config.colab_runtimes_lock, _LOCK_LEVEL_RUNTIMES, timeout=15.0):
         reg = _load_registry_unlocked(config.colab_runtimes_file)
         touched_jobs |= _accrue_all_unlocked(reg, now)
-        _record_balance_unlocked(reg, usage.balance_cu, now)
+        _record_balance_unlocked(reg, usage.balance_cu, now, burn_rate_cu_h=usage.burn_rate_cu_h)
 
         # Single-runtime rate calibration ONLY when the lone server assignment is our tracked runtime.
         if usage.active_assignments == 1 and len(live) == 1 and usage.burn_rate_cu_h > 0.01:
@@ -3299,7 +4032,9 @@ def reconcile_and_reap(
                             touched_jobs.add((str(rrec["job_id"]), rrec.get("job_dir")))
                     break
 
-        daily_spent = effective_daily_spent_unlocked(reg, now, current_balance=usage.balance_cu)
+        daily_spent = effective_daily_spent_unlocked(
+            reg, now, current_balance=usage.balance_cu, current_burn_rate=usage.burn_rate_cu_h
+        )
         daily_exceeded = policy.daily_cu > 0.0 and daily_spent >= policy.daily_cu
 
         # Track which endpoints belong to our active (non-historical) records (within bounded age).
@@ -3402,11 +4137,17 @@ def reconcile_and_reap(
                         touched_jobs.add((str(rrec["job_id"]), rrec.get("job_dir")))
                 continue
 
-            # Confirmed live on server -> reset miss_count & update endpoint if previously empty.
+            # Confirmed live on server -> reset miss_count & update endpoint/shape if available.
             rrec["miss_count"] = 0
             if matched_live.endpoint and not ep:
                 rrec["endpoint"] = matched_live.endpoint
                 ep = matched_live.endpoint
+            if matched_live.shape:
+                norm_sh = normalize_runtime_shape(matched_live.shape, high_mem=bool(rrec.get("high_mem")))
+                if rrec.get("shape") != norm_sh:
+                    rrec["shape"] = norm_sh
+                    if rrec.get("job_id"):
+                        touched_jobs.add((str(rrec["job_id"]), rrec.get("job_dir")))
 
             if rst == "stop_pending":
                 to_stop.append((rname, ep, str(rrec.get("stop_reason") or "retry_stop")))
@@ -3637,7 +4378,10 @@ def reconcile_and_reap(
     # Step 5: build final `active` list and `daily_spent_cu` snapshot for `colab_status.json`.
     now_end = clock()
     reg_final = _load_registry_unlocked(config.colab_runtimes_file)
-    daily_final = effective_daily_spent_unlocked(reg_final, now_end, current_balance=usage.balance_cu)
+    daily_final = effective_daily_spent_unlocked(
+        reg_final, now_end, current_balance=usage.balance_cu, current_burn_rate=usage.burn_rate_cu_h
+    )
+    balance_warnings = today_balance_warnings_unlocked(reg_final, now_end)
     active_rows: list[dict[str, Any]] = []
     seen_eps: set[str] = set()
     for s in live:
@@ -3658,9 +4402,11 @@ def reconcile_and_reap(
             seen_eps.add(s.endpoint)
         if isinstance(rec, dict):
             since_ep = rec.get("created_at") or rec.get("reserved_at")
+            shape_val = str(rec.get("shape") or s.shape or ("High-RAM" if rec.get("high_mem") else "Standard"))
             active_rows.append({
                 "name": str(rec.get("name") or s.name),
                 "accelerator": normalize_accelerator(rec.get("accelerator") or s.accelerator),
+                "shape": shape_val,
                 "job_id": rec.get("job_id"),
                 "since": utc_iso_now(since_ep) if isinstance(since_ep, (int, float)) else None,
                 "idle_min": _runtime_idle_minutes(rec, now_end),
@@ -3670,6 +4416,7 @@ def reconcile_and_reap(
             active_rows.append({
                 "name": s.name,
                 "accelerator": normalize_accelerator(s.accelerator),
+                "shape": s.shape or "Standard",
                 "job_id": None,
                 "since": None,
                 "idle_min": None,
@@ -3680,6 +4427,7 @@ def reconcile_and_reap(
         "live": live,
         "active_rows": active_rows,
         "daily_spent_cu": daily_final,
+        "balance_warnings": balance_warnings,
         "reaped": reaped,
         "pending": pending,
         "orphan_suspects": orphan_suspects,
@@ -3786,6 +4534,9 @@ def poll_colab_status_if_stale(
                 if res["non_wf_warning"]:
                     warn_parts.append(res["non_wf_warning"])
                 budget_warns = _check_budget_warnings(0.0, 0.0, float(res["daily_spent_cu"]), config.colab_daily_cu)
+                all_warns = list(budget_warns) + [
+                    w for w in (res.get("balance_warnings") or ()) if w not in budget_warns
+                ]
                 err_text = "; ".join(warn_parts) if warn_parts else None
                 record: dict[str, Any] = {
                     "balance_cu": round(usage.balance_cu, 2),
@@ -3796,8 +4547,8 @@ def poll_colab_status_if_stale(
                     "ok": not bool(res["orphan_suspects"]),
                     "error": sanitize_diagnostic(err_text, limit=300) if err_text else None,
                 }
-                if budget_warns:
-                    record["warnings"] = budget_warns
+                if all_warns:
+                    record["warnings"] = all_warns
             except Exception as exc:  # noqa: BLE001
                 if abort_event is not None and abort_event.is_set():
                     return False, prev
@@ -3850,6 +4601,8 @@ def colab_status_summary(status_file: Path, *, now_epoch: Optional[float] = None
     }
     if rec.get("error"):
         out["error"] = sanitize_diagnostic(rec.get("error"), limit=200)
+    if isinstance(rec.get("warnings"), list) and rec["warnings"]:
+        out["warnings"] = [sanitize_diagnostic(w, limit=200) for w in rec["warnings"][:5]]
     return out
 
 
@@ -3995,6 +4748,795 @@ def default_ssh_cmd(host: str, remote_cmd: str) -> list[str]:
     ]
 
 
+# Shared CVE-2025-4517-safe streaming tar extractor embedded into VM and SSH receiver scripts.
+SAFE_EXTRACT_STREAM_PY = r'''
+def safe_extract_tar_stream(
+    stream,
+    stage_dir,
+    *,
+    expect_base=None,
+    allow_symlinks=False,
+    tar_mode="r|*",
+    min_free_check=None,
+    on_file=None,
+):
+    import os as _os, shutil as _shutil, stat as _stat, tarfile as _tarfile
+
+    stage_real = _os.path.realpath(stage_dir)
+    sep = _os.sep
+    files_out = 0
+    dirs_out = 0
+    bytes_out = 0
+    since_check_bytes = 0
+    since_check_files = 0
+    pending_links = []
+
+    def _norm_member_path(raw_name):
+        nm = str(raw_name or "").replace("\\", "/")
+        while nm.startswith("./"):
+            nm = nm[2:]
+        nm = nm.rstrip("/")
+        if not nm or nm == ".":
+            return None
+        if nm.startswith("/") or (len(nm) >= 2 and nm[1] == ":" and nm[0].isalpha()):
+            raise RuntimeError("unsafe_tar_member_path")
+        parts = nm.split("/")
+        if any(p in ("", ".", "..") for p in parts):
+            raise RuntimeError("unsafe_tar_member_path")
+        if any(ord(c) < 32 or ord(c) == 127 for c in nm):
+            raise RuntimeError("unsafe_tar_member_ctrl")
+        if expect_base is not None and parts[0] != expect_base:
+            raise RuntimeError(f"unexpected_tar_root:{parts[0]}")
+        return parts
+
+    def _ensure_no_symlink_parents(parts):
+        cur = stage_real
+        for seg in parts[:-1]:
+            cur = _os.path.join(cur, seg)
+            if _os.path.islink(cur):
+                raise RuntimeError("tar_parent_symlink_escape")
+            if not _os.path.exists(cur):
+                _os.makedirs(cur, mode=0o755, exist_ok=True)
+            elif not _os.path.isdir(cur):
+                raise RuntimeError("tar_parent_not_dir")
+        out_p = _os.path.join(cur, parts[-1])
+        # Verify final containment strictly inside stage_real.
+        parent_real = _os.path.realpath(cur)
+        if parent_real != stage_real and not parent_real.startswith(stage_real + sep):
+            raise RuntimeError("tar_path_escape")
+        return out_p
+
+    with _tarfile.open(fileobj=stream, mode=tar_mode, bufsize=1048576) as tf:
+        for m in tf:
+            parts = _norm_member_path(m.name)
+            if parts is None:
+                continue
+            if m.isdev() or m.isfifo():
+                raise RuntimeError(f"refused_tar_member_type:{m.type!r}")
+            if getattr(m, "issparse", lambda: False)() or m.type == b"S":
+                raise RuntimeError("refused_sparse_tar_member")
+            if m.issym() or m.islnk():
+                if not allow_symlinks:
+                    raise RuntimeError(f"refused_tar_member_type:{m.type!r}")
+                pending_links.append(("sym" if m.issym() else "lnk", parts, str(m.linkname or "")))
+                continue
+            out_p = _ensure_no_symlink_parents(parts)
+            if m.isdir():
+                if _os.path.islink(out_p):
+                    raise RuntimeError("tar_dir_symlink_collision")
+                _os.makedirs(out_p, exist_ok=True)
+                safe_mode = ((int(m.mode) & 0o777) | 0o700) if isinstance(m.mode, int) else 0o755
+                try:
+                    _os.chmod(out_p, safe_mode)
+                except OSError:
+                    pass
+                dirs_out += 1
+            elif m.isreg():
+                if _os.path.islink(out_p) or _os.path.isdir(out_p):
+                    raise RuntimeError("tar_file_collision")
+                src_f = tf.extractfile(m)
+                if src_f is None:
+                    raise RuntimeError("tar_extractfile_none")
+                written_this = 0
+                with open(out_p, "wb") as dst_f:
+                    while True:
+                        buf = src_f.read(1048576)
+                        if not buf:
+                            break
+                        dst_f.write(buf)
+                        n = len(buf)
+                        written_this += n
+                        bytes_out += n
+                        since_check_bytes += n
+                        if tar_mode == "r|":
+                            s_in = getattr(stream, "bytes_read", getattr(stream, "n", None))
+                            if isinstance(s_in, int) and s_in > 0 and bytes_out > s_in:
+                                raise RuntimeError(f"tar_expansion_exceeded_stream:{bytes_out}>{s_in}")
+                        if min_free_check is not None and since_check_bytes >= (1024 * 1024 * 1024):
+                            min_free_check(bytes_out, files_out)
+                            since_check_bytes = 0
+                if isinstance(m.mode, int):
+                    # Strip setuid/setgid/sticky bits and never chown; ensure owner rw.
+                    safe_mode = (int(m.mode) & 0o777) | 0o600
+                    try:
+                        _os.chmod(out_p, safe_mode)
+                    except OSError:
+                        pass
+                files_out += 1
+                since_check_files += 1
+                if on_file is not None:
+                    on_file("/".join(parts), written_this)
+                if min_free_check is not None and since_check_files >= 10000:
+                    min_free_check(bytes_out, files_out)
+                    since_check_files = 0
+            else:
+                raise RuntimeError(f"refused_tar_member_type:{m.type!r}")
+
+    # Apply buffered symlinks/hardlinks LAST (only reachable when allow_symlinks=True).
+    for kind, parts, linkname in pending_links:
+        if not linkname or any(ord(c) < 32 or ord(c) == 127 for c in linkname):
+            raise RuntimeError("unsafe_tar_link_target")
+        out_p = _ensure_no_symlink_parents(parts)
+        if _os.path.lexists(out_p):
+            raise RuntimeError("tar_link_collision")
+        ln_norm = linkname.replace("\\", "/")
+        if ln_norm.startswith("/") or (len(ln_norm) >= 2 and ln_norm[1] == ":" and ln_norm[0].isalpha()):
+            raise RuntimeError("unsafe_tar_link_target")
+        if kind == "sym":
+            cand = _os.path.join(_os.path.dirname(out_p), *ln_norm.split("/"))
+            resolved = _os.path.realpath(cand)
+            if resolved != stage_real and not resolved.startswith(stage_real + sep):
+                raise RuntimeError("tar_symlink_escape")
+            _os.symlink(linkname, out_p)
+        else:
+            lparts = _norm_member_path(ln_norm)
+            if lparts is None:
+                raise RuntimeError("unsafe_tar_link_target")
+            target_p = _os.path.join(stage_real, *lparts)
+            target_real = _os.path.realpath(target_p)
+            if target_real != stage_real and not target_real.startswith(stage_real + sep):
+                raise RuntimeError("tar_hardlink_escape")
+            if _os.path.islink(target_p) or not _os.path.isfile(target_p):
+                raise RuntimeError("tar_hardlink_invalid_target")
+            _os.link(target_p, out_p)
+
+    return files_out, dirs_out, bytes_out
+'''.strip()
+
+
+def _server_safety_preamble_py(*, deny_globs: Iterable[str] = (), check_credentials: bool = True) -> str:
+    """Shared credential-denylist, hardlink-inode, and `ZTC_WF_DRIVE_DENY_GLOBS` helpers for server scripts."""
+    cfg_json = json.dumps(
+        {
+            "check_credentials": bool(check_credentials),
+            "denied_segments": sorted(_DENIED_PUSH_SEGMENTS),
+            "denied_subpaths": [list(s) for s in _DENIED_PUSH_SUBPATHS],
+            "allowed_env_templates": sorted(_ALLOWED_ENV_TEMPLATES),
+            "denied_file_exact": sorted(_DENIED_PUSH_FILE_EXACT),
+            "denied_exts": sorted(_DENIED_PUSH_EXTS),
+            "deny_globs": [str(g) for g in (deny_globs or ())],
+        },
+        ensure_ascii=True,
+    )
+    return (
+        "import json as _sjson, os as _sos, posixpath as _sppath, re as _sre, stat as _sstat\n"
+        f"_SCFG = _sjson.loads({cfg_json!r})\n"
+        "_CRED_INODES = set()\n"
+        "def _collect_cred_inodes():\n"
+        "    if not _SCFG['check_credentials']:\n"
+        "        return\n"
+        "    home = _sos.path.expanduser('~')\n"
+        "    single_files = [\n"
+        "        _sos.path.join(home, '.config', 'rclone', 'rclone.conf'),\n"
+        "        _sos.path.join(home, '.aws', 'credentials'),\n"
+        "        _sos.path.join(home, '.netrc'),\n"
+        "        _sos.path.join(home, '.git-credentials'),\n"
+        "        '/etc/shadow', '/etc/gshadow', '/etc/sudoers',\n"
+        "    ]\n"
+        "    dirs = [\n"
+        "        _sos.path.join(home, '.ssh'),\n"
+        "        _sos.path.join(home, '.config', 'colab-cli'),\n"
+        "        _sos.path.join(home, '.config', 'gcloud'),\n"
+        "        _sos.path.join(home, '.config', 'rclone'),\n"
+        "    ]\n"
+        "    for p in single_files:\n"
+        "        try:\n"
+        "            st = _sos.stat(p)\n"
+        "            if _sstat.S_ISREG(st.st_mode):\n"
+        "                _CRED_INODES.add((st.st_dev, st.st_ino))\n"
+        "        except OSError:\n"
+        "            pass\n"
+        "    for d in dirs:\n"
+        "        try:\n"
+        "            if _sos.path.isdir(d):\n"
+        "                for fn in _sos.listdir(d):\n"
+        "                    fp = _sos.path.join(d, fn)\n"
+        "                    try:\n"
+        "                        st = _sos.stat(fp)\n"
+        "                        if _sstat.S_ISREG(st.st_mode):\n"
+        "                            _CRED_INODES.add((st.st_dev, st.st_ino))\n"
+        "                    except OSError:\n"
+        "                        pass\n"
+        "        except OSError:\n"
+        "            pass\n"
+        "_collect_cred_inodes()\n"
+        "def _g2re(pat):\n"
+        "    i, n, out = 0, len(pat), ['^']\n"
+        "    while i < n:\n"
+        "        c = pat[i]\n"
+        "        if c == '*':\n"
+        "            if i + 1 < n and pat[i + 1] == '*':\n"
+        "                while i + 1 < n and pat[i + 1] == '*':\n"
+        "                    i += 1\n"
+        "                if i + 1 < n and pat[i + 1] == '/':\n"
+        "                    out.append('(?:.*/)?')\n"
+        "                    i += 2\n"
+        "                    continue\n"
+        "                out.append('.*')\n"
+        "                i += 1\n"
+        "                continue\n"
+        "            out.append('[^/]*')\n"
+        "            i += 1\n"
+        "        elif c == '?':\n"
+        "            out.append('[^/]')\n"
+        "            i += 1\n"
+        "        else:\n"
+        "            out.append(_sre.escape(c))\n"
+        "            i += 1\n"
+        "    out.append('$')\n"
+        "    return _sre.compile(''.join(out))\n"
+        "_GLOB_RULES = []\n"
+        "for _gp in _SCFG['deny_globs']:\n"
+        "    _s = str(_gp or '').strip()\n"
+        "    _low = _s.lower()\n"
+        "    if _low.startswith('drive:'):\n"
+        "        continue\n"
+        "    if _low.startswith('server:'):\n"
+        "        _s = _s[7:].strip()\n"
+        "    _pc = _s.replace('\\\\', '/')\n"
+        "    _anch = _pc.startswith('/')\n"
+        "    _ps = _pc.lstrip('/').rstrip('/')\n"
+        "    if not _ps:\n"
+        "        continue\n"
+        "    if '/' not in _ps:\n"
+        "        _GLOB_RULES.append((_gp, False, _g2re(_ps), None))\n"
+        "    else:\n"
+        "        _ep = _ps if (_anch or _ps.startswith('**/')) else ('**/' + _ps)\n"
+        "        _rx_u = None if _ps.endswith('/**') else _g2re(_ep + '/**')\n"
+        "        _GLOB_RULES.append((_gp, True, _g2re(_ep), _rx_u))\n"
+        "def _check_path_denied(p, rel_p=''):\n"
+        "    if _SCFG['check_credentials']:\n"
+        "        body = str(p or '').replace('\\\\', '/').lstrip('/')\n"
+        "        segs = [s for s in body.split('/') if s]\n"
+        "        low_segs = [s.lower() for s in segs]\n"
+        "        for s in low_segs:\n"
+        "            if s in _SCFG['denied_segments']:\n"
+        "                return f'credential_segment:{s}'\n"
+        "        for sub in _SCFG['denied_subpaths']:\n"
+        "            ln = len(sub)\n"
+        "            for idx in range(max(0, len(low_segs) - ln + 1)):\n"
+        "                if low_segs[idx:idx+ln] == sub:\n"
+        "                    return 'credential_subpath:' + '/'.join(sub)\n"
+        "        if low_segs:\n"
+        "            leaf = low_segs[-1]\n"
+        "            if (leaf in _SCFG['denied_file_exact']\n"
+        "                    or (leaf.startswith('.env.') and leaf not in _SCFG['allowed_env_templates'])\n"
+        "                    or leaf.startswith(('id_rsa.', 'id_ed25519.', 'id_ecdsa.', 'id_dsa.'))):\n"
+        "                return f'credential_file:{segs[-1]}'\n"
+        "            _, ext = _sppath.splitext(leaf)\n"
+        "            if ext in _SCFG['denied_exts']:\n"
+        "                return f'credential_ext:{ext}'\n"
+        "    if _GLOB_RULES:\n"
+        "        for cand in (p, rel_p):\n"
+        "            if not cand:\n"
+        "                continue\n"
+        "            np = _sre.sub(r'/+', '/', str(cand).replace('\\\\', '/')).strip('/')\n"
+        "            if not np:\n"
+        "                continue\n"
+        "            csegs = [s for s in np.split('/') if s]\n"
+        "            for orig_pat, has_slash, rx_e, rx_u in _GLOB_RULES:\n"
+        "                if not has_slash:\n"
+        "                    if any(rx_e.match(seg) is not None for seg in csegs):\n"
+        "                        return f'deny_glob:{orig_pat}'\n"
+        "                else:\n"
+        "                    if rx_e.match(np) is not None or (rx_u is not None and rx_u.match(np) is not None):\n"
+        "                        return f'deny_glob:{orig_pat}'\n"
+        "    return None\n"
+    )
+
+
+def _build_server_manifest_script(
+    *,
+    dereference: bool = True,
+    deny_globs: Iterable[str] = (),
+    check_credentials: bool = True,
+    max_bytes: int = 0,
+    max_entries: int = 500_000,
+) -> str:
+    """Build deterministic server-side (or Colab-side) manifest + safety validator script.
+
+    - `dereference=True` (default): follows valid symlinks with cycle detection, collects up to 10
+      dangling symlinks (`WF_ERR=dangling_symlinks`), checks credential denylist + `deny_globs` on
+      both lexical path and `realpath`, checks hardlinks against known credential file inodes,
+      refuses dereferencing into system trees (`/`, `/proc`, `/sys`, `/dev`), enforces `max_entries`,
+      and checks `max_bytes` BEFORE hashing files.
+    - `dereference=False` (`--no-dereference`): keeps safe relative intra-tree symlinks (refusing
+      absolute or escaping targets) and prefixes the manifest with `M\\tnoderef\\n` so deref and
+      noderef cache keys never collide.
+    """
+    pre = _server_safety_preamble_py(deny_globs=deny_globs, check_credentials=check_credentials)
+    deref_lit = "True" if dereference else "False"
+    max_b_lit = str(max(0, int(max_bytes)))
+    max_e_lit = str(max(1000, int(max_entries)))
+    body = f"""
+import hashlib, json, os, stat, sys
+DEREF = {deref_lit}
+MAX_BYTES = {max_b_lit}
+MAX_ENTRIES = {max_e_lit}
+_SYS_DEREF_REFUSE = ("/proc", "/sys", "/dev")
+def _is_forbidden_deref_target(rp):
+    n = str(rp or "").replace("\\\\", "/").rstrip("/") or "/"
+    if n == "/":
+        return True
+    return any(n == t or n.startswith(t + "/") for t in _SYS_DEREF_REFUSE)
+root = os.path.expanduser(sys.argv[1])
+base = os.path.basename(root.rstrip("/\\\\"))
+if os.path.islink(root):
+    if not os.path.exists(root):
+        print("WF_ERR=dangling_symlinks")
+        print("WF_DANGLING=" + json.dumps([base]))
+        print("WF_DANGLING_TOTAL=1")
+        sys.exit(3)
+    if not DEREF:
+        print("WF_ERR=unsafe_symlink_target")
+        sys.exit(3)
+if not os.path.exists(root):
+    print("WF_ERR=not_found")
+    sys.exit(2)
+real_root = os.path.realpath(root)
+if DEREF and _is_forbidden_deref_target(real_root):
+    print("WF_ERR=denied_path")
+    print("WF_DENIED=system_tree:" + real_root)
+    sys.exit(3)
+for _chk in (root, real_root):
+    _den = _check_path_denied(_chk, base)
+    if _den:
+        print("WF_ERR=denied_path")
+        print("WF_DENIED=" + _den)
+        sys.exit(3)
+
+h_all = hashlib.sha256()
+if not DEREF:
+    h_all.update(b"M\\tnoderef\\n")
+files = 0
+total_bytes = 0
+dangling = []
+dangling_total = [0]
+
+def _hash_file(fp):
+    h = hashlib.sha256()
+    sz = 0
+    with open(fp, "rb") as fh:
+        while True:
+            b = fh.read(1048576)
+            if not b:
+                break
+            h.update(b)
+            sz += len(b)
+    return h.hexdigest(), sz
+
+root_st = os.stat(root) if DEREF else os.lstat(root)
+if stat.S_ISREG(root_st.st_mode):
+    if root_st.st_nlink > 1 and (root_st.st_dev, root_st.st_ino) in _CRED_INODES:
+        print("WF_ERR=hardlink_credential_refused")
+        sys.exit(3)
+    if MAX_BYTES > 0 and int(root_st.st_size) > MAX_BYTES:
+        print("WF_ERR=too_large")
+        print(f"WF_BYTES={{int(root_st.st_size)}}")
+        sys.exit(3)
+    fh_hex, sz = _hash_file(root)
+    h_all.update(f"F\\t{{base}}\\t{{sz}}\\t{{fh_hex}}\\n".encode("utf-8"))
+    files = 1
+    total_bytes = sz
+elif stat.S_ISDIR(root_st.st_mode):
+    entries = []
+    pre_bytes = [0]
+    def _walk(cur_dir, rel_dir, anc_inodes):
+        names = sorted(os.listdir(cur_dir))
+        for nm in names:
+            if len(entries) >= MAX_ENTRIES:
+                print("WF_ERR=too_many_entries")
+                sys.exit(3)
+            full = os.path.join(cur_dir, nm)
+            rel = nm if not rel_dir else f"{{rel_dir}}/{{nm}}"
+            arc = f"{{base}}/{{rel}}"
+            is_l = os.path.islink(full)
+            if DEREF:
+                if is_l and not os.path.exists(full):
+                    dangling_total[0] += 1
+                    if len(dangling) < 10:
+                        dangling.append(arc)
+                    continue
+                st = os.stat(full)
+                rfull = os.path.realpath(full)
+                if _is_forbidden_deref_target(rfull):
+                    print("WF_ERR=denied_path")
+                    print("WF_DENIED=system_tree:" + rfull)
+                    sys.exit(3)
+                for _chk in (full, rfull):
+                    _den = _check_path_denied(_chk, arc)
+                    if _den:
+                        print("WF_ERR=denied_path")
+                        print("WF_DENIED=" + _den)
+                        sys.exit(3)
+                if stat.S_ISDIR(st.st_mode):
+                    key = (st.st_dev, st.st_ino)
+                    if key in anc_inodes:
+                        print("WF_ERR=symlink_cycle")
+                        print("WF_CYCLE=" + arc)
+                        sys.exit(3)
+                    entries.append(("D", arc, full))
+                    _walk(full, rel, anc_inodes | {{key}})
+                elif stat.S_ISREG(st.st_mode):
+                    if st.st_nlink > 1 and (st.st_dev, st.st_ino) in _CRED_INODES:
+                        print("WF_ERR=hardlink_credential_refused")
+                        sys.exit(3)
+                    pre_bytes[0] += int(st.st_size)
+                    if MAX_BYTES > 0 and pre_bytes[0] > MAX_BYTES:
+                        print("WF_ERR=too_large")
+                        print(f"WF_BYTES={{pre_bytes[0]}}")
+                        sys.exit(3)
+                    entries.append(("F", arc, full))
+                else:
+                    print("WF_ERR=special_file_refused")
+                    sys.exit(3)
+            else:
+                if is_l:
+                    tgt = os.readlink(full)
+                    tgt_n = tgt.replace("\\\\", "/")
+                    if not tgt or tgt_n.startswith("/") or (len(tgt_n) >= 2 and tgt_n[1] == ":" and tgt_n[0].isalpha()):
+                        print("WF_ERR=unsafe_symlink_target")
+                        sys.exit(3)
+                    res_t = os.path.realpath(os.path.join(cur_dir, *tgt_n.split("/")))
+                    if res_t != real_root and not res_t.startswith(real_root + os.sep):
+                        print("WF_ERR=unsafe_symlink_target")
+                        sys.exit(3)
+                    for _chk in (full, res_t):
+                        _den = _check_path_denied(_chk, arc)
+                        if _den:
+                            print("WF_ERR=denied_path")
+                            print("WF_DENIED=" + _den)
+                            sys.exit(3)
+                    entries.append(("L", arc, tgt))
+                    continue
+                st = os.lstat(full)
+                rfull = os.path.realpath(full)
+                for _chk in (full, rfull):
+                    _den = _check_path_denied(_chk, arc)
+                    if _den:
+                        print("WF_ERR=denied_path")
+                        print("WF_DENIED=" + _den)
+                        sys.exit(3)
+                if stat.S_ISDIR(st.st_mode):
+                    entries.append(("D", arc, full))
+                    _walk(full, rel, anc_inodes)
+                elif stat.S_ISREG(st.st_mode):
+                    if st.st_nlink > 1 and (st.st_dev, st.st_ino) in _CRED_INODES:
+                        print("WF_ERR=hardlink_credential_refused")
+                        sys.exit(3)
+                    pre_bytes[0] += int(st.st_size)
+                    if MAX_BYTES > 0 and pre_bytes[0] > MAX_BYTES:
+                        print("WF_ERR=too_large")
+                        print(f"WF_BYTES={{pre_bytes[0]}}")
+                        sys.exit(3)
+                    entries.append(("F", arc, full))
+                else:
+                    print("WF_ERR=special_file_refused")
+                    sys.exit(3)
+    _walk(root, "", {{(root_st.st_dev, root_st.st_ino)}})
+    if dangling_total[0] > 0:
+        print("WF_ERR=dangling_symlinks")
+        print("WF_DANGLING=" + json.dumps(dangling))
+        print(f"WF_DANGLING_TOTAL={{dangling_total[0]}}")
+        sys.exit(3)
+    entries.sort(key=lambda x: (x[1], x[0]))
+    for kind, rpath, fpath in entries:
+        if kind == "D":
+            h_all.update(f"D\\t{{rpath}}\\n".encode("utf-8"))
+        elif kind == "L":
+            h_all.update(f"L\\t{{rpath}}\\t{{fpath}}\\n".encode("utf-8"))
+        else:
+            fh_hex, sz = _hash_file(fpath)
+            h_all.update(f"F\\t{{rpath}}\\t{{sz}}\\t{{fh_hex}}\\n".encode("utf-8"))
+            files += 1
+            total_bytes += sz
+else:
+    print("WF_ERR=unsupported_type")
+    sys.exit(3)
+print(f"WF_MANIFEST={{h_all.hexdigest()}}")
+print(f"WF_FILES={{files}}")
+print(f"WF_BYTES={{total_bytes}}")
+print(f"WF_REAL={{real_root}}")
+"""
+    return pre + "\n" + body.strip()
+
+
+def _build_server_tar_stream_cmd(parent_src: str, base_src: str) -> str:
+    """Build SSH shell command launching our single-pass fd-verified tar streamer via `_REMOTE_PY_CANDIDATES`."""
+    q_args = f"--wf-tar-stream {_q_remote(parent_src)} {shlex.quote(base_src)}"
+    return (
+        'py=""; for c in ' + " ".join(_REMOTE_PY_CANDIDATES) + '; do '
+        'p="$(command -v "$c" 2>/dev/null || true)"; '
+        'if [ -n "$p" ] && [ -f "$p" ] && [ -x "$p" ]; then py="$p"; break; fi; '
+        'done; '
+        '[ -n "$py" ] || { echo "python3 not found on remote host" >&2; exit 127; }; '
+        f'exec "$py" -I - {q_args}'
+    )
+
+
+def _build_server_tar_stream_script(
+    *,
+    dereference: bool = True,
+    deny_globs: Iterable[str] = (),
+    max_entries: int = 500_000,
+) -> str:
+    """Single-traversal TOCTOU-free tar streamer: validates paths + fstat(fd) inodes and streams POSIX tar to stdout."""
+    pre = _server_safety_preamble_py(deny_globs=deny_globs, check_credentials=True)
+    deref_lit = "True" if dereference else "False"
+    max_e_lit = str(max(1000, int(max_entries)))
+    body = f"""
+import io, os, stat, sys, tarfile
+DEREF = {deref_lit}
+MAX_ENTRIES = {max_e_lit}
+_SYS_DEREF_REFUSE = ("/proc", "/sys", "/dev")
+def _is_forbidden_deref_target(rp):
+    n = str(rp or "").replace("\\\\", "/").rstrip("/") or "/"
+    if n == "/":
+        return True
+    return any(n == t or n.startswith(t + "/") for t in _SYS_DEREF_REFUSE)
+args = [a for a in sys.argv[1:] if a != "--wf-tar-stream"]
+parent_dir = os.path.expanduser(args[0])
+base_name = args[1]
+root = os.path.join(parent_dir, base_name)
+if os.path.islink(root):
+    if not os.path.exists(root):
+        sys.stderr.write(f"dangling symlink at source root: {{base_name}}\\n")
+        sys.exit(3)
+    if not DEREF:
+        sys.stderr.write(f"unsafe symlink root with --no-dereference: {{base_name}}\\n")
+        sys.exit(3)
+if not os.path.exists(root):
+    sys.stderr.write(f"source not found: {{root}}\\n")
+    sys.exit(2)
+real_root = os.path.realpath(root)
+if DEREF and _is_forbidden_deref_target(real_root):
+    sys.stderr.write(f"denied system tree: {{real_root}}\\n")
+    sys.exit(3)
+for _chk in (root, real_root):
+    _den = _check_path_denied(_chk, base_name)
+    if _den:
+        sys.stderr.write(f"denied path ({{_den}}): {{base_name}}\\n")
+        sys.exit(3)
+
+class _ExactFdReader(io.RawIOBase):
+    def __init__(self, fd, size):
+        self._fd = fd
+        self._rem = int(size)
+        self._closed = False
+    def readable(self):
+        return True
+    def read(self, n=-1):
+        if self._closed or self._rem <= 0:
+            return b""
+        want = self._rem if (n is None or n < 0) else min(int(n), self._rem)
+        out = bytearray()
+        while len(out) < want:
+            chunk = os.read(self._fd, want - len(out))
+            if not chunk:
+                raise OSError("source file truncated during tar streaming")
+            out.extend(chunk)
+        self._rem -= len(out)
+        return bytes(out)
+    def finish_check(self):
+        if self._rem != 0:
+            raise OSError("source file size mismatch during tar streaming")
+        extra = os.read(self._fd, 1)
+        if extra:
+            raise OSError("source file grew during tar streaming")
+    def close(self):
+        if not self._closed:
+            self._closed = True
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+        super().close()
+
+def _add_reg_file(tf, arcname, full_path):
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+    if not DEREF:
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(full_path, flags)
+    reader = None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise RuntimeError(f"special_file_refused:{{arcname}}")
+        if (st.st_dev, st.st_ino) in _CRED_INODES:
+            raise RuntimeError(f"hardlink_credential_refused:{{arcname}}")
+        rfull = os.path.realpath(full_path)
+        if DEREF and _is_forbidden_deref_target(rfull):
+            raise RuntimeError(f"denied_path:system_tree:{{rfull}}")
+        for _chk in (full_path, rfull):
+            _den = _check_path_denied(_chk, arcname)
+            if _den:
+                raise RuntimeError(f"denied_path:{{_den}}")
+        ti = tarfile.TarInfo(name=arcname)
+        ti.type = tarfile.REGTYPE
+        ti.size = int(st.st_size)
+        ti.mode = int(st.st_mode) & 0o777
+        ti.mtime = int(st.st_mtime)
+        reader = _ExactFdReader(fd, st.st_size)
+        fd = -1
+        tf.addfile(ti, reader)
+        reader.finish_check()
+    finally:
+        if reader is not None:
+            reader.close()
+        elif fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+def _add_dir_entry(tf, arcname, st):
+    ti = tarfile.TarInfo(name=arcname)
+    ti.type = tarfile.DIRTYPE
+    ti.size = 0
+    ti.mode = (int(st.st_mode) & 0o777) | 0o700
+    ti.mtime = int(st.st_mtime)
+    tf.addfile(ti)
+
+root_st = os.stat(root) if DEREF else os.lstat(root)
+entry_count = [0]
+with tarfile.open(fileobj=sys.stdout.buffer, mode="w|", format=tarfile.PAX_FORMAT) as tf:
+    if stat.S_ISREG(root_st.st_mode):
+        _add_reg_file(tf, base_name, root)
+    elif stat.S_ISDIR(root_st.st_mode):
+        _add_dir_entry(tf, base_name, root_st)
+        def _stream_dir(cur_dir, rel_dir, anc_inodes):
+            for nm in sorted(os.listdir(cur_dir)):
+                entry_count[0] += 1
+                if entry_count[0] > MAX_ENTRIES:
+                    raise RuntimeError("too_many_entries")
+                full = os.path.join(cur_dir, nm)
+                rel = nm if not rel_dir else f"{{rel_dir}}/{{nm}}"
+                arc = f"{{base_name}}/{{rel}}"
+                is_l = os.path.islink(full)
+                if DEREF:
+                    if is_l and not os.path.exists(full):
+                        raise RuntimeError(f"dangling_symlink:{{arc}}")
+                    st = os.stat(full)
+                    rfull = os.path.realpath(full)
+                    if _is_forbidden_deref_target(rfull):
+                        raise RuntimeError(f"denied_path:system_tree:{{rfull}}")
+                    for _chk in (full, rfull):
+                        _den = _check_path_denied(_chk, arc)
+                        if _den:
+                            raise RuntimeError(f"denied_path:{{_den}}")
+                    if stat.S_ISDIR(st.st_mode):
+                        key = (st.st_dev, st.st_ino)
+                        if key in anc_inodes:
+                            raise RuntimeError(f"symlink_cycle:{{arc}}")
+                        _add_dir_entry(tf, arc, st)
+                        _stream_dir(full, rel, anc_inodes | {{key}})
+                    elif stat.S_ISREG(st.st_mode):
+                        _add_reg_file(tf, arc, full)
+                    else:
+                        raise RuntimeError(f"special_file_refused:{{arc}}")
+                else:
+                    if is_l:
+                        tgt = os.readlink(full)
+                        tgt_n = tgt.replace("\\\\", "/")
+                        if not tgt or tgt_n.startswith("/") or (len(tgt_n) >= 2 and tgt_n[1] == ":" and tgt_n[0].isalpha()):
+                            raise RuntimeError(f"unsafe_symlink_target:{{arc}}")
+                        res_t = os.path.realpath(os.path.join(cur_dir, *tgt_n.split("/")))
+                        if res_t != real_root and not res_t.startswith(real_root + os.sep):
+                            raise RuntimeError(f"unsafe_symlink_target:{{arc}}")
+                        for _chk in (full, res_t):
+                            _den = _check_path_denied(_chk, arc)
+                            if _den:
+                                raise RuntimeError(f"denied_path:{{_den}}")
+                        ti = tarfile.TarInfo(name=arc)
+                        ti.type = tarfile.SYMTYPE
+                        ti.linkname = tgt
+                        ti.size = 0
+                        ti.mode = 0o777
+                        tf.addfile(ti)
+                        continue
+                    st = os.lstat(full)
+                    rfull = os.path.realpath(full)
+                    for _chk in (full, rfull):
+                        _den = _check_path_denied(_chk, arc)
+                        if _den:
+                            raise RuntimeError(f"denied_path:{{_den}}")
+                    if stat.S_ISDIR(st.st_mode):
+                        _add_dir_entry(tf, arc, st)
+                        _stream_dir(full, rel, anc_inodes)
+                    elif stat.S_ISREG(st.st_mode):
+                        _add_reg_file(tf, arc, full)
+                    else:
+                        raise RuntimeError(f"special_file_refused:{{arc}}")
+        _stream_dir(root, "", {{(root_st.st_dev, root_st.st_ino)}})
+    else:
+        sys.stderr.write("unsupported source file type\\n")
+        sys.exit(3)
+sys.stdout.buffer.flush()
+"""
+    return pre + "\n" + body.strip()
+
+
+def _raise_manifest_error(host: str, clean_src: str, kv: dict[str, str], rc: int, err: str, out: str) -> None:
+    """Translate server manifest validation errors into clear `ColabPolicyError` / `ColabError`."""
+    err_tag = kv.get("WF_ERR")
+    if err_tag == "dangling_symlinks":
+        items_s = ""
+        raw_d = kv.get("WF_DANGLING")
+        tot = kv.get("WF_DANGLING_TOTAL") or ""
+        if raw_d:
+            with contextlib.suppress(ValueError):
+                loaded = json.loads(raw_d)
+                if isinstance(loaded, list) and loaded:
+                    items_s = ", ".join(str(x) for x in loaded[:10])
+                    if tot.isdigit() and int(tot) > len(loaded):
+                        items_s += f" (+{int(tot) - len(loaded)} more)"
+        raise ColabPolicyError(
+            f"Refused source on {host}:{clean_src}: dangling symlink(s) detected ({items_s or 'broken target'}). "
+            "Fix or remove broken symlinks, or pass --no-dereference if links are intentionally relative."
+        )
+    if err_tag == "symlink_cycle":
+        cyc = kv.get("WF_CYCLE") or clean_src
+        raise ColabPolicyError(
+            f"Refused source on {host}:{clean_src}: directory symlink cycle detected at '{cyc}'."
+        )
+    if err_tag == "denied_path":
+        why = kv.get("WF_DENIED") or "policy denylist"
+        raise ColabPolicyError(
+            f"Refused source on {host}:{clean_src}: contains denied path/target ({why})."
+        )
+    if err_tag == "hardlink_credential_refused":
+        raise ColabPolicyError(
+            f"Refused source on {host}:{clean_src}: hardlink to a sensitive credential file detected."
+        )
+    if err_tag == "unsafe_symlink_target":
+        raise ColabPolicyError(
+            f"Refused source on {host}:{clean_src}: --no-dereference only permits relative symlinks staying inside the source tree."
+        )
+    if err_tag == "too_large":
+        raw_b = int(kv.get("WF_BYTES") or 0)
+        raise ColabPolicyError(
+            f"Refused source on {host}:{clean_src}: payload size ({raw_b / 1e9:.3f} GB) exceeds ZTC_WF_PUSH_MAX_GB "
+            "(detected before hashing). Stage large datasets in the dedicated data Drive via rclone and use `ztc-wf colab fetch --drive`."
+        )
+    if err_tag == "too_many_entries":
+        raise ColabPolicyError(
+            f"Refused source on {host}:{clean_src}: directory tree exceeds maximum entry limit (possible symlink fan-out)."
+        )
+    if err_tag in ("symlink_refused", "special_file_refused", "unsupported_type", "bad_symlink"):
+        raise ColabPolicyError(f"Refused source on {host}:{clean_src}: {err_tag}")
+    if rc != 0 or "WF_MANIFEST" not in kv:
+        why = err_tag or sanitize_diagnostic(err or out, limit=200)
+        raise ColabError(f"Failed to compute source manifest on {host}:{clean_src}: {why}")
+
+
+def _check_push_max_bytes(src_bytes: int, push_max_gb: float, *, label: str = "push") -> None:
+    if push_max_gb > 0.0 and src_bytes > int(round(push_max_gb * 1_000_000_000)):
+        raise ColabPolicyError(
+            f"Refused {label}: source payload is {src_bytes / 1e9:.3f} GB, exceeding ZTC_WF_PUSH_MAX_GB={push_max_gb:g} GB. "
+            "Stage large datasets in the dedicated data Drive via rclone and use `ztc-wf colab fetch --drive`."
+        )
+
+
 # Deterministic sorted per-file manifest script (outputs ONLY aggregate hash, count, bytes — NO file names).
 _MANIFEST_PY = r"""
 import hashlib, os, sys
@@ -4137,7 +5679,7 @@ def _remote_python_exec(
         'if [ -n "$p" ] && [ -f "$p" ] && [ -x "$p" ]; then py="$p"; break; fi; '
         'done; '
         '[ -n "$py" ] || { echo "python3 not found on remote host" >&2; exit 127; }; '
-        f'exec "$py" - {q_args}'
+        f'exec "$py" -I - {q_args}'
     )
     cmd = ssh_builder(host, remote_cmd)
     rc, out_b, err_b, timed_out, _ = _run_subprocess(
@@ -4283,6 +5825,7 @@ def push_stream(
     chunk_bytes: int = DEFAULT_STREAM_CHUNK_BYTES,
     timeout: float = 600.0,
     via: str = "auto",
+    dereference: bool = True,
     client_factory: Optional[Callable[[WorkfusionConfig, ColabPolicy], ColabClient]] = None,
     ssh_builder: Optional[SshCmdBuilder] = None,
     drive_token_provider: Optional[Callable[[], Any]] = None,
@@ -4292,10 +5835,12 @@ def push_stream(
     `via`:
       - `"auto"` (default): uses Google Drive staging when payload > 32 MiB and Drive quota project
         (or runner relay) is available; otherwise falls back to direct Jupyter chunked upload.
-      - `"drive"`: always stage via Google Drive (ephemeral cache entry deleted after fetch;
-        reuses existing permanent cache entry without deleting it).
+      - `"drive"`: always stage via Google Drive (Colab login account `ztc-wf-cache`; ephemeral entry
+        deleted after fetch; reuses existing permanent cache entry without deleting it).
       - `"direct"`: always stream directly over Jupyter Contents API chunked PUT.
 
+    Dereferences valid symlinks by default (`dereference=True`, failing clearly on dangling links/cycles);
+    pass `dereference=False` (`--no-dereference`) to preserve safe relative intra-tree symlinks.
     Verifies BOTH tar-stream SHA-256 and deterministic sorted per-file manifest SHA-256 on both ends.
     """
     _suppress_wer_dialogs()
@@ -4309,6 +5854,7 @@ def push_stream(
     canon_host = _validate_ssh_host_for_transfer(host, policy, spec)
     clean_src = validate_server_path(src, label="src")
     check_push_path_allowed(clean_src)
+    check_drive_deny_globs(clean_src, policy.drive_deny_globs, target_kind="server", label="push src")
     clean_dst = validate_colab_path(dst, allowed_roots=_ALLOWED_COLAB_DST_ROOTS, label="dst")
     parent_src, base_src = _split_remote_parent_base(clean_src)
     csize = max(MIN_STREAM_CHUNK_BYTES, min(int(chunk_bytes), MAX_STREAM_CHUNK_BYTES))
@@ -4334,26 +5880,30 @@ def push_stream(
             "push --via drive requires ZTC_WF_COLAB_QUOTA_PROJECT (or an active v1.2 runner relay with it configured)."
         )
 
-    # Compute source manifest once on SSH server (used for both auto threshold & integrity check).
+    # Compute source manifest once on SSH server (validates dangling links, cycles, cred/deny_globs, hardlinks).
     op_deadline = time.monotonic() + max(10.0, float(timeout))
+    max_b = int(round(policy.push_max_gb * 1_000_000_000)) if policy.push_max_gb > 0.0 else 0
+    manifest_script = _build_server_manifest_script(
+        dereference=bool(dereference),
+        deny_globs=policy.drive_deny_globs,
+        check_credentials=True,
+        max_bytes=max_b,
+    )
     rc_m, out_m, err_m = _remote_python_exec(
         canon_host,
-        _MANIFEST_PY,
+        manifest_script,
         [clean_src],
         ssh_builder=build_ssh,
         timeout=max(60.0, op_deadline - time.monotonic()),
     )
     kv_src = _parse_kv_lines(out_m)
-    err_tag_m = kv_src.get("WF_ERR")
-    if err_tag_m in ("symlink_refused", "special_file_refused", "unsupported_type", "bad_symlink"):
-        raise ColabPolicyError(f"Refused source on {canon_host}:{clean_src}: {err_tag_m}")
-    if rc_m != 0 or "WF_MANIFEST" not in kv_src:
-        why = err_tag_m or sanitize_diagnostic(err_m or out_m, limit=200)
-        raise ColabError(f"Failed to compute source manifest on {canon_host}:{clean_src}: {why}")
+    _raise_manifest_error(canon_host, clean_src, kv_src, rc_m, err_m, out_m)
     src_manifest = kv_src["WF_MANIFEST"]
     src_files = int(kv_src.get("WF_FILES") or 0)
     src_bytes = int(kv_src.get("WF_BYTES") or 0)
     src_real = str(kv_src.get("WF_REAL") or clean_src)
+    check_drive_deny_globs(src_real, policy.drive_deny_globs, target_kind="server", label="push src (resolved)")
+    _check_push_max_bytes(src_bytes, policy.push_max_gb, label="push")
 
     use_drive = via_clean == "drive" or (via_clean == "auto" and src_bytes > DRIVE_AUTO_THRESHOLD_BYTES and has_drive_cfg)
     if via_clean == "auto" and src_bytes > DRIVE_AUTO_THRESHOLD_BYTES and not has_drive_cfg:
@@ -4372,6 +5922,7 @@ def push_stream(
             dst=clean_dst,
             chunk_bytes=drive_chunk,
             timeout=max(120.0, float(timeout)),
+            dereference=bool(dereference),
             client_factory=client_factory,
             token_provider=drive_token_provider,
             ssh_builder=ssh_builder,
@@ -4387,14 +5938,18 @@ def push_stream(
     remote_tmp = f"/tmp/wf_xfer_{xfer_id}.tar"
 
     with _runtime_op_lease(cfg, session, "push") as renew_lease:
-        # 2. Stream `ssh host tar -cf - -C <parent> -- <base>` -> Jupyter Contents API chunked PUT in RAM.
-        tar_cmd = f"tar -cf - -C {_q_remote(parent_src)} -- {shlex.quote(base_src)}"
+        # 2. Single-pass fd-verified tar stream over SSH -> Jupyter Contents API chunked PUT in RAM.
+        tar_cmd = _build_server_tar_stream_cmd(parent_src, base_src)
+        tar_script_bytes = _build_server_tar_stream_script(
+            dereference=bool(dereference), deny_globs=policy.drive_deny_globs
+        ).encode("utf-8")
         ssh_argv = build_ssh(canon_host, tar_cmd)
         job = KillOnCloseJob()
         proc: Optional[subprocess.Popen[bytes]] = None
         err_holder: list[bytes] = []
         err_ov = [False]
         t_err: Optional[threading.Thread] = None
+        t_in: Optional[threading.Thread] = None
         stream_hasher = hashlib.sha256()
         tar_bytes_sent = 0
         chunks_sent = 0
@@ -4443,13 +5998,17 @@ def push_stream(
         try:
             proc = subprocess.Popen(
                 ssh_argv,
-                stdin=subprocess.DEVNULL,
+                stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 creationflags=_NO_WINDOW if os.name == "nt" else 0,
             )
             job.assign(proc.pid)
-            assert proc.stdout is not None and proc.stderr is not None
+            assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+            t_in = threading.Thread(
+                target=_write_stdin_bytes, args=(proc.stdin, tar_script_bytes), daemon=True
+            )
+            t_in.start()
             t_err = threading.Thread(
                 target=_drain_bounded, args=(proc.stderr, MAX_CLI_STDERR_BYTES, err_holder, err_ov), daemon=True
             )
@@ -4552,20 +6111,27 @@ def push_stream(
             transfer_elapsed = max(0.001, time.monotonic() - t0)
             stream_sha256 = stream_hasher.hexdigest()
 
-            # 3. Verify tar sha256, extract into a fresh staging dir & swap cleanly into place
-            #    (so re-pushing into an existing directory never merges stale files), then verify manifest.
+            # 3. Verify tar sha256, extract via shared CVE-2025-4517-safe extractor into a fresh
+            #    staging dir & swap cleanly into place, then verify manifest.
             push_stage_dir = f"{clean_dst.rstrip('/')}/wf_push_stage_{xfer_id}"
             push_bak_path = f"{clean_dst.rstrip('/')}/wf_push_bak_{xfer_id}"
+            verify_manifest_py = _build_server_manifest_script(
+                dereference=bool(dereference), deny_globs=(), check_credentials=False
+            )
             extract_code = (
-                "import hashlib, os, shutil, sys, tarfile\n"
+                "import hashlib, os, shutil, sys\n"
+                + SAFE_EXTRACT_STREAM_PY
+                + "\n"
                 f"tmp_tar = {remote_tmp!r}\n"
                 f"dst_dir = {clean_dst!r}\n"
                 f"stage_dir = {push_stage_dir!r}\n"
                 f"bak_path = {push_bak_path!r}\n"
                 f"base_name = {base_src!r}\n"
                 f"expect_tar = {stream_sha256!r}\n"
+                f"allow_sym = {not bool(dereference)!r}\n"
                 "swapped = False\n"
                 "moved_bak = False\n"
+                "extracted = ''\n"
                 "try:\n"
                 "    ht = hashlib.sha256()\n"
                 "    with open(tmp_tar, 'rb') as fh:\n"
@@ -4583,26 +6149,11 @@ def push_stream(
                 "    os.makedirs(stage_dir, exist_ok=True)\n"
                 "    real_dst = os.path.realpath(dst_dir)\n"
                 "    real_stage = os.path.realpath(stage_dir)\n"
-                "    with tarfile.open(tmp_tar, 'r:*') as tf:\n"
-                "        members = tf.getmembers()\n"
-                "        for m in members:\n"
-                "            if m.name.startswith('/') or '..' in m.name.split('/'):\n"
-                "                print('WF_ERR=unsafe_member_path')\n"
-                "                sys.exit(5)\n"
-                "            if m.issym() or m.islnk() or m.isdev() or m.isfifo():\n"
-                "                print('WF_ERR=unsafe_member_type')\n"
-                "                sys.exit(5)\n"
-                "            target = os.path.realpath(os.path.join(real_stage, m.name))\n"
-                "            if target != real_stage and not target.startswith(real_stage + os.sep):\n"
-                "                print('WF_ERR=member_escape')\n"
-                "                sys.exit(5)\n"
-                "        try:\n"
-                "            tf.extractall(real_stage, members=members, filter='data')\n"
-                "        except TypeError:\n"
-                "            tf.extractall(real_stage, members=members)\n"
+                "    with open(tmp_tar, 'rb') as tfh:\n"
+                "        safe_extract_tar_stream(tfh, real_stage, expect_base=base_name, allow_symlinks=allow_sym, tar_mode='r|*')\n"
                 "    staged_item = os.path.join(real_stage, base_name)\n"
                 "    extracted = os.path.join(real_dst, base_name)\n"
-                "    if not os.path.exists(staged_item):\n"
+                "    if not os.path.exists(staged_item) and not os.path.islink(staged_item):\n"
                 "        print('WF_ERR=missing_extracted_root')\n"
                 "        sys.exit(5)\n"
                 "    if os.path.exists(extracted) or os.path.islink(extracted):\n"
@@ -4611,17 +6162,17 @@ def push_stream(
                 "    os.replace(staged_item, extracted)\n"
                 "    swapped = True\n"
                 "    sys.argv = ['m', extracted]\n"
-                + "\n".join("    " + ln for ln in _MANIFEST_PY.splitlines())
-                + "\n    if moved_bak and os.path.exists(bak_path):\n"
+                + "\n".join("    " + ln for ln in verify_manifest_py.splitlines())
+                + "\n    if moved_bak and (os.path.exists(bak_path) or os.path.islink(bak_path)):\n"
                 "        if os.path.isdir(bak_path) and not os.path.islink(bak_path):\n"
                 "            shutil.rmtree(bak_path, ignore_errors=True)\n"
                 "        else:\n"
                 "            os.remove(bak_path)\n"
                 "        moved_bak = False\n"
                 "except BaseException:\n"
-                "    if moved_bak and os.path.exists(bak_path):\n"
+                "    if moved_bak and (os.path.exists(bak_path) or os.path.islink(bak_path)):\n"
                 "        try:\n"
-                "            if swapped and os.path.exists(extracted):\n"
+                "            if swapped and extracted and (os.path.exists(extracted) or os.path.islink(extracted)):\n"
                 "                if os.path.isdir(extracted) and not os.path.islink(extracted):\n"
                 "                    shutil.rmtree(extracted, ignore_errors=True)\n"
                 "                else:\n"
@@ -4678,6 +6229,7 @@ def push_stream(
                 "src_manifest_sha256": src_manifest,
                 "dst_manifest_sha256": dst_manifest,
                 "sha256_verified": True,
+                "dereference": bool(dereference),
                 "pc_disk_bytes": 0,
             }
             if drive_warning:
@@ -4690,6 +6242,8 @@ def push_stream(
                 with contextlib.suppress(subprocess.TimeoutExpired):
                     proc.wait(timeout=3)
             job.close()
+            if t_in is not None:
+                t_in.join(timeout=1.0)
             if t_err is not None:
                 t_err.join(timeout=1.0)
             if uploaded_any:
@@ -5733,6 +7287,8 @@ def list_runtimes_view(
             "name": rec.get("name"),
             "job_id": rec.get("job_id"),
             "accelerator": rec.get("accelerator"),
+            "shape": rec.get("shape") or ("High-RAM" if rec.get("high_mem") else "Standard"),
+            "high_mem": bool(rec.get("high_mem")),
             "endpoint": rec.get("endpoint"),
             "state": rec.get("state"),
             "rate_cu_h": rec.get("rate_cu_h"),
@@ -5773,7 +7329,17 @@ def usage_view(
     info = client.usage(timeout=30.0)
     now = time.time()
     reg = _load_registry_unlocked(cfg.colab_runtimes_file)
-    daily_spent = effective_daily_spent_unlocked(reg, now, current_balance=info.balance_cu)
+    daily_spent = effective_daily_spent_unlocked(
+        reg, now, current_balance=info.balance_cu, current_burn_rate=info.burn_rate_cu_h
+    )
+    _, sim_ev = _compute_balance_transition(
+        reg, info.balance_cu, now, burn_rate_cu_h=info.burn_rate_cu_h, mutate=False
+    )
+    bal_warns = today_balance_warnings_unlocked(reg, now)
+    if isinstance(sim_ev, dict) and sim_ev.get("kind") in ("forfeiture", "ambiguous_clock_skew"):
+        note = str(sim_ev.get("note") or "").strip()
+        if note and note not in bal_warns:
+            bal_warns.append(note)
     out: dict[str, Any] = {
         "ok": True,
         "balance_cu": round(info.balance_cu, 2),
@@ -5798,6 +7364,8 @@ def usage_view(
         warnings = _check_budget_warnings(0.0, 0.0, daily_spent, policy.daily_cu)
     if warnings:
         out["budget_warnings"] = warnings
+    if bal_warns:
+        out["balance_warnings"] = bal_warns
     return out
 
 
@@ -5814,13 +7382,17 @@ def format_colab_status_table(record: dict[str, Any]) -> str:
         f"Colab status @ {probed}  ({tag})  balance={bal} CU  burn={rate}/hr  daily_spent={daily} CU  active={len(active)}"
     ]
     if active:
-        lines.append(f"{'NAME':<18}  {'ACCEL':<6}  {'JOB_ID':<24}  {'IDLE_MIN':>8}  SINCE")
+        lines.append(f"{'NAME':<18}  {'ACCEL':<6}  {'SHAPE':<9}  {'JOB_ID':<24}  {'IDLE_MIN':>8}  SINCE")
         for r in active:
             if not isinstance(r, dict):
                 continue
             idle_s = f"{r['idle_min']:.1f}" if isinstance(r.get("idle_min"), (int, float)) else "-"
             lines.append(
                 f"{str(r.get('name') or '?'):<18}  {str(r.get('accelerator') or '?'):<6}  "
+                f"{str(r.get('shape') or 'Standard'):<9}  "
                 f"{str(r.get('job_id') or '(manual)'):<24}  {idle_s:>8}  {str(r.get('since') or '-')}"
             )
+    if isinstance(record.get("warnings"), list):
+        for w in record["warnings"]:
+            lines.append(f"  WARN: {w}")
     return "\n".join(lines) + "\n"
