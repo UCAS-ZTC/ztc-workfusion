@@ -26,6 +26,7 @@ from .brief_templates import expand_brief_template
 from .colab import (colab_cli_available, colab_status_summary, freeze_policy_on_submit,
                     job_cu_spent, job_has_active_runtimes, policy_to_runtime_dict,
                     reap_job_runtimes, reopen_job_colab_lease)
+from .colab_rclone import check_data_drive_health
 from .config import (DEFAULT_COLAB_BUDGET_CU, DEFAULT_PRIORITY, FUSE_MIN_TIMEOUT_S, LOCAL_ENV_STATE,
                      MAX_STALL_MINUTES, MIN_STALL_MINUTES, PACKAGE_ROOT, WorkfusionConfig,
                      clamp_stall_minutes, normalize_priority, normalize_priority_safe,
@@ -987,6 +988,7 @@ class JobManager:
                         colab_allowed=self.config.colab_allowed,
                         colab_idle_min=self.config.colab_idle_min,
                         colab_cli_prefix=self._cli_prefix(),
+                        data_drive_remote=self.config.data_drive_remote,
                         state_dir=self.config.state_dir,
                     )
                 jfiles.prompt.write_text(
@@ -3165,6 +3167,7 @@ class JobManager:
         res["colab_poll_seconds"] = self.config.colab_poll_seconds
         c_sum = colab_status_summary(self.config.colab_status_file)
         res["colab_status"] = c_sum
+        res["data_drive"] = await asyncio.to_thread(check_data_drive_health, self.config, timeout=12.0)
         res["claude_session"] = await asyncio.to_thread(_probe_claude_session_health)
         res["servers"] = srv_info["servers"]
         res["live_servers"] = srv_info["live_count"]

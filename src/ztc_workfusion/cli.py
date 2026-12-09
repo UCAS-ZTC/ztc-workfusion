@@ -16,7 +16,7 @@
   python -m ztc_workfusion.cli workstreams [KEY] [--since-days N] [--max-bytes 4000] [--rebuild] [--json]
   python -m ztc_workfusion.cli origins   [--backfill] [--state-dir DIR]  # list/backfill submitting Claude session
   python -m ztc_workfusion.cli servers   [--all] [--json] [--state-dir DIR]  # list live MCP servers & version status
-  python -m ztc_workfusion.cli colab     new|exec|upload|download|stop|list|usage|push|pull|fetch|cache|status|reap ...
+  python -m ztc_workfusion.cli colab     new|exec|upload|download|stop|list|usage|push|pull|fetch|save|drive-pull|cache|status|reap ...
 
 `wait` is meant to run as a background Bash task: Claude Code re-invokes the coordinator when it
 exits, so waiting for a Gemini job costs no coordinator turns at all.
@@ -53,6 +53,7 @@ from .colab import (
     read_colab_status,
     reconcile_and_reap,
     resolve_caller_context,
+    restore_msys_posix_path,
     stop_runtime,
     upload_to_runtime,
     usage_view,
@@ -65,6 +66,11 @@ from .colab_drive import (
     cache_verify,
     fetch_to_runtime,
     gc_drive_cache,
+)
+from .colab_rclone import (
+    drive_fetch_to_runtime,
+    handle_drive_cli,
+    register_drive_cli,
 )
 from .config import WorkfusionConfig
 from .fsutil import read_json
@@ -242,36 +248,81 @@ def main(argv: Optional[list[str]] = None) -> int:
     pc_usage.add_argument("--job-id", default=None)
     pc_usage.add_argument("--json", dest="as_json", action="store_true")
 
-    pc_push = c_sub.add_parser("push", help="stream server -> Colab (auto Drive >32 MiB or direct; zero PC disk)")
+    pc_push = c_sub.add_parser("push", help="stream server -> Colab (dereferences symlinks by default; zero PC disk)")
     pc_push.add_argument("--host", required=True)
     pc_push.add_argument("--src", required=True)
     pc_push.add_argument("-s", "--session", required=True)
     pc_push.add_argument("--dst", required=True)
-    pc_push.add_argument("--via", choices=("auto", "drive", "direct"), default="auto",
-                         help="auto (Drive when >32 MiB), drive (ephemeral Drive cache), or direct (Jupyter PUT)")
+    pc_push.add_argument(
+        "--via",
+        choices=("auto", "drive", "direct"),
+        default="auto",
+        help=(
+            "auto (Drive cache on Colab login account when >32 MiB), drive (Colab login account ztc-wf-cache; "
+            "for large datasets prefer dedicated data Drive via `fetch --drive`), or direct (Jupyter PUT)"
+        ),
+    )
+    pc_push.add_argument(
+        "--no-dereference",
+        action="store_true",
+        help="preserve safe relative intra-tree symlinks instead of dereferencing (default dereferences symlinks)",
+    )
     pc_push.add_argument("--chunk-mb", type=float, default=DEFAULT_STREAM_CHUNK_BYTES / 1_048_576.0)
     pc_push.add_argument("--timeout", type=float, default=600.0)
     pc_push.add_argument("--job-id", default=None)
     pc_push.add_argument("--json", dest="as_json", action="store_true")
 
-    pc_fetch = c_sub.add_parser("fetch", help="download a verified Google Drive cache entry into a Colab runtime")
+    pc_fetch = c_sub.add_parser(
+        "fetch",
+        help="fetch a dataset/file from the dedicated Data Drive (--drive, default wfdrive) or Colab login-account cache (--key/--name)",
+    )
     pc_fetch.add_argument("-s", "--session", required=True)
     pc_fetch_sel = pc_fetch.add_mutually_exclusive_group(required=True)
-    pc_fetch_sel.add_argument("--key", default=None, help="content manifest SHA-256 key (full or >=8-char prefix)")
-    pc_fetch_sel.add_argument("--name", default=None, help="human-readable cache alias set with `cache put --name`")
+    pc_fetch_sel.add_argument(
+        "--drive",
+        default=None,
+        help="path under ZTC_WF_DATA_DRIVE_REMOTE (default wfdrive), e.g. ztc-datasets/my_ds/part.tar or folder",
+    )
+    pc_fetch_sel.add_argument("--key", default=None, help="Colab login-account cache manifest SHA-256 key (full or >=8-char prefix)")
+    pc_fetch_sel.add_argument("--name", default=None, help="Colab login-account cache alias set with `cache put --name`")
     pc_fetch.add_argument("--dst", required=True, help="destination dir on Colab (/content/... or /tmp/...)")
-    pc_fetch.add_argument("--timeout", type=float, default=600.0)
-    pc_fetch.add_argument("--no-verify", action="store_true", help="skip post-extract manifest hash (tar SHA still checked)")
+    pc_fetch.add_argument(
+        "--map",
+        action="append",
+        default=None,
+        dest="tar_map",
+        help="repeatable <tarname>=<dir> mapping when fetching --drive tars (default extracts each tar to <dst>/<stem>/)",
+    )
+    pc_fetch.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="replace existing target dir(s) on Colab when using `fetch --drive` (refused by default)",
+    )
+    pc_fetch.add_argument("--timeout", type=float, default=None, help="timeout in seconds (default: 1800 for --drive, 600 for cache)")
+    pc_fetch.add_argument("--no-verify", action="store_true", help="skip post-extract manifest hash for cache fetch (tar SHA still checked)")
     pc_fetch.add_argument("--job-id", default=None)
     pc_fetch.add_argument("--json", dest="as_json", action="store_true")
 
-    pc_cache = c_sub.add_parser("cache", help="manage Google Drive data cache (ztc-wf-cache)")
+    register_drive_cli(c_sub)
+
+    pc_cache = c_sub.add_parser(
+        "cache",
+        help="manage Google Drive cache on the Colab login account (ztc-wf-cache; for large datasets prefer dedicated data Drive `fetch --drive`)",
+    )
     cc_sub = pc_cache.add_subparsers(dest="cache_cmd", required=True)
 
-    pcc_put = cc_sub.add_parser("put", help="stream SSH server dir directly into Google Drive cache (zero PC disk)")
+    pcc_put = cc_sub.add_parser(
+        "put",
+        help="stream SSH server dir into the Colab login account's Google Drive cache (ztc-wf-cache; dereferences symlinks by default; for dedicated data Drive use rclone + `fetch --drive`)",
+    )
     pcc_put.add_argument("--host", required=True)
     pcc_put.add_argument("--src", required=True)
     pcc_put.add_argument("--name", default=None, help="optional alias (must be unique per content key)")
+    pcc_put.add_argument(
+        "--no-dereference",
+        action="store_true",
+        help="preserve safe relative intra-tree symlinks instead of dereferencing (default dereferences symlinks)",
+    )
     pcc_put.add_argument("--chunk-mb", type=float, default=DEFAULT_DRIVE_CHUNK_BYTES / 1_048_576.0)
     pcc_put.add_argument("--timeout", type=float, default=3600.0)
     pcc_put.add_argument("--job-id", default=None)
@@ -605,6 +656,29 @@ def main(argv: Optional[list[str]] = None) -> int:
     return 1
 
 
+def _restore_cli_remote_path(raw: str) -> str:
+    restored, note = restore_msys_posix_path(raw)
+    if note:
+        sys.stderr.write(f"[ztc-wf] {note}\n")
+        sys.stderr.flush()
+    return restored
+
+
+def _restore_cli_tar_map(items: Optional[list[str]]) -> list[str]:
+    out: list[str] = []
+    for entry in items or ():
+        if "=" not in entry:
+            out.append(entry)
+            continue
+        idx = entry.find(".tar=")
+        if idx != -1:
+            k, v = entry[: idx + 4], entry[idx + 5 :]
+        else:
+            k, v = entry.split("=", 1)
+        out.append(f"{k}={_restore_cli_remote_path(v)}")
+    return out
+
+
 def _handle_colab_cli(args: argparse.Namespace, config: WorkfusionConfig, mgr: JobManager) -> int:
     subcmd = args.colab_cmd
     as_json = bool(getattr(args, "as_json", False))
@@ -704,14 +778,14 @@ def _handle_colab_cli(args: argparse.Namespace, config: WorkfusionConfig, mgr: J
 
         if subcmd == "upload":
             res = upload_to_runtime(
-                config, ctx, args.session, args.local_path, args.remote_path, timeout=float(args.timeout)
+                config, ctx, args.session, args.local_path, _restore_cli_remote_path(args.remote_path), timeout=float(args.timeout)
             )
             _print(res)
             return 0 if res.get("ok") else 1
 
         if subcmd == "download":
             res = download_from_runtime(
-                config, ctx, args.session, args.remote_path, args.local_path,
+                config, ctx, args.session, _restore_cli_remote_path(args.remote_path), args.local_path,
                 max_mb=float(args.max_mb), timeout=float(args.timeout),
             )
             _print(res)
@@ -740,20 +814,49 @@ def _handle_colab_cli(args: argparse.Namespace, config: WorkfusionConfig, mgr: J
             cbytes = int(max(0.25, float(args.chunk_mb)) * 1_048_576)
             res = push_stream(
                 config, ctx,
-                host=args.host, src=args.src, session=args.session, dst=args.dst,
-                chunk_bytes=cbytes, timeout=float(args.timeout), via=str(args.via),
+                host=args.host,
+                src=_restore_cli_remote_path(args.src),
+                session=args.session,
+                dst=_restore_cli_remote_path(args.dst),
+                chunk_bytes=cbytes,
+                timeout=float(args.timeout),
+                via=str(args.via),
+                dereference=not bool(args.no_dereference),
             )
             _print(res)
             return 0
 
         if subcmd == "fetch":
-            res = fetch_to_runtime(
-                config, ctx,
-                session=args.session, key=args.key, name=args.name, dst=args.dst,
-                timeout=float(args.timeout), verify_manifest=not bool(args.no_verify),
-            )
+            clean_dst = _restore_cli_remote_path(args.dst)
+            if args.drive is not None:
+                eff_to = float(args.timeout) if args.timeout is not None else 1800.0
+                clean_drive = _restore_cli_remote_path(str(args.drive)).lstrip("/")
+                res = drive_fetch_to_runtime(
+                    config, ctx,
+                    session=args.session,
+                    drive_path=clean_drive,
+                    dst=clean_dst,
+                    tar_map=_restore_cli_tar_map(args.tar_map),
+                    overwrite=bool(args.overwrite),
+                    timeout=eff_to,
+                )
+            else:
+                if args.tar_map:
+                    raise ColabPolicyError("--map is only supported with `fetch --drive`.")
+                eff_to = float(args.timeout) if args.timeout is not None else 600.0
+                res = fetch_to_runtime(
+                    config, ctx,
+                    session=args.session, key=args.key, name=args.name, dst=clean_dst,
+                    timeout=eff_to, verify_manifest=not bool(args.no_verify),
+                )
             _print(res)
             return 0 if res.get("ok") else 1
+
+        drive_rc = handle_drive_cli(
+            args, config, ctx, restore_path_fn=_restore_cli_remote_path, print_json_fn=_print
+        )
+        if drive_rc is not None:
+            return drive_rc
 
         if subcmd == "cache":
             cc = args.cache_cmd
@@ -761,8 +864,12 @@ def _handle_colab_cli(args: argparse.Namespace, config: WorkfusionConfig, mgr: J
                 cbytes = int(max(0.25, float(args.chunk_mb)) * 1_048_576)
                 res = cache_put(
                     config, ctx,
-                    host=args.host, src=args.src, name=args.name,
-                    chunk_bytes=cbytes, timeout=float(args.timeout),
+                    host=args.host,
+                    src=_restore_cli_remote_path(args.src),
+                    name=args.name,
+                    chunk_bytes=cbytes,
+                    dereference=not bool(args.no_dereference),
+                    timeout=float(args.timeout),
                 )
                 _print(res)
                 return 0
@@ -795,7 +902,10 @@ def _handle_colab_cli(args: argparse.Namespace, config: WorkfusionConfig, mgr: J
             cbytes = int(max(0.25, float(args.chunk_mb)) * 1_048_576)
             res = pull_stream(
                 config, ctx,
-                session=args.session, src=args.src, host=args.host, dst=args.dst,
+                session=args.session,
+                src=_restore_cli_remote_path(args.src),
+                host=args.host,
+                dst=_restore_cli_remote_path(args.dst),
                 chunk_bytes=cbytes, overwrite=bool(args.overwrite), timeout=float(args.timeout),
             )
             _print(res)
