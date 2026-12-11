@@ -354,7 +354,7 @@ python -m ztc_workfusion.cli notes      [--workspace DIR] [--accept ID... --to F
 python -m ztc_workfusion.cli workstreams [KEY] [--since-days 7] [--max-bytes 4000] [--rebuild] [--json]
 python -m ztc_workfusion.cli origins    [--backfill] [--state-dir DIR]     # 列出/回填各任务对应的 Claude 对话
 python -m ztc_workfusion.cli servers    [--all] [--json] [--state-dir DIR] # 列出存活 MCP 服务、版本、陈旧状态与重连提示
-python -m ztc_workfusion.cli colab      new|exec|upload|download|stop|list|usage|push|pull|fetch|save|drive-pull|cache|status|reap ...  # 管理本任务名下 Colab 运行时、专用数据 Drive 与中继
+python -m ztc_workfusion.cli colab      new|exec|upload|download|stop|list|usage|push|pull|fetch|save|drive-push|drive-pull|cache|status|reap ...  # 管理本任务名下 Colab 运行时、专用数据 Drive 与中继
 ```
 `colab` 子命令常用形式（`--json` 放在子命令之后；在 Git Bash / MSYS 下建议加 `MSYS_NO_PATHCONV=1`，工具也会自动识别并还原被 MSYS 改写的远端 POSIX 路径；退出码 `0` 成功 / `1` 运行时或网络错误 / `2` 策略、预算、归属或 `write_scope` 拒绝）：
 ```bash
@@ -363,7 +363,8 @@ ztc-wf colab exec       -s wf-<short>-1 (-c CODE | -f script.py) [--timeout 60] 
 ztc-wf colab upload     -s wf-<short>-1 <local_file> /content/<dst> [--json]
 ztc-wf colab download   -s wf-<short>-1 /content/<src> <local_file> [--max-mb 50] [--json]   # worker 模式下目标须在 job_dir 内
 ztc-wf colab fetch      -s wf-<short>-1 --drive ztc-datasets/<path> --dst /content/data [--map a.tar=/content/a ...] [--overwrite] [--timeout 1800] [--json]
-ztc-wf colab save       -s wf-<short>-1 --src /content/out --drive ztc-results/<job_id>/out [--allow-datasets] [--timeout 1800] [--json]
+ztc-wf colab save       -s wf-<short>-1 --src /content/out --drive ztc-results/<job_id>/out [--overwrite] [--timeout 1800] [--json]
+ztc-wf colab drive-push --host gpu-box (--src /path/on/server | --base /dir --names a b) --drive ztc-datasets/<ds>/<name>.tar [--overwrite] [--no-dereference] [--timeout 0] [--json]
 ztc-wf colab drive-pull --drive ztc-results/<job_id>/out --host gpu-box --dst /path/in/write_scope [--overwrite] [--timeout 1800] [--json]
 ztc-wf colab push       --host gpu-box --src /path/on/server -s wf-<short>-1 --dst /content/in [--via auto|drive|direct] [--no-dereference] [--timeout 600] [--json]
 ztc-wf colab pull       -s wf-<short>-1 --src /content/out --host gpu-box --dst /path/in/write_scope [--overwrite] [--timeout 600] [--json]
@@ -379,6 +380,11 @@ ztc-wf colab usage      [--job-id ID] [--json]
 ztc-wf colab status     [--refresh] [--json]
 ztc-wf colab reap       [--job-id ID] [--json]
 ```
+> **v1.5.0 worker 专用数据 Drive 写权限与 `drive-push`（零 PC 磁盘直推）**：
+> - **默认全写模式（`ZTC_WF_DRIVE_WORKER_WRITE=full` 默认 / `results`）**：默认允许 worker 通过 `ztc-wf colab save` 和 `drive-push` 写入专用数据 Drive（`ZTC_WF_DATA_DRIVE_REMOTE`）下的 `ztc-datasets/` 与 `ztc-results/`（约定：新数据集放在 `ztc-datasets/<dataset>/...`，任务产物放在 `ztc-results/<job_id>/...`；不再需要 `--allow-datasets`，传入时静默兼容）。该设置随任务冻结到 `spec.json` 与 `colab/policy.json`，并按 `frozen AND current` 严格取严（旧版未含该键的冻结策略自动 fail-closed 回退为 `results`，设为 `results` 时恢复 v1.4 仅允许写入本任务 `ztc-results/<job_id>/` 的限制）。任务书前导自动反映本任务实际生效的写权限。
+> - **全模式保留的保护**：仅限专用数据 Drive 远端；`ZTC_WF_DRIVE_DENY_GLOBS` 覆盖 Drive 目标路径、服务器源路径、tar 成员列表及预打包压缩包（`.tar` / `.tar.gz` / `.tgz` / `.zip`）内部成员（启用 deny globs 时拒绝无法检视的压缩格式如 `.7z`/`.rar`）；禁止静默覆盖且不提供用户可调用的 Drive 删除（`save` 仅在本任务 `ztc-results/<own_job_id>/` 内保持按校验变更替换，写入 `ztc-datasets/` 或其他任务 `ztc-results/` 时若文件已存在则未传 `--overwrite` 直接拒绝，并以 `--ignore-existing` + 事后 `rclone check` 拦截并发覆盖；`drive-push` 未传 `--overwrite` 时拒绝已有文件或目录）；`read_only` 任务一律拒绝；全链路零凭据泄露。
+> - **`drive-push`（SSH 服务器 → PC 内存 → 专用数据 Drive，零 PC 磁盘）**：支持目录（`--src <dir>`）、多子路径（`--base <dir> --names a b ...`）与单文件（`--src <file>`，非 `.tar` 目标或 `.tar` 源推向 `.tar` 目标均原样流式传输，绝不二次打包）；默认解引用符号链接（悬空链接一次列全，目录环/凭证路径/系统树越界直接拒绝，可选 `--no-dereference`），遵循 `ZTC_WF_PUSH_MAX_GB` 与 `rclone about` 剩余空间预检；通过唯一同级暂存对象 `.ztc-partial-<id>-<basename>` 写入，完成**三方 MD5 一致性校验（服务器流尾部 == PC 流中计算 == Drive 暂存对象）**后以 `rclone moveto` 原子提升，任何中断/出错/不匹配仅删除该暂存对象（绝不触碰原目标）；默认 `--timeout 0` 不设固定墙钟上限（由停滞看门狗 `ZTC_WF_PUSH_STALL_S` 默认 600 s 与取消信号兜底，非 `--json` 模式下每 ~30 s 输出进度），在 worker 内自动通过 `ColabExecRelay`（`drive_push`）代理执行。
+>
 > **v1.4.0 专用数据 Drive（`colab_rclone.py`）与五项现场修复**：
 > - **专用数据 Drive 主路径（默认 `wfdrive`，可通过 `ZTC_WF_DATA_DRIVE_REMOTE` 修改）**：面向大数据集与训练产物（`ztc-datasets/`、`ztc-results/<job_id>/`），与 Colab 登录账号上的 `ztc-wf-cache`（`cache put` / `push --via drive`）彻底分离，不挤占个人 Colab 登录账号的 15 GB 空间。可在 `wf_health_check` 的 `data_drive` 字段查看远端可用性、空间与 `invalid_grant` 重授权提示（运行 `rclone config reconnect <remote>:`）。
 > - **零泄露凭证投递与锁定版本 rclone 安装**：仅在 `fetch --drive` / `save` 首次使用时，从宿主 `rclone config dump` 提取**仅含数据 Drive 单节**的最小 `rclone.conf`，通过纯 HTTPS Jupyter Contents API 写入远端临时暂存目录并原子落盘到 `0600` 的 `/tmp/.wf/rclone.conf`（随后覆零并删除暂存目录；绝不出现在 `exec` 代码、历史、日志、状态或回执中，独立撤销仅影响该远端）；同时按宿主同版本号（严格 `vX.Y.Z`）下载官方 `linux-amd64` 压缩包，经 `downloads.rclone.org` 与 GitHub Releases 双源 `SHA256SUMS` 一致性校验后幂等安装至 `/content/.wf/rclone`。在 `agy` worker 内所有 `fetch --drive` / `save` / `drive-pull` 均通过 v1.4.0 `ColabExecRelay`（`heartbeat.json` 广播 `capabilities`）在代理外部代执行；若遇旧版 runner（无 v1.4 能力）直接 fail-closed 拒绝，绝不在代理内直连或透传 `SSL_CERT_FILE`。
@@ -636,10 +642,12 @@ ztc-wf colab reap       [--job-id ID] [--json]
 | `ZTC_WF_COLAB_QUOTA_PROJECT` | 空 | 可选 Google 公共 API 配额项目 ID（如 `my-quota-project`，切勿提交真实值，建议写在 `local.env`）；使用 Drive 数据缓存（`cache` / `fetch` / `push --via drive`）时必填（需启用 Drive API 并具备 `serviceusage.services.use`）；`repr()` 隐藏、`wf_health_check` 仅暴露布尔值 `colab_quota_project_set`，用于 `x-goog-user-project` 请求头及诊断输出自动脱敏 |
 | `ZTC_WF_DRIVE_CACHE_GB` | 2000 | Colab 登录账号 Google Drive 数据缓存（`ztc-wf-cache`）十进制 GB 上限（0–100000，默认 `2000`；建议按账号容量调低如 `200`）；计入在途预留与回收站缓存文件，超出直接拒绝 `cache put`（退出码 `2`，绝不静默淘汰） |
 | `ZTC_WF_DATA_DRIVE_REMOTE` | `wfdrive` | 专用数据 Drive 的 rclone 远端名（字母/数字/`-`/`_`，1–64 字符；设为 `off`/`none`/`-` 可关闭专用数据 Drive 路径） |
+| `ZTC_WF_DRIVE_WORKER_WRITE` | `full` | worker 对专用数据 Drive 的写权限：`full`（默认，可写 `ztc-datasets/` 与 `ztc-results/`，仍受不静默覆盖、无删除、`ZTC_WF_DRIVE_DENY_GLOBS` 与 `read_only` 约束）或 `results`（仅可写本任务 `ztc-results/<job_id>/`）；随任务冻结并按 `frozen AND current` 取严，非法值或旧冻结策略 fail-closed 为 `results` |
 | `ZTC_WF_RCLONE` | PATH 或 Winget 目录中的 `rclone` | 本机 `rclone` 可执行文件路径（Windows 排除 CWD 并拒绝 `.bat`/`.cmd`；设为 `off`/`none`/`-` 关闭） |
 | `ZTC_WF_RCLONE_CONFIG` | `rclone` 默认配置路径 | 可选自定义 `rclone.conf` 路径（用于提取最小单节数据远端配置） |
-| `ZTC_WF_DRIVE_DENY_GLOBS` | 空 | 逗号分隔的禁止上传路径通配符（支持 `server:` / `drive:` 前缀、段名或 `**`，例如 `server:**/test_set/**,**/secrets/**`）；命中时拒绝 `push`、`cache put` 及 `save` 上传到任意 Drive |
-| `ZTC_WF_PUSH_MAX_GB` | `0`（不限制） | `push` 与 `cache put` 单次从服务器推送的可选十进制 GB 上限（0–100000，`0` 不限制，建议按需设如 `50` 防误推超大目录） |
+| `ZTC_WF_DRIVE_DENY_GLOBS` | 空 | 逗号分隔的禁止上传路径通配符（支持 `server:` / `drive:` 前缀、段名或 `**`，例如 `server:**/test_set/**,**/secrets/**`）；命中时拒绝 `push`、`cache put`、`save` 与 `drive-push`（含 tar 成员与预打包压缩包内部成员）上传到任意 Drive |
+| `ZTC_WF_PUSH_MAX_GB` | `0`（不限制） | `push`、`cache put` 与 `drive-push` 单次从服务器推送的可选十进制 GB 上限（0–100000，`0` 不限制，建议按需设如 `50` 防误推超大目录） |
+| `ZTC_WF_PUSH_STALL_S` | `600` | `drive-push` 传输无字节进展的停滞看门狗秒数（默认 600 s，上限 86400 s；`0` 关闭，配合默认 `--timeout 0` 防大文件死挂） |
 | `ZTC_WF_VERIFY_REMOTE` | 1 | 核对时是否 ssh 到服务器（md5、队列、日志） |
 | `ZTC_WF_RULES_FILE` | 空（自动查找 `<workspace>/.workfusion/rules.json`） | 可选的研究护栏 JSON 文件路径（不入库；设 `off`/`none`/`-` 可关闭） |
 | `ZTC_WF_LOCAL_ENV` | `<repo>/local.env` | 本机配置文件路径（不入库；文件里的值只在环境变量未设置时生效；设 `off`/`none`/`-` 可关闭） |
