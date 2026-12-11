@@ -313,7 +313,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     pcc_put = cc_sub.add_parser(
         "put",
-        help="stream SSH server dir into the Colab login account's Google Drive cache (ztc-wf-cache; dereferences symlinks by default; for dedicated data Drive use rclone + `fetch --drive`)",
+        help="stream SSH server dir into the Colab login account's Google Drive cache (ztc-wf-cache; dereferences symlinks by default; for dedicated data Drive use `drive-push` + `fetch --drive`)",
     )
     pcc_put.add_argument("--host", required=True)
     pcc_put.add_argument("--src", required=True)

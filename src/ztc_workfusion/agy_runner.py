@@ -138,6 +138,7 @@ def build_prompt_document(
     colab_idle_min: Optional[float] = None,
     colab_cli_prefix: Optional[str] = None,
     data_drive_remote: Optional[str] = None,
+    drive_worker_write: str = "results",
     state_dir: Optional[Path] = None,
 ) -> str:
     """UTF-8 task brief written to <job_dir>/prompt.md (avoids the Windows command-line limit).
@@ -368,12 +369,34 @@ def build_prompt_document(
         cli_cmd = colab_cli_prefix or "ztc-wf"
         sd_flag = f' --state-dir "{state_dir.as_posix()}"' if state_dir is not None else ""
         dd_name = data_drive_remote or "wfdrive"
+        dww = "full" if str(drive_worker_write or "").strip().lower() == "full" else "results"
         colab_header = (
             f"- Colab GPU backend: ENABLED (job cap `{bud_str}` CU | daily cap `{daily_str}` CU | "
             f"max concurrent `{max_rt_str}` | allowed: `{allowed_str}` | idle reaper: `{idle_str}` min"
-            + (f" | data Drive: `{dd_name}`" if data_drive_remote is not None else "")
+            + (f" | data Drive: `{dd_name}` (worker write: `{dww}`)" if data_drive_remote is not None else "")
             + ")\n"
         )
+        if dww == "full":
+            drive_write_bullet = (
+                f"  - **Save outputs & checkpoints (full data-Drive write)**: `save -s <S> --src /content/out --drive ztc-results/{job_id}/<sub> [--overwrite]` — "
+                "`rclone copy --checksum`; this job has full data-Drive write access: you may write under `ztc-datasets/` and `ztc-results/` "
+                f"(put new data sets under `ztc-datasets/<dataset>/...`, job outputs under `ztc-results/{job_id}/...`). "
+                f"Existing files outside your own `ztc-results/{job_id}/` are never overwritten without `--overwrite`, and there is no user-callable Drive delete.\n"
+                "  - **Push server data to Data Drive (ZERO PC disk)**: "
+                "`drive-push --host <host> (--src <remote_dir_or_file> | --base <dir> --names <a b ...>) --drive ztc-datasets/<dataset>/<name>.tar [--overwrite] [--no-dereference]` — "
+                "streams SSH server -> PC RAM -> dedicated Data Drive (`rclone rcat`) via a temp sibling object with triple MD5 verification (Server == PC == Drive) "
+                "before promotion, and cleans only its temp object on error/mismatch. `--src` directory or `--base`+`--names` produces a `.tar`; a single non-tar file streams raw "
+                "(and a single `.tar` pushed to a `.tar` target streams raw without double-tarring). Refuses overwriting existing Drive objects without `--overwrite` and enforces `ZTC_WF_DRIVE_DENY_GLOBS`.\n"
+            )
+        else:
+            drive_write_bullet = (
+                f"  - **Save outputs & checkpoints (results-only mode)**: `save -s <S> --src /content/out --drive ztc-results/{job_id}/<sub>` — "
+                "`rclone copy --checksum`; `ztc-datasets/` is read-only and workers may only write under "
+                f"`ztc-results/{job_id}/`.\n"
+                "  - **Push server data to Data Drive (ZERO PC disk, results-only mode)**: "
+                f"`drive-push --host <host> (--src <remote_dir_or_file> | --base <dir> --names <a b ...>) --drive ztc-results/{job_id}/<name>.tar [--overwrite] [--no-dereference]` — "
+                "streams SSH server -> PC RAM -> dedicated Data Drive with triple MD5 check and no silent overwrite (`ztc-datasets/` is read-only in this job).\n"
+            )
         colab_section = (
             "\n## Google Colab supplementary GPU backend\n\n"
             "Google Colab is enabled for this job as a supplementary GPU backend. **ALWAYS use ONLY `ztc-wf colab ...`** "
@@ -386,7 +409,7 @@ def build_prompt_document(
             "`exec -s <S> [-f script.py | -c code] [--timeout 60] [--wall-timeout 120]`, "
             "`upload -s <S> <local> /content/...`, `download -s <S> /content/... <local_in_job_dir>`, "
             "`stop -s <S>`, `list`, `usage`.\n"
-            "- **Runner relay inside worker shells**: `colab exec`, `fetch --drive`, `save`, `drive-pull`, and `cache` "
+            "- **Runner relay inside worker shells**: `colab exec`, `fetch --drive`, `save`, `drive-push`, `drive-pull`, and `cache` "
             "automatically route through the runner's file-based relay (`<job_dir>/colab_relay/`) so WebSocket and "
             "rclone/Drive calls run outside `agy`'s proxy (NEVER unset or bypass `HTTP_PROXY`/`HTTPS_PROXY`, and NEVER "
             "run credential-bearing `rclone` directly inside your worker shell). Interactive `colab ssh` is unsupported in "
@@ -400,9 +423,7 @@ def build_prompt_document(
             "automatically, pre-checks runtime disk (+10% margin), streams `.tar` directly from Drive with MD5 check "
             "(deletes partial extraction on mismatch), and in folder mode extracts each `.tar` into `--map` or "
             "`<dst>/<stem>/` (never blindly merging) while copying non-tar files with `rclone copy --checksum`.\n"
-            f"  - **Save outputs & checkpoints**: `save -s <S> --src /content/out --drive ztc-results/{job_id}/<sub>` — "
-            "`rclone copy --checksum`; `ztc-datasets/` is read-only and workers may only write under "
-            f"`ztc-results/{job_id}/`.\n"
+            f"{drive_write_bullet}"
             "  - **Checkpoint / resume pattern (for long runs)**: save compact checkpoints periodically (e.g. every N epochs "
             f"or ~15-30 min) to `ztc-results/{job_id}/ckpt/` via `{cli_cmd} colab save` (always use `ztc-wf colab save` "
             "rather than invoking `/content/.wf/rclone` directly), and keep checkpoints small. Note the comparison rule below "

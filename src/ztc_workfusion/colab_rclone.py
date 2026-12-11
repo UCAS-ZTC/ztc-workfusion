@@ -29,6 +29,7 @@ from the Colab login account's Drive (`ztc-wf-cache`):
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import dataclasses
 import hashlib
@@ -53,6 +54,7 @@ from typing import Any, Callable, Iterable, Optional
 
 from .config import (
     DATA_DRIVE_REMOTE_RE,
+    DEFAULT_PUSH_STALL_SECONDS,
     WorkfusionConfig,
     normalize_data_drive_remote,
     resolve_default_rclone,
@@ -914,6 +916,8 @@ def normalize_drive_path(
     *,
     remote: Optional[str] = None,
     allow_root: bool = False,
+    reject_trailing_slash: bool = False,
+    reject_stray_colon: bool = False,
     label: str = "--drive",
 ) -> str:
     """Validate and normalize a path under the dedicated Data Drive remote."""
@@ -928,13 +932,18 @@ def normalize_drive_path(
         raise ColabPolicyError(f"{label} must use forward slashes ('/'), got {raw!r}.")
     if ":" in s:
         pref, rest = s.split(":", 1)
-        if remote and pref == remote:
-            s = rest
-        else:
-            raise ColabPolicyError(
-                f"{label} '{raw}' specifies remote '{pref}:' which does not match configured "
-                f"ZTC_WF_DATA_DRIVE_REMOTE={remote!r} (pass path under the remote without '<other>:')."
-            )
+        if "/" not in pref:
+            if remote and pref == remote:
+                s = rest
+            else:
+                raise ColabPolicyError(
+                    f"{label} '{raw}' specifies remote '{pref}:' which does not match configured "
+                    f"ZTC_WF_DATA_DRIVE_REMOTE={remote!r} (pass path under the remote without '<other>:')."
+                )
+    if reject_stray_colon and ":" in s:
+        raise ColabPolicyError(f"Unsafe {label}: unexpected ':' in path {raw!r}.")
+    if reject_trailing_slash and s.endswith("/"):
+        raise ColabPolicyError(f"Invalid {label}: object path must not end with '/': {raw!r}.")
     s = re.sub(r"/+", "/", s).strip("/")
     if not s:
         if allow_root:
@@ -946,6 +955,14 @@ def normalize_drive_path(
     if any(seg in ("", ".", "..") for seg in segs):
         raise ColabPolicyError(f"Unsafe {label}: must not contain '.' or '..': {raw!r}.")
     return "/".join(segs)
+
+
+def _redact_host_user(host: str) -> str:
+    """Strip any `user@` prefix from an SSH host string before emitting errors or audit logs."""
+    s = str(host or "").strip()
+    if "@" in s:
+        return s.rsplit("@", 1)[-1]
+    return s
 
 
 def _validate_fetch_dst(path: str, *, label: str = "dst") -> str:
@@ -1005,7 +1022,7 @@ def inspect_drive_target(
         ["lsjson", "--stat", "--hash", target],
         config=config, policy=policy, timeout=timeout, extra_secrets=extra_secrets,
     )
-    if rc == 3:
+    if rc in (3, 4) or (rc == 0 and out.strip() in ("", "null")):
         raise ColabError(f"Data Drive path not found: '{target}'.")
     if rc != 0:
         raise ColabError(_format_rclone_err(f"rclone lsjson --stat failed on '{target}'", rc, err, remote, extra_secrets))
@@ -1633,6 +1650,10 @@ def _launch_detached_vm_script(
                     limit=280,
                     extra_secrets=extra_secrets,
                 )
+                if st_obj.get("error_kind") == "policy":
+                    from .colab import ColabPolicyError
+
+                    raise ColabPolicyError(f"Colab Data Drive {label} refused on '{session}': {err_txt}")
                 raise ColabError(f"Colab Data Drive {label} failed on '{session}': {err_txt}")
             succeeded = True
             return st_obj
@@ -1855,27 +1876,83 @@ def drive_fetch_to_runtime(
 
 # ---------------------------------------------------------------------------- `save` (runtime -> Data Drive)
 
+def _is_own_job_results_target(rel_drive: str, job_id: Optional[str]) -> bool:
+    """True iff `rel_drive` is strictly under `ztc-results/<job_id>/` (or exact `ztc-results/<job_id>`)."""
+    jid = str(job_id or "").strip()
+    if not jid:
+        return False
+    segs = [s for s in rel_drive.split("/") if s]
+    return len(segs) >= 2 and segs[0].lower() == "ztc-results" and segs[1] == jid
+
+
+def _check_drive_write_target(
+    rel_drive: str,
+    *,
+    policy: Any,
+    op_name: str = "save",
+    enforce_worker_job_id: Optional[str] = None,
+    allow_datasets: bool = False,
+) -> None:
+    """Enforce v1.5 Data Drive write permission matrix (`ZTC_WF_DRIVE_WORKER_WRITE=full|results`)."""
+    from .colab import ColabPolicyError
+
+    segs = [s for s in rel_drive.split("/") if s]
+    if not segs:
+        raise ColabPolicyError(f"Refused `{op_name}`: empty Drive destination path.")
+    top_low = segs[0].lower()
+    if top_low in ("ztc-datasets", "ztc-results") and len(segs) < 2:
+        raise ColabPolicyError(
+            f"Refused `{op_name} --drive {rel_drive}`: pass a dataset or job subpath under '{segs[0]}/'."
+        )
+    dww = str(getattr(policy, "drive_worker_write", "results") or "results").strip().lower()
+    is_datasets = top_low == "ztc-datasets"
+
+    if enforce_worker_job_id:
+        if dww == "full":
+            # Full mode: worker may write anywhere on the dedicated Data Drive that a coordinator may.
+            return
+        # Results mode (and legacy frozen dicts without drive_worker_write): strict v1.4 confinement.
+        if is_datasets:
+            raise ColabPolicyError(
+                f"Refused worker `{op_name} --drive {rel_drive}`: 'ztc-datasets/' is read-only under "
+                f"ZTC_WF_DRIVE_WORKER_WRITE=results. Write under 'ztc-results/{enforce_worker_job_id}/...'."
+            )
+        if not _is_own_job_results_target(rel_drive, enforce_worker_job_id):
+            raise ColabPolicyError(
+                f"Refused worker `{op_name} --drive {rel_drive}`: workers may only write under "
+                f"'ztc-results/{enforce_worker_job_id}/...' (ZTC_WF_DRIVE_WORKER_WRITE=results)."
+            )
+        return
+
+    # Coordinator mode: `drive-push` always allows `ztc-datasets/`; `save` allows `ztc-datasets/` without
+    # `--allow-datasets` in `full` mode and preserves `--allow-datasets` gating in `results` mode.
+    if op_name == "save" and is_datasets and dww != "full" and not allow_datasets:
+        raise ColabPolicyError(
+            f"Refused `save --drive {rel_drive}`: 'ztc-datasets/' requires --allow-datasets when "
+            "ZTC_WF_DRIVE_WORKER_WRITE=results (or save under 'ztc-results/<job_id>/<sub>')."
+        )
+
+
 def _check_save_drive_target(
     rel_drive: str,
     *,
     allow_datasets: bool,
     enforce_worker_job_id: Optional[str] = None,
+    drive_worker_write: str = "results",
 ) -> None:
-    from .colab import ColabPolicyError
+    """Backward-compatible wrapper around `_check_drive_write_target`."""
+    class _MinPol:
+        pass
 
-    low = rel_drive.lower()
-    if low == "ztc-datasets" or low.startswith("ztc-datasets/"):
-        if not allow_datasets:
-            raise ColabPolicyError(
-                f"Refused `save --drive {rel_drive}`: 'ztc-datasets/' is read-only by default. "
-                "Save experiment outputs under 'ztc-results/<job_id>/<sub>' (or pass --allow-datasets from coordinator)."
-            )
-    if enforce_worker_job_id:
-        want_pref = f"ztc-results/{enforce_worker_job_id}"
-        if rel_drive != want_pref and not rel_drive.startswith(want_pref + "/"):
-            raise ColabPolicyError(
-                f"Refused worker `save --drive {rel_drive}`: workers may only write under '{want_pref}/...'."
-            )
+    pol = _MinPol()
+    pol.drive_worker_write = drive_worker_write  # type: ignore[attr-defined]
+    _check_drive_write_target(
+        rel_drive,
+        policy=pol,
+        op_name="save",
+        enforce_worker_job_id=enforce_worker_job_id,
+        allow_datasets=allow_datasets,
+    )
 
 
 def _validate_save_src_path(src: str) -> str:
@@ -1946,6 +2023,7 @@ def _build_remote_drive_save_script(
     deny_globs: list[str],
     status_path: str,
     run_dir: str,
+    preserve_existing: bool = False,
     rclone_bin: str = RUNTIME_RCLONE_BIN,
     rclone_conf: str = RUNTIME_RCLONE_CONF,
 ) -> str:
@@ -1958,6 +2036,7 @@ def _build_remote_drive_save_script(
             "deny_globs": deny_globs,
             "status_path": status_path,
             "run_dir": run_dir,
+            "preserve_existing": bool(preserve_existing),
             "rclone_bin": rclone_bin,
             "rclone_conf": rclone_conf,
         },
@@ -1968,6 +2047,8 @@ def _build_remote_drive_save_script(
         "if hasattr(signal, 'SIGTERM'):\n"
         "    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))\n\n"
         f"CFG = json.loads({cfg_lit!r})\n\n"
+        "class _PolicyFail(RuntimeError):\n"
+        "    pass\n\n"
         "def _load_conf_secrets():\n"
         "    secs = []\n"
         "    try:\n"
@@ -2049,6 +2130,24 @@ def _build_remote_drive_save_script(
         "            if _g2re(ep).match(np):\n"
         "                return pat\n"
         "    return None\n\n"
+        "def _matches_deny_globs(rel_p, composed_drive_p, deny_globs):\n"
+        "    for raw_g in deny_globs:\n"
+        "        g = str(raw_g or '').strip()\n"
+        "        if not g:\n"
+        "            continue\n"
+        "        scope = 'both'\n"
+        "        body = g\n"
+        "        if ':' in g:\n"
+        "            sp, rest = g.split(':', 1)\n"
+        "            if sp.lower() in ('server', 'drive'):\n"
+        "                scope = sp.lower()\n"
+        "                body = rest\n"
+        "        if scope == 'server':\n"
+        "            continue\n"
+        "        for cand in (rel_p, composed_drive_p):\n"
+        "            if _matches_any_exclude(cand, [body]):\n"
+        "                return g\n"
+        "    return None\n\n"
         "def main():\n"
         "    t0 = time.monotonic()\n"
         "    try:\n"
@@ -2056,64 +2155,136 @@ def _build_remote_drive_save_script(
         "        if not os.path.exists(src):\n"
         "            raise RuntimeError(f'src_not_found:{src}')\n"
         "        if os.path.islink(src):\n"
-        "            raise RuntimeError(f'refused_symlink_src:{src}')\n"
+        "            raise _PolicyFail(f'refused_symlink_src:{src}')\n"
         "        real_src = os.path.realpath(src)\n"
         "        if real_src in ('/', '/content', '/tmp', '/content/drive', '/content/.wf', '/tmp/.wf'):\n"
-        "            raise RuntimeError(f'refused_src_root:{real_src}')\n"
+        "            raise _PolicyFail(f'refused_src_root:{real_src}')\n"
         "        for bad in ('/content/.wf', '/tmp/.wf', '/content/drive'):\n"
         "            if real_src == bad or real_src.startswith(bad + '/'):\n"
-        "                raise RuntimeError(f'refused_src_internal:{real_src}')\n"
+        "                raise _PolicyFail(f'refused_src_internal:{real_src}')\n"
         "        for _seg in [s for s in real_src.replace('\\\\', '/').strip('/').split('/') if s]:\n"
         "            if _seg.startswith(('wf_rc_stage_', '.wf_rc_stage_', 'wf_dtok_', '.wf_extract_')):\n"
-        "                raise RuntimeError(f'refused_src_staging:{_seg}')\n"
+        "                raise _PolicyFail(f'refused_src_staging:{_seg}')\n"
         "        excludes = list(CFG['excludes'])\n"
-        "        files_scanned = 0\n"
+        "        deny_globs = list(CFG['deny_globs'])\n"
+        "        rel_drive = CFG['rel_drive'].strip('/')\n"
+        "        vetted = []\n"
         "        bytes_scanned = 0\n"
         "        if os.path.isfile(real_src):\n"
         "            bn = os.path.basename(real_src)\n"
-        "            hit = _matches_any_exclude(bn, excludes)\n"
+        "            hit = _matches_any_exclude(bn, excludes) or _matches_deny_globs(bn, f'{rel_drive}/{bn}', deny_globs)\n"
         "            if hit:\n"
-        "                raise RuntimeError(f'src_excluded_by_policy:{bn} ({hit})')\n"
-        "            files_scanned = 1\n"
+        "                raise _PolicyFail(f'src_excluded_by_policy:{bn} ({hit})')\n"
+        "            copy_src = os.path.dirname(real_src)\n"
+        "            vetted.append(bn)\n"
         "            bytes_scanned = os.path.getsize(real_src)\n"
         "        elif os.path.isdir(real_src):\n"
+        "            copy_src = real_src\n"
         "            for dp, dns, fns in os.walk(real_src, followlinks=False):\n"
         "                rel_d = os.path.relpath(dp, real_src).replace(os.sep, '/')\n"
-        "                # Never descend into .wf or excluded dirs.\n"
-        "                dns[:] = [d for d in dns if d != '.wf' and not os.path.islink(os.path.join(dp, d))]\n"
-        "                for fn in fns:\n"
+        "                dns[:] = sorted([d for d in dns if d != '.wf' and not os.path.islink(os.path.join(dp, d))])\n"
+        "                for fn in sorted(fns):\n"
         "                    fp = os.path.join(dp, fn)\n"
         "                    if os.path.islink(fp) or not os.path.isfile(fp):\n"
         "                        continue\n"
         "                    rp = fn if rel_d == '.' else f'{rel_d}/{fn}'\n"
-        "                    if _matches_any_exclude(rp, excludes):\n"
+        "                    if _matches_any_exclude(rp, excludes) or _matches_deny_globs(rp, f'{rel_drive}/{rp}', deny_globs):\n"
         "                        continue\n"
-        "                    files_scanned += 1\n"
+        "                    vetted.append(rp)\n"
         "                    bytes_scanned += os.path.getsize(fp)\n"
-        "            if files_scanned == 0:\n"
-        "                raise RuntimeError('no_eligible_files_to_save (directory empty or all files excluded)')\n"
+        "            if not vetted:\n"
+        "                raise _PolicyFail('no_eligible_files_to_save (directory empty or all files excluded)')\n"
         "        else:\n"
         "            raise RuntimeError(f'unsupported_src_type:{src}')\n"
+        "        target_spec = f\"{CFG['remote']}:{rel_drive}\"\n"
+        "        for rp in vetted:\n"
+        "            if any(ord(c) < 0x20 or ord(c) == 0x7f for c in rp):\n"
+        "                raise _PolicyFail(f'unsafe_filename_chars:{rp!r}')\n"
+        "            # Re-verify no path component was swapped for a symlink between walk and copy.\n"
+        "            cur_chk = copy_src\n"
+        "            for seg in rp.split('/'):\n"
+        "                cur_chk = os.path.join(cur_chk, seg)\n"
+        "                if os.path.islink(cur_chk):\n"
+        "                    raise _PolicyFail(f'symlink_race_detected:{rp}')\n"
+        "        files_list_path = os.path.join(CFG['run_dir'], 'files.txt')\n"
+        "        with open(files_list_path, 'w', encoding='utf-8', newline='\\n') as flf:\n"
+        "            for rp in vetted:\n"
+        "                flf.write(rp + '\\n')\n"
+        "        if CFG.get('preserve_existing'):\n"
+        "            # 1. Refuse if destination itself is already an existing file.\n"
+        "            st_p = subprocess.run(\n"
+        "                [CFG['rclone_bin'], '--config', CFG['rclone_conf'], 'lsjson', '--stat', target_spec],\n"
+        "                capture_output=True, check=False, timeout=60,\n"
+        "            )\n"
+        "            if st_p.returncode == 0:\n"
+        "                st_raw = st_p.stdout.decode('utf-8', 'replace').strip()\n"
+        "                if st_raw and st_raw != 'null':\n"
+        "                    try:\n"
+        "                        st_j = json.loads(st_raw)\n"
+        "                    except ValueError:\n"
+        "                        st_j = {}\n"
+        "                    if isinstance(st_j, dict) and not st_j.get('IsDir'):\n"
+        "                        raise _PolicyFail(f'existing_object_refused:{rel_drive} (pass --overwrite to replace)')\n"
+        "            elif st_p.returncode not in (3, 4):\n"
+        "                err_s = _clean_msg(st_p.stderr.decode('utf-8', 'replace'))\n"
+        "                raise RuntimeError(f'rclone_stat_failed(rc={st_p.returncode}):{err_s}')\n"
+        "            # 2. List existing files under target folder and refuse on any case-folded collision.\n"
+        "            lsf_p = subprocess.run(\n"
+        "                [CFG['rclone_bin'], '--config', CFG['rclone_conf'], 'lsf', '-R', '--files-only', target_spec],\n"
+        "                capture_output=True, check=False, timeout=180,\n"
+        "            )\n"
+        "            if lsf_p.returncode == 0:\n"
+        "                existing_low = {\n"
+        "                    ln.strip().replace('\\\\', '/').strip('/').lower()\n"
+        "                    for ln in lsf_p.stdout.decode('utf-8', 'replace').splitlines()\n"
+        "                    if ln.strip()\n"
+        "                }\n"
+        "                collisions = [rp for rp in vetted if rp.lower() in existing_low]\n"
+        "                if collisions:\n"
+        "                    shown = ', '.join(collisions[:8])\n"
+        "                    extra = f' (+{len(collisions) - 8} more)' if len(collisions) > 8 else ''\n"
+        "                    raise _PolicyFail(\n"
+        "                        f'existing_object_refused: {shown}{extra} already exist under {rel_drive}; pass --overwrite to replace'\n"
+        "                    )\n"
+        "            elif lsf_p.returncode not in (3, 4):\n"
+        "                err_s = _clean_msg(lsf_p.stderr.decode('utf-8', 'replace'))\n"
+        "                raise RuntimeError(f'rclone_lsf_failed(rc={lsf_p.returncode}):{err_s}')\n"
         "        cmd = [\n"
         "            CFG['rclone_bin'], '--config', CFG['rclone_conf'],\n"
         "            'copy', '--checksum', '--ignore-case', '--drive-stop-on-upload-limit',\n"
+        "            '--files-from-raw', files_list_path, '--no-traverse',\n"
         "        ]\n"
-        "        for ex in excludes:\n"
-        "            cmd += ['--exclude', ex]\n"
-        "        cmd += [real_src, f\"{CFG['remote']}:{CFG['rel_drive']}\"]\n"
+        "        if CFG.get('preserve_existing'):\n"
+        "            cmd.append('--ignore-existing')\n"
+        "        cmd += [copy_src, target_spec]\n"
         "        proc = subprocess.run(cmd, capture_output=True, check=False)\n"
         "        if proc.returncode != 0:\n"
         "            err_s = _clean_msg(proc.stderr.decode('utf-8', 'replace'))\n"
         "            raise RuntimeError(f'rclone_save_failed(rc={proc.returncode}):{err_s}')\n"
+        "        if CFG.get('preserve_existing'):\n"
+        "            # Race backstop: verify no vetted file was silently skipped due to a concurrent conflicting write.\n"
+        "            chk_cmd = [\n"
+        "                CFG['rclone_bin'], '--config', CFG['rclone_conf'],\n"
+        "                'check', '--one-way', '--checksum', '--ignore-case',\n"
+        "                '--files-from-raw', files_list_path, copy_src, target_spec,\n"
+        "            ]\n"
+        "            chk_p = subprocess.run(chk_cmd, capture_output=True, check=False, timeout=300)\n"
+        "            if chk_p.returncode != 0:\n"
+        "                err_c = _clean_msg(chk_p.stderr.decode('utf-8', 'replace'))\n"
+        "                raise _PolicyFail(\n"
+        "                    f'existing_object_refused: concurrent write conflict or source file changed during save under {rel_drive} ({err_c}); pass --overwrite to replace'\n"
+        "                )\n"
         "        dt = max(0.001, time.monotonic() - t0)\n"
         "        _write_status({\n"
         "            'ok': True,\n"
-        "            'files': files_scanned,\n"
+        "            'files': len(vetted),\n"
         "            'bytes': bytes_scanned,\n"
         "            'seconds': round(dt, 3),\n"
         "            'mb_per_s': round((bytes_scanned / 1000000.0) / dt, 3),\n"
         "            'checksum': True,\n"
         "        })\n"
+        "    except _PolicyFail as exc:\n"
+        "        _write_status({'ok': False, 'error_kind': 'policy', 'error': _clean_msg(exc)})\n"
         "    except Exception as exc:\n"
         "        _write_status({'ok': False, 'error': _clean_msg(exc)})\n"
         "    finally:\n"
@@ -2133,6 +2304,7 @@ def drive_save_from_runtime(
     src: str,
     drive_path: str,
     allow_datasets: bool = False,
+    overwrite: bool = False,
     timeout: float = 1800.0,
     client_factory: Optional[Callable[[WorkfusionConfig, Any], Any]] = None,
     abort_cb: Optional[Callable[[], bool]] = None,
@@ -2165,6 +2337,7 @@ def drive_save_from_runtime(
                 src=src,
                 drive_path=drive_path,
                 allow_datasets=bool(allow_datasets),
+                overwrite=bool(overwrite),
                 timeout=float(timeout),
             )
 
@@ -2178,17 +2351,30 @@ def drive_save_from_runtime(
     policy = _policy_override if _policy_override is not None else load_effective_policy(cfg, ctx, spec)
     remote = _require_data_drive_remote(cfg, policy)
     clean_src = _validate_save_src_path(src)
-    rel_drive = normalize_drive_path(drive_path, remote=remote, allow_root=False, label="--drive")
+    rel_drive = normalize_drive_path(
+        drive_path, remote=remote, allow_root=False, reject_stray_colon=True, label="--drive"
+    )
 
     eff_worker_jid = _enforce_worker_job_id or (
         str(getattr(ctx, "job_id", None) or "") if getattr(ctx, "is_worker", False) else None
     )
-    eff_allow_ds = bool(allow_datasets) and (
-        not eff_worker_jid or bool(getattr(policy, "allow_datasets", False))
+    if getattr(ctx, "is_worker", False) and not eff_worker_jid:
+        raise ColabPolicyError("Refused `colab save`: worker context missing authoritative job_id.")
+    _check_drive_write_target(
+        rel_drive,
+        policy=policy,
+        op_name="save",
+        enforce_worker_job_id=eff_worker_jid,
+        allow_datasets=bool(allow_datasets),
     )
-    _check_save_drive_target(rel_drive, allow_datasets=eff_allow_ds, enforce_worker_job_id=eff_worker_jid)
     check_drive_deny_globs(rel_drive, policy.drive_deny_globs, target_kind="drive", label="save --drive")
     check_drive_deny_globs(clean_src, policy.drive_deny_globs, target_kind="drive", label="save --src")
+
+    # Keep replace-on-change semantics ONLY for own `ztc-results/<own_job_id>/`; every other target
+    # (`ztc-datasets/`, another job's `ztc-results/`, coordinator with no job_id) refuses overwriting
+    # existing files unless `--overwrite` is explicitly passed.
+    own_jid = eff_worker_jid or str(getattr(ctx, "job_id", None) or "")
+    preserve_existing = (not bool(overwrite)) and (not _is_own_job_results_target(rel_drive, own_jid))
 
     client = client_factory(cfg, policy) if client_factory else ColabClient(cfg, policy=policy)
     http = client.http_for_session(session, refresh=True, timeout=60.0)
@@ -2220,6 +2406,7 @@ def drive_save_from_runtime(
         deny_globs=list(policy.drive_deny_globs),
         status_path=status_path,
         run_dir=run_dir,
+        preserve_existing=preserve_existing,
         rclone_bin=_runtime_rclone_bin,
     )
     st_obj = _launch_detached_vm_script(
@@ -2247,6 +2434,7 @@ def drive_save_from_runtime(
         "seconds": round(host_s, 3),
         "mb_per_s": float(st_obj.get("mb_per_s") or 0.0),
         "checksum": True,
+        "overwrite": bool(overwrite),
     }
 
 
@@ -3081,10 +3269,1546 @@ def drive_pull_to_server(
     return out_res
 
 
+# ---------------------------------------------------------------------------- `drive-push` (SSH server -> PC RAM -> Data Drive)
+
+_DRIVE_PUSH_MAX_NAMES: int = 256
+_DRIVE_PUSH_CHUNK_BYTES: int = 262_144  # 256 KiB RAM pipe buffer
+_DRIVE_PUSH_PROGRESS_INTERVAL_S: float = 30.0
+_DRIVE_PUSH_CLEANUP_TIMEOUT_S: float = 60.0
+_DRIVE_PUSH_PROMOTE_TIMEOUT_S: float = 120.0
+_DRIVE_PUSH_FINALIZE_TIMEOUT_S: float = 600.0
+_DRIVE_PUSH_MAX_STDERR_CHARS: int = 4096
+_DRIVE_PUSH_TRAILER_PREFIX: str = "WF_PUSH_TRAILER="
+
+
+def _validate_drive_push_timeout(timeout: Any) -> float:
+    """Validate `drive-push --timeout`: allow 0 (no wall-clock limit) or finite positive seconds (>= 1.0)."""
+    from .colab import ColabPolicyError
+
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        raise ColabPolicyError(f"Invalid drive-push timeout {timeout!r}: expected non-negative number (0 = unlimited).")
+    val = float(timeout)
+    if not math.isfinite(val) or val < 0.0:
+        raise ColabPolicyError(f"Invalid drive-push timeout {timeout!r}: must be 0 (unlimited) or finite positive seconds.")
+    if 0.0 < val < 1.0:
+        raise ColabPolicyError(f"Invalid drive-push timeout {timeout!r}: must be 0 (unlimited) or >= 1 second.")
+    return val
+
+
+def _validate_drive_push_names(names: Any) -> list[str]:
+    """Validate and normalize `--names` entries for `drive-push --base <dir> --names ...`."""
+    from .colab import ColabPolicyError
+
+    if not isinstance(names, (list, tuple)) or not names:
+        raise ColabPolicyError("`drive-push --base` requires a non-empty --names list.")
+    if len(names) > _DRIVE_PUSH_MAX_NAMES:
+        raise ColabPolicyError(f"Too many --names entries ({len(names)} > {_DRIVE_PUSH_MAX_NAMES}).")
+    normed: list[str] = []
+    seen: set[str] = set()
+    for raw in names:
+        if not isinstance(raw, str):
+            raise ColabPolicyError(f"Invalid --names entry {raw!r}: expected string.")
+        s = raw.strip()
+        if not s or _CTRL_RE.search(s):
+            raise ColabPolicyError(f"Invalid --names entry: {raw!r}.")
+        if "\\" in s or ":" in s:
+            raise ColabPolicyError(f"Unsafe --names entry {raw!r}: use relative forward-slash names only.")
+        if s.startswith("/"):
+            raise ColabPolicyError(f"Unsafe --names entry {raw!r}: must be relative to --base (no leading '/').")
+        while s.startswith("./"):
+            s = s[2:]
+        s = re.sub(r"/+", "/", s).rstrip("/")
+        if not s or s in (".", "..") or s.startswith("-"):
+            raise ColabPolicyError(f"Unsafe --names entry: {raw!r}.")
+        segs = s.split("/")
+        if any(seg in ("", ".", "..") for seg in segs):
+            raise ColabPolicyError(f"Unsafe --names entry (contains '.' or '..'): {raw!r}.")
+        clean = "/".join(segs)
+        if clean in seen:
+            raise ColabPolicyError(f"Duplicate --names entry after normalization: '{clean}'.")
+        seen.add(clean)
+        normed.append(clean)
+    normed.sort()
+    # Refuse overlapping paths (e.g. 'a' and 'a/b') that would emit duplicate tar members!
+    for idx in range(len(normed)):
+        a = normed[idx]
+        for jdx in range(idx + 1, len(normed)):
+            b = normed[jdx]
+            if b.startswith(a + "/"):
+                raise ColabPolicyError(
+                    f"Overlapping --names entries refused ('{a}' and '{b}' would create duplicate tar members)."
+                )
+    return normed
+
+
+def _build_ssh_stdin_python_cmd() -> str:
+    """SSH command executing isolated `python3 -I -` with zero paths/globs on the remote command line."""
+    from .colab import _REMOTE_PY_CANDIDATES
+
+    return (
+        'py=""; for c in ' + " ".join(_REMOTE_PY_CANDIDATES) + '; do '
+        'p="$(command -v "$c" 2>/dev/null || true)"; '
+        'if [ -n "$p" ] && [ -f "$p" ] && [ -x "$p" ]; then py="$p"; break; fi; '
+        'done; '
+        '[ -n "$py" ] || { echo "python3 not found on remote host" >&2; exit 127; }; '
+        'exec "$py" -I -'
+    )
+
+
+def _server_drive_push_common_py(cfg_obj: dict[str, Any], *, deny_globs: Iterable[str]) -> str:
+    """Shared server-side validation, archive-inspection, and `/proc/self/fd` re-check logic."""
+    from .colab import _server_safety_preamble_py
+
+    pre = _server_safety_preamble_py(deny_globs=deny_globs, check_credentials=True)
+    cfg_b64 = base64.b64encode(json.dumps(cfg_obj, ensure_ascii=True).encode("utf-8")).decode("ascii")
+    return (
+        pre
+        + "\n"
+        + "import base64, hashlib, io, json, os, posixpath, stat, sys, tarfile, zipfile\n"
+        + f"CFG = json.loads(base64.b64decode({cfg_b64!r}).decode('utf-8'))\n"
+        + """
+DEREF = bool(CFG["dereference"])
+MAX_ENTRIES = int(CFG.get("max_entries", 500000))
+MAX_BYTES = int(CFG.get("max_bytes", 0))
+DRIVE_DIR = str(CFG.get("drive_dir") or "").strip("/")
+HAS_DENY_GLOBS = bool(CFG.get("has_deny_globs"))
+_FORBIDDEN_DEREF_TREES = ("/proc", "/sys", "/dev", "/etc", "/boot", "/root")
+_UNSUPPORTED_ARCHIVE_EXTS = (
+    ".7z", ".rar", ".tar.zst", ".tzst", ".zst", ".lz4", ".tar.lz4",
+    ".lzma", ".tar.lzma", ".lz", ".z", ".cpio", ".cab", ".iso", ".gz", ".bz2", ".xz",
+)
+
+class _PushPolicyFail(RuntimeError):
+    pass
+
+def _emit_keepalive():
+    try:
+        sys.stderr.write("WF_PUSH_KEEPALIVE\\n")
+        sys.stderr.flush()
+    except OSError:
+        pass
+
+def _is_forbidden_tree(rp):
+    n = str(rp or "").replace("\\\\", "/").rstrip("/") or "/"
+    if n == "/":
+        return True
+    return any(n == t or n.startswith(t + "/") for t in _FORBIDDEN_DEREF_TREES)
+
+def _check_all_denied(full_path, real_path, rel_member):
+    if _is_forbidden_tree(real_path):
+        raise _PushPolicyFail(f"denied_path:system_tree:{rel_member}")
+    cands = [(full_path, rel_member), (real_path, rel_member)]
+    if DRIVE_DIR and rel_member:
+        cands.append((real_path, f"{DRIVE_DIR}/{rel_member}"))
+    for fp, rp in cands:
+        den = _check_path_denied(fp, rp)
+        if den:
+            raise _PushPolicyFail(f"denied_path:{den}:{rel_member}")
+
+def _check_opened_fd(fd, full_path, rel_member):
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        raise _PushPolicyFail(f"special_file_refused:{rel_member}")
+    if (st.st_dev, st.st_ino) in _CRED_INODES:
+        raise _PushPolicyFail(f"hardlink_credential_refused:{rel_member}")
+    resolved = os.path.realpath(full_path)
+    if os.name == "posix" and os.path.isdir("/proc/self/fd"):
+        try:
+            fd_rp = os.readlink(f"/proc/self/fd/{fd}")
+            if fd_rp and fd_rp.startswith("/"):
+                resolved = fd_rp
+        except OSError:
+            pass
+    _check_all_denied(full_path, resolved, rel_member)
+    return st, resolved
+
+def _normalize_archive_member(raw_name, rel_label):
+    m = str(raw_name or "").replace("\\\\", "/")
+    while m.startswith("./"):
+        m = m[2:]
+    m = m.lstrip("/")
+    if not m:
+        return ""
+    if any(seg == ".." for seg in m.split("/")):
+        raise _PushPolicyFail(f"unsafe_archive_member_traversal:{rel_label}:{m}")
+    return m
+
+def _check_archive_member(mname):
+    if not mname:
+        return
+    cands = [mname]
+    if DRIVE_DIR:
+        cands.append(f"{DRIVE_DIR}/{mname}")
+    for cand in cands:
+        den = _check_path_denied("/" + mname, cand)
+        if den:
+            raise _PushPolicyFail(f"denied_path:{den}:archive_member:{mname}")
+
+def _inspect_prebuilt_archive_fd(fd, name_hint, rel_label, real_path=None):
+    os.lseek(fd, 0, os.SEEK_SET)
+    hdr = os.read(fd, 512)
+    os.lseek(fd, 0, os.SEEK_SET)
+
+    names_low = [str(name_hint or "").lower()]
+    if real_path:
+        names_low.append(posixpath.basename(str(real_path)).lower())
+
+    ext_is_tar = any(x.endswith(".tar") for x in names_low)
+    ext_is_tgz = any(x.endswith((".tar.gz", ".tgz")) for x in names_low)
+    ext_is_tbz = any(x.endswith((".tar.bz2", ".tbz2")) for x in names_low)
+    ext_is_txz = any(x.endswith((".tar.xz", ".txz")) for x in names_low)
+    ext_is_zip = any(x.endswith((".zip", ".jar", ".whl", ".npz")) for x in names_low)
+    ext_is_unsup = any(x.endswith(_UNSUPPORTED_ARCHIVE_EXTS) for x in names_low)
+
+    magic_is_zip = hdr.startswith((b"PK\\x03\\x04", b"PK\\x05\\x06"))
+    magic_is_tar = len(hdr) >= 262 and hdr[257:262] == b"ustar"
+    magic_is_gz = hdr.startswith(b"\\x1f\\x8b")
+    magic_is_bz2 = hdr.startswith(b"BZh")
+    magic_is_xz = hdr.startswith(b"\\xfd7zXZ\\x00")
+    magic_is_unsup = hdr.startswith((
+        b"7z\\xbc\\xaf\\x27\\x1c", b"Rar!\\x1a\\x07", b"(\\xb5/\\xfd",
+        b"\\x04\\x22\\x4d\\x18", b"070701", b"070702", b"070707",
+    ))
+
+    def _scan_tar(fh_in, mode_str, strict_tar):
+        cnt = 0
+        try:
+            with tarfile.open(fileobj=fh_in, mode=mode_str) as tf:
+                for mem in tf:
+                    cnt += 1
+                    if cnt % 1000 == 0:
+                        _emit_keepalive()
+                    mname = _normalize_archive_member(mem.name, rel_label)
+                    _check_archive_member(mname)
+            return True
+        except _PushPolicyFail:
+            raise
+        except Exception as exc:
+            if strict_tar:
+                raise _PushPolicyFail(f"corrupt_tar_archive:{rel_label}:{type(exc).__name__}")
+            return False
+
+    inspected = False
+    dup_fd = os.dup(fd)
+    try:
+        with os.fdopen(dup_fd, "rb", closefd=True) as fh:
+            if ext_is_zip or magic_is_zip:
+                try:
+                    cnt = 0
+                    with zipfile.ZipFile(fh, "r") as zf:
+                        for zi in zf.infolist():
+                            cnt += 1
+                            if cnt % 1000 == 0:
+                                _emit_keepalive()
+                            mname = _normalize_archive_member(zi.filename, rel_label)
+                            _check_archive_member(mname)
+                    inspected = True
+                except _PushPolicyFail:
+                    raise
+                except Exception as exc:
+                    if ext_is_zip:
+                        raise _PushPolicyFail(f"corrupt_zip_archive:{rel_label}:{type(exc).__name__}")
+                    if HAS_DENY_GLOBS:
+                        raise _PushPolicyFail(f"unsupported_archive_with_deny_globs:{rel_label}")
+            elif ext_is_tar or magic_is_tar:
+                inspected = _scan_tar(fh, "r:", strict_tar=True)
+            elif ext_is_tgz or magic_is_gz:
+                ok_tar = _scan_tar(fh, "r:gz", strict_tar=ext_is_tgz)
+                if ok_tar:
+                    inspected = True
+                elif HAS_DENY_GLOBS:
+                    raise _PushPolicyFail(
+                        f"unsupported_archive_with_deny_globs:{rel_label} (cannot inspect compressed file against ZTC_WF_DRIVE_DENY_GLOBS)"
+                    )
+            elif ext_is_tbz or magic_is_bz2:
+                ok_tar = _scan_tar(fh, "r:bz2", strict_tar=ext_is_tbz)
+                if ok_tar:
+                    inspected = True
+                elif HAS_DENY_GLOBS:
+                    raise _PushPolicyFail(
+                        f"unsupported_archive_with_deny_globs:{rel_label} (cannot inspect compressed file against ZTC_WF_DRIVE_DENY_GLOBS)"
+                    )
+            elif ext_is_txz or magic_is_xz:
+                ok_tar = _scan_tar(fh, "r:xz", strict_tar=ext_is_txz)
+                if ok_tar:
+                    inspected = True
+                elif HAS_DENY_GLOBS:
+                    raise _PushPolicyFail(
+                        f"unsupported_archive_with_deny_globs:{rel_label} (cannot inspect compressed file against ZTC_WF_DRIVE_DENY_GLOBS)"
+                    )
+            elif HAS_DENY_GLOBS and (magic_is_unsup or ext_is_unsup):
+                raise _PushPolicyFail(
+                    f"unsupported_archive_with_deny_globs:{rel_label} (cannot inspect archive members against ZTC_WF_DRIVE_DENY_GLOBS)"
+                )
+    finally:
+        os.lseek(fd, 0, os.SEEK_SET)
+    return inspected
+
+def _resolve_root_specs():
+    # Returns list of `(root_full_path, arc_root_name, allow_root_dir)`
+    if CFG["mode_src"] == "src":
+        src_p = os.path.expanduser(CFG["src"])
+        parent = posixpath.dirname(src_p.rstrip("/")) or "/"
+        base = posixpath.basename(src_p.rstrip("/"))
+        return [(os.path.join(parent, base), base, os.path.realpath(parent))]
+    base_dir = os.path.expanduser(CFG["base"])
+    if not os.path.isdir(base_dir):
+        raise _PushPolicyFail(f"source_not_found:base")
+    real_base = os.path.realpath(base_dir)
+    if _is_forbidden_tree(real_base):
+        raise _PushPolicyFail("denied_path:system_tree:base")
+    out = []
+    for nm in CFG["names"]:
+        out.append((os.path.join(base_dir, *nm.split("/")), nm, real_base))
+    return out
+"""
+    )
+
+
+def _build_server_drive_push_preflight_script(cfg_obj: dict[str, Any], *, deny_globs: Iterable[str]) -> str:
+    common = _server_drive_push_common_py(cfg_obj, deny_globs=deny_globs)
+    body = """
+try:
+    roots = _resolve_root_specs()
+    dangling = []
+    members = []
+    total_raw_bytes = 0
+    entry_count = 0
+
+    # Determine single-file vs tar mode
+    first_root, first_arc, first_parent_real = roots[0]
+    if len(roots) == 1 and CFG["mode_src"] == "src":
+        if os.path.islink(first_root):
+            if not os.path.exists(first_root):
+                raise _PushPolicyFail(f"dangling_symlink:{first_arc}")
+            if not DEREF:
+                raise _PushPolicyFail(f"unsafe_symlink_root:{first_arc}")
+        if not os.path.exists(first_root):
+            raise _PushPolicyFail(f"source_not_found:{first_arc}")
+        st0 = os.stat(first_root) if DEREF else os.lstat(first_root)
+        if stat.S_ISREG(st0.st_mode):
+            src_kind = "file"
+        elif stat.S_ISDIR(st0.st_mode):
+            src_kind = "dir"
+        else:
+            raise _PushPolicyFail(f"special_file_refused:{first_arc}")
+    else:
+        src_kind = "multi"
+
+    drive_is_tar = bool(CFG["drive_is_tar"])
+    src_is_tar = (src_kind == "file") and first_arc.lower().endswith(".tar")
+    if src_kind == "file" and (not drive_is_tar or src_is_tar):
+        push_mode = "single_file"
+    else:
+        if src_kind in ("dir", "multi") and not drive_is_tar:
+            raise _PushPolicyFail("tar_extension_required:directory or multi-name push requires --drive ending in '.tar'")
+        push_mode = "tar"
+
+    archive_inspected = False
+    if push_mode == "single_file":
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+        if not DEREF:
+            flags |= getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(first_root, flags)
+        try:
+            st_f, real_f = _check_opened_fd(fd, first_root, first_arc)
+            total_raw_bytes = int(st_f.st_size)
+            if MAX_BYTES > 0 and total_raw_bytes > MAX_BYTES:
+                raise _PushPolicyFail(f"too_large:{total_raw_bytes}>{MAX_BYTES}")
+            archive_inspected = _inspect_prebuilt_archive_fd(fd, first_arc, first_arc, real_f)
+            members.append(first_arc)
+        finally:
+            os.close(fd)
+    else:
+        def _walk_entry(cur_full, cur_arc, real_scope_root, anc_inodes):
+            global total_raw_bytes, entry_count
+            entry_count += 1
+            if entry_count % 500 == 0:
+                _emit_keepalive()
+            if entry_count > MAX_ENTRIES:
+                raise _PushPolicyFail("too_many_entries")
+            is_l = os.path.islink(cur_full)
+            if DEREF:
+                if is_l and not os.path.exists(cur_full):
+                    dangling.append(cur_arc)
+                    return
+                if not os.path.exists(cur_full):
+                    raise _PushPolicyFail(f"source_not_found:{cur_arc}")
+                st = os.stat(cur_full)
+                rfull = os.path.realpath(cur_full)
+                _check_all_denied(cur_full, rfull, cur_arc)
+                if stat.S_ISDIR(st.st_mode):
+                    key = (st.st_dev, st.st_ino)
+                    if key in anc_inodes:
+                        raise _PushPolicyFail(f"symlink_cycle:{cur_arc}")
+                    for nm in sorted(os.listdir(cur_full)):
+                        _walk_entry(os.path.join(cur_full, nm), f"{cur_arc}/{nm}", real_scope_root, anc_inodes | {key})
+                elif stat.S_ISREG(st.st_mode):
+                    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+                    fd = os.open(cur_full, flags)
+                    try:
+                        st_f, real_f = _check_opened_fd(fd, cur_full, cur_arc)
+                        total_raw_bytes += int(st_f.st_size)
+                        if MAX_BYTES > 0 and total_raw_bytes > MAX_BYTES:
+                            raise _PushPolicyFail(f"too_large:{total_raw_bytes}>{MAX_BYTES}")
+                        _inspect_prebuilt_archive_fd(fd, cur_arc, cur_arc, real_f)
+                    finally:
+                        os.close(fd)
+                    members.append(cur_arc)
+                else:
+                    raise _PushPolicyFail(f"special_file_refused:{cur_arc}")
+            else:
+                if is_l:
+                    tgt = os.readlink(cur_full)
+                    tgt_n = tgt.replace("\\\\", "/")
+                    if not tgt or tgt_n.startswith("/") or (len(tgt_n) >= 2 and tgt_n[1] == ":" and tgt_n[0].isalpha()):
+                        raise _PushPolicyFail(f"unsafe_symlink_target:{cur_arc}")
+                    res_t = os.path.realpath(os.path.join(os.path.dirname(cur_full), *tgt_n.split("/")))
+                    if res_t != real_scope_root and not res_t.startswith(real_scope_root + os.sep):
+                        raise _PushPolicyFail(f"unsafe_symlink_target:{cur_arc}")
+                    _check_all_denied(cur_full, res_t, cur_arc)
+                    members.append(cur_arc)
+                    return
+                if not os.path.exists(cur_full):
+                    raise _PushPolicyFail(f"source_not_found:{cur_arc}")
+                st = os.lstat(cur_full)
+                rfull = os.path.realpath(cur_full)
+                _check_all_denied(cur_full, rfull, cur_arc)
+                if stat.S_ISDIR(st.st_mode):
+                    for nm in sorted(os.listdir(cur_full)):
+                        _walk_entry(os.path.join(cur_full, nm), f"{cur_arc}/{nm}", real_scope_root, anc_inodes)
+                elif stat.S_ISREG(st.st_mode):
+                    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+                    fd = os.open(cur_full, flags)
+                    try:
+                        st_f, real_f = _check_opened_fd(fd, cur_full, cur_arc)
+                        total_raw_bytes += int(st_f.st_size)
+                        if MAX_BYTES > 0 and total_raw_bytes > MAX_BYTES:
+                            raise _PushPolicyFail(f"too_large:{total_raw_bytes}>{MAX_BYTES}")
+                        _inspect_prebuilt_archive_fd(fd, cur_arc, cur_arc, real_f)
+                    finally:
+                        os.close(fd)
+                    members.append(cur_arc)
+                else:
+                    raise _PushPolicyFail(f"special_file_refused:{cur_arc}")
+
+        for r_full, r_arc, r_parent_real in roots:
+            if not os.path.exists(r_full) and not os.path.islink(r_full):
+                raise _PushPolicyFail(f"source_not_found:{r_arc}")
+            if not DEREF and os.path.islink(r_full):
+                raise _PushPolicyFail(f"unsafe_symlink_root:{r_arc}")
+            scope_root = os.path.realpath(r_full) if CFG["mode_src"] == "src" else r_parent_real
+            _walk_entry(r_full, r_arc, scope_root, set())
+
+        if dangling:
+            shown = ", ".join(dangling[:10])
+            extra = f" (+{len(dangling) - 10} more)" if len(dangling) > 10 else ""
+            raise _PushPolicyFail(f"dangling_symlink:{shown}{extra}")
+        if not members:
+            raise _PushPolicyFail("empty_source:no files found to push")
+
+    members_sorted = sorted(members)
+    m_sha = hashlib.sha256(("\\n".join(members_sorted)).encode("utf-8")).hexdigest()
+    print("WF_PREFLIGHT=" + json.dumps({
+        "ok": True,
+        "src_kind": src_kind,
+        "push_mode": push_mode,
+        "member_count": len(members_sorted),
+        "total_raw_bytes": int(total_raw_bytes),
+        "members_sha256": m_sha,
+        "archive_inspected": bool(archive_inspected),
+    }, ensure_ascii=True))
+except _PushPolicyFail as exc:
+    print("WF_PREFLIGHT=" + json.dumps({"ok": False, "kind": "policy", "error": str(exc)}, ensure_ascii=True))
+    sys.exit(3)
+except Exception as exc:
+    print("WF_PREFLIGHT=" + json.dumps({"ok": False, "kind": "runtime", "error": f"{type(exc).__name__}:{exc}"}, ensure_ascii=True))
+    sys.exit(1)
+"""
+    return common + "\n" + body.strip() + "\n"
+
+
+def _build_server_drive_push_stream_script(cfg_obj: dict[str, Any], *, deny_globs: Iterable[str]) -> str:
+    common = _server_drive_push_common_py(cfg_obj, deny_globs=deny_globs)
+    body = """
+PUSH_MODE = str(CFG["push_mode"])
+EXPECT_SHA = str(CFG.get("expect_members_sha256") or "")
+
+class _ExactFdReader(io.RawIOBase):
+    def __init__(self, fd, size):
+        self._fd = fd
+        self._rem = int(size)
+        self._closed = False
+    def readable(self):
+        return True
+    def read(self, n=-1):
+        if self._closed or self._rem <= 0:
+            return b""
+        want = self._rem if (n is None or n < 0) else min(int(n), self._rem)
+        out = bytearray()
+        while len(out) < want:
+            chunk = os.read(self._fd, want - len(out))
+            if not chunk:
+                raise OSError("source file truncated during drive-push streaming")
+            out.extend(chunk)
+        self._rem -= len(out)
+        return bytes(out)
+    def finish_check(self):
+        if self._rem != 0:
+            raise OSError("source file size mismatch during drive-push streaming")
+        extra = os.read(self._fd, 1)
+        if extra:
+            raise OSError("source file grew during drive-push streaming")
+    def close(self):
+        if not self._closed:
+            self._closed = True
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+        super().close()
+
+class _HashingWriter:
+    def __init__(self, raw):
+        self._raw = raw
+        self.h = hashlib.md5(usedforsecurity=False)
+        self.n = 0
+    def write(self, data):
+        mv = memoryview(data)
+        self.h.update(mv)
+        self.n += len(mv)
+        return self._raw.write(data)
+    def flush(self):
+        self._raw.flush()
+
+try:
+    roots = _resolve_root_specs()
+    out_w = _HashingWriter(sys.stdout.buffer)
+
+    if PUSH_MODE == "single_file":
+        first_root, first_arc, _ = roots[0]
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+        if not DEREF:
+            flags |= getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(first_root, flags)
+        try:
+            st0, real0 = _check_opened_fd(fd, first_root, first_arc)
+            if MAX_BYTES > 0 and int(st0.st_size) > MAX_BYTES:
+                raise _PushPolicyFail(f"too_large:{int(st0.st_size)}>{MAX_BYTES}")
+            _inspect_prebuilt_archive_fd(fd, first_arc, first_arc, real0)
+            rem = int(st0.st_size)
+            while rem > 0:
+                chunk = os.read(fd, min(262144, rem))
+                if not chunk:
+                    raise OSError("source file truncated during single-file drive-push")
+                out_w.write(chunk)
+                rem -= len(chunk)
+            if os.read(fd, 1):
+                raise OSError("source file grew during single-file drive-push")
+            st1 = os.fstat(fd)
+            if (
+                st1.st_size != st0.st_size
+                or st1.st_ino != st0.st_ino
+                or st1.st_mtime_ns != st0.st_mtime_ns
+                or st1.st_ctime_ns != st0.st_ctime_ns
+            ):
+                raise _PushPolicyFail("source_mutated_during_stream")
+            out_w.flush()
+            streamed_members = [first_arc]
+        finally:
+            os.close(fd)
+    else:
+        streamed_members = []
+        total_raw = [0]
+        entry_count = [0]
+
+        def _add_dir_entry(tf, arcname, st):
+            ti = tarfile.TarInfo(name=arcname)
+            ti.type = tarfile.DIRTYPE
+            ti.size = 0
+            ti.mode = (int(st.st_mode) & 0o777) | 0o700
+            ti.mtime = int(st.st_mtime)
+            ti.uid = 0
+            ti.gid = 0
+            ti.uname = ""
+            ti.gname = ""
+            tf.addfile(ti)
+
+        def _add_reg_file(tf, arcname, full_path):
+            flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+            if not DEREF:
+                flags |= getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(full_path, flags)
+            reader = None
+            try:
+                st, real_f = _check_opened_fd(fd, full_path, arcname)
+                total_raw[0] += int(st.st_size)
+                if MAX_BYTES > 0 and total_raw[0] > MAX_BYTES:
+                    raise _PushPolicyFail(f"too_large:{total_raw[0]}>{MAX_BYTES}")
+                _inspect_prebuilt_archive_fd(fd, arcname, arcname, real_f)
+                ti = tarfile.TarInfo(name=arcname)
+                ti.type = tarfile.REGTYPE
+                ti.size = int(st.st_size)
+                ti.mode = int(st.st_mode) & 0o777
+                ti.mtime = int(st.st_mtime)
+                ti.uid = 0
+                ti.gid = 0
+                ti.uname = ""
+                ti.gname = ""
+                reader = _ExactFdReader(fd, st.st_size)
+                fd = -1
+                tf.addfile(ti, reader)
+                reader.finish_check()
+                streamed_members.append(arcname)
+            finally:
+                if reader is not None:
+                    reader.close()
+                elif fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+        def _stream_entry(tf, cur_full, cur_arc, real_scope_root, anc_inodes):
+            entry_count[0] += 1
+            if entry_count[0] > MAX_ENTRIES:
+                raise _PushPolicyFail("too_many_entries")
+            is_l = os.path.islink(cur_full)
+            if DEREF:
+                if is_l and not os.path.exists(cur_full):
+                    raise _PushPolicyFail(f"dangling_symlink:{cur_arc}")
+                st = os.stat(cur_full)
+                rfull = os.path.realpath(cur_full)
+                _check_all_denied(cur_full, rfull, cur_arc)
+                if stat.S_ISDIR(st.st_mode):
+                    key = (st.st_dev, st.st_ino)
+                    if key in anc_inodes:
+                        raise _PushPolicyFail(f"symlink_cycle:{cur_arc}")
+                    _add_dir_entry(tf, cur_arc, st)
+                    for nm in sorted(os.listdir(cur_full)):
+                        _stream_entry(tf, os.path.join(cur_full, nm), f"{cur_arc}/{nm}", real_scope_root, anc_inodes | {key})
+                elif stat.S_ISREG(st.st_mode):
+                    _add_reg_file(tf, cur_arc, cur_full)
+                else:
+                    raise _PushPolicyFail(f"special_file_refused:{cur_arc}")
+            else:
+                if is_l:
+                    tgt = os.readlink(cur_full)
+                    tgt_n = tgt.replace("\\\\", "/")
+                    if not tgt or tgt_n.startswith("/") or (len(tgt_n) >= 2 and tgt_n[1] == ":" and tgt_n[0].isalpha()):
+                        raise _PushPolicyFail(f"unsafe_symlink_target:{cur_arc}")
+                    res_t = os.path.realpath(os.path.join(os.path.dirname(cur_full), *tgt_n.split("/")))
+                    if res_t != real_scope_root and not res_t.startswith(real_scope_root + os.sep):
+                        raise _PushPolicyFail(f"unsafe_symlink_target:{cur_arc}")
+                    _check_all_denied(cur_full, res_t, cur_arc)
+                    ti = tarfile.TarInfo(name=cur_arc)
+                    ti.type = tarfile.SYMTYPE
+                    ti.linkname = tgt
+                    ti.size = 0
+                    ti.mode = 0o777
+                    ti.mtime = 0
+                    ti.uid = 0
+                    ti.gid = 0
+                    ti.uname = ""
+                    ti.gname = ""
+                    tf.addfile(ti)
+                    streamed_members.append(cur_arc)
+                    return
+                st = os.lstat(cur_full)
+                rfull = os.path.realpath(cur_full)
+                _check_all_denied(cur_full, rfull, cur_arc)
+                if stat.S_ISDIR(st.st_mode):
+                    _add_dir_entry(tf, cur_arc, st)
+                    for nm in sorted(os.listdir(cur_full)):
+                        _stream_entry(tf, os.path.join(cur_full, nm), f"{cur_arc}/{nm}", real_scope_root, anc_inodes)
+                elif stat.S_ISREG(st.st_mode):
+                    _add_reg_file(tf, cur_arc, cur_full)
+                else:
+                    raise _PushPolicyFail(f"special_file_refused:{cur_arc}")
+
+        with tarfile.open(fileobj=out_w, mode="w|", format=tarfile.PAX_FORMAT) as tf:
+            for r_full, r_arc, r_parent_real in roots:
+                scope_root = os.path.realpath(r_full) if CFG["mode_src"] == "src" else r_parent_real
+                _stream_entry(tf, r_full, r_arc, scope_root, set())
+        out_w.flush()
+        got_sha = hashlib.sha256(("\\n".join(sorted(streamed_members))).encode("utf-8")).hexdigest()
+        if EXPECT_SHA and got_sha != EXPECT_SHA:
+            raise _PushPolicyFail("member_set_changed_during_stream")
+
+    sys.stderr.write("WF_PUSH_TRAILER=" + json.dumps({
+        "ok": True,
+        "bytes": int(out_w.n),
+        "members": len(streamed_members),
+        "md5": out_w.h.hexdigest().lower(),
+    }, ensure_ascii=True) + "\\n")
+    sys.stderr.flush()
+except _PushPolicyFail as exc:
+    sys.stderr.write("WF_PUSH_ERR_KIND=policy\\n")
+    sys.stderr.write(f"WF_PUSH_ERR={exc}\\n")
+    sys.stderr.flush()
+    sys.exit(3)
+except Exception as exc:
+    sys.stderr.write("WF_PUSH_ERR_KIND=runtime\\n")
+    sys.stderr.write(f"WF_PUSH_ERR={type(exc).__name__}:{exc}\\n")
+    sys.stderr.flush()
+    sys.exit(1)
+"""
+    return common + "\n" + body.strip() + "\n"
+
+
+def _stat_drive_object(
+    cfg: WorkfusionConfig,
+    policy: Optional[Any],
+    remote: str,
+    rel_path: str,
+    *,
+    timeout: float = 45.0,
+) -> tuple[bool, Optional[dict[str, Any]]]:
+    """Return `(exists, stat_dict)` for `<remote>:<rel_path>` via `rclone lsjson --stat --hash`."""
+    from .colab import ColabError
+
+    target = f"{remote}:{rel_path}"
+    rc, out, err = _run_rclone(
+        ["lsjson", "--stat", "--hash", target],
+        config=cfg, policy=policy, timeout=timeout,
+    )
+    if rc in (3, 4):
+        return False, None
+    if rc != 0:
+        raise ColabError(_format_rclone_err(f"rclone lsjson --stat failed on '{target}'", rc, err[:_DRIVE_PUSH_MAX_STDERR_CHARS], remote))
+    if out.strip() in ("", "null"):
+        return False, None
+    try:
+        obj = json.loads(out)
+    except ValueError:
+        raise ColabError(f"rclone lsjson --stat returned malformed JSON for '{target}'.") from None
+    if obj is None:
+        return False, None
+    if not isinstance(obj, dict):
+        raise ColabError(f"Unexpected lsjson --stat payload for '{target}'.")
+    return True, obj
+
+
+def _extract_stat_md5_and_size(stat_obj: dict[str, Any]) -> tuple[Optional[str], int]:
+    hashes = stat_obj.get("Hashes") if isinstance(stat_obj.get("Hashes"), dict) else {}
+    md5 = str(hashes.get("md5") or hashes.get("MD5") or "").strip().lower() or None
+    if md5 is not None and not _MD5_HEX_RE.match(md5):
+        md5 = None
+    size = int(stat_obj.get("Size") or 0)
+    return md5, size
+
+
+def _cleanup_partial_drive_object(
+    cfg: WorkfusionConfig,
+    policy: Optional[Any],
+    remote: str,
+    tmp_rel: str,
+    *,
+    timeout: float = _DRIVE_PUSH_CLEANUP_TIMEOUT_S,
+    verify_absent_after_delay: bool = False,
+) -> tuple[bool, Optional[str]]:
+    """Best-effort bounded removal of our unique `.ztc-partial-*` staging object (NEVER touches final path)."""
+    from .colab import ColabError, ColabPolicyError, sanitize_diagnostic
+
+    target = f"{remote}:{tmp_rel}"
+    try:
+        rc, _, err = _run_rclone(
+            ["deletefile", target],
+            config=cfg, policy=policy, timeout=timeout,
+        )
+        if rc == 0:
+            return True, None
+        if rc in (3, 4):
+            if verify_absent_after_delay:
+                time.sleep(0.3)
+                ex_late, _ = _stat_drive_object(cfg, policy, remote, tmp_rel, timeout=min(15.0, timeout))
+                if ex_late:
+                    rc2, _, err2 = _run_rclone(["deletefile", target], config=cfg, policy=policy, timeout=min(30.0, timeout))
+                    if rc2 in (0, 3, 4):
+                        return True, None
+                    return False, sanitize_diagnostic(err2[:_DRIVE_PUSH_MAX_STDERR_CHARS], limit=200)
+            return True, None
+        return False, sanitize_diagnostic(err[:_DRIVE_PUSH_MAX_STDERR_CHARS], limit=200)
+    except (ColabError, ColabPolicyError, OSError) as exc:
+        return False, sanitize_diagnostic(exc, limit=200)
+
+
+def _check_drive_free_space_for_push(
+    cfg: WorkfusionConfig,
+    policy: Optional[Any],
+    remote: str,
+    estimated_bytes: int,
+    *,
+    timeout: float = 30.0,
+) -> str:
+    """Check `rclone about --json <remote>:` when available. Returns `'ok'` or `'skipped'`; raises on insufficient space."""
+    from .colab import ColabError
+
+    try:
+        rc, out, _ = _run_rclone(
+            ["about", "--json", f"{remote}:"],
+            config=cfg, policy=policy, timeout=timeout,
+        )
+    except ColabError:
+        return "skipped"
+    if rc != 0 or not out.strip():
+        return "skipped"
+    try:
+        obj = json.loads(out)
+    except ValueError:
+        return "skipped"
+    if not isinstance(obj, dict):
+        return "skipped"
+    free_val = obj.get("free")
+    if isinstance(free_val, bool) or not isinstance(free_val, (int, float)) or not math.isfinite(float(free_val)):
+        return "skipped"
+    free_b = int(free_val)
+    if free_b < estimated_bytes:
+        raise ColabError(
+            f"Insufficient free space on Data Drive '{remote}:': free={free_b} bytes < estimated={estimated_bytes} bytes."
+        )
+    return "ok"
+
+
+def _parse_push_trailer(stderr_text: str) -> Optional[dict[str, Any]]:
+    for ln in reversed((stderr_text or "").splitlines()):
+        s = ln.strip()
+        if s.startswith(_DRIVE_PUSH_TRAILER_PREFIX):
+            try:
+                obj = json.loads(s[len(_DRIVE_PUSH_TRAILER_PREFIX):])
+            except ValueError:
+                return None
+            return obj if isinstance(obj, dict) else None
+    return None
+
+
+def drive_push_from_server(
+    config: WorkfusionConfig,
+    ctx: Any,
+    *,
+    host: str,
+    drive_path: str,
+    src: Optional[str] = None,
+    base: Optional[str] = None,
+    names: Optional[list[str]] = None,
+    overwrite: bool = False,
+    dereference: bool = True,
+    timeout: float = 0.0,
+    stall_seconds: Optional[float] = None,
+    progress_cb: Optional[Callable[[int, float, float], None]] = None,
+    ssh_builder: Optional[Callable[[str, str], list[str]]] = None,
+    abort_cb: Optional[Callable[[], bool]] = None,
+    _enforce_worker_job_id: Optional[str] = None,
+    _spec_override: Optional[dict[str, Any]] = None,
+    _policy_override: Optional[Any] = None,
+) -> dict[str, Any]:
+    """Stream SSH server dir/files -> PC RAM (zero PC disk) -> `rclone rcat` on the dedicated Data Drive.
+
+    - Stages to unique sibling `.ztc-partial-<id>-<basename>`, computes MD5 in-pass on both server and PC,
+      verifies Server == PC == Drive MD5 & size on the temp object, then promotes via `rclone moveto`.
+    - On ANY error, abort, stall, or MD5 mismatch, removes ONLY the temporary staging object (never the final path).
+    - `timeout == 0` disables fixed wall-clock timeout (protected by stall watchdog + cancel abort).
+    """
+    from .colab import (
+        MAX_CLI_STDERR_BYTES,
+        MAX_CLI_STDOUT_BYTES,
+        _NO_WINDOW,
+        ColabError,
+        ColabPolicyError,
+        _check_push_max_bytes,
+        _drain_bounded,
+        _parse_kv_lines,
+        _suppress_wer_dialogs,
+        _validate_ssh_host_for_transfer,
+        check_drive_deny_globs,
+        check_push_path_allowed,
+        default_ssh_cmd,
+        load_effective_policy,
+        sanitize_diagnostic,
+        validate_server_path,
+    )
+    from .colab_drive import _is_job_read_only
+    from .colab_relay import submit_relay_drive_push
+
+    _suppress_wer_dialogs()
+    to_s = _validate_drive_push_timeout(timeout)
+
+    if ssh_builder is None:
+        relay_jdir = _require_worker_relay_for_drive_op(ctx, "drive_push")
+        if relay_jdir is not None:
+            return submit_relay_drive_push(
+                relay_jdir,
+                host=host,
+                drive_path=drive_path,
+                src=src,
+                base=base,
+                names=list(names) if names is not None else None,
+                overwrite=bool(overwrite),
+                dereference=bool(dereference),
+                timeout=to_s,
+                progress_cb=progress_cb,
+            )
+
+    cfg = dataclasses.replace(config, state_dir=ctx.state_dir) if ctx.state_dir != config.state_dir else config
+    spec = _spec_override if _spec_override is not None else (
+        read_json(ctx.job_dir / "spec.json", default=None) if getattr(ctx, "job_dir", None) else None
+    )
+    if _is_job_read_only(spec):
+        raise ColabPolicyError("`colab drive-push` is refused in a read_only job.")
+
+    policy = _policy_override if _policy_override is not None else load_effective_policy(cfg, ctx, spec)
+    remote = _require_data_drive_remote(cfg, policy)
+    rel_drive = normalize_drive_path(
+        drive_path, remote=remote, allow_root=False, reject_trailing_slash=True, reject_stray_colon=True, label="--drive"
+    )
+    eff_worker_jid = _enforce_worker_job_id or (
+        str(getattr(ctx, "job_id", None) or "") if getattr(ctx, "is_worker", False) else None
+    )
+    if getattr(ctx, "is_worker", False) and not eff_worker_jid:
+        raise ColabPolicyError("Refused `colab drive-push`: worker context missing authoritative job_id.")
+    _check_drive_write_target(
+        rel_drive,
+        policy=policy,
+        op_name="drive-push",
+        enforce_worker_job_id=eff_worker_jid,
+        allow_datasets=True,
+    )
+    check_drive_deny_globs(rel_drive, policy.drive_deny_globs, target_kind="drive", label="drive-push --drive")
+
+    canon_host = _validate_ssh_host_for_transfer(host, policy, spec)
+    safe_host = _redact_host_user(canon_host)
+
+    # Validate mutually exclusive `--src` vs `--base` + `--names`.
+    has_src = src is not None and str(src).strip() != ""
+    has_base = base is not None and str(base).strip() != ""
+    has_names = names is not None and len(names) > 0
+    if has_src and (has_base or has_names):
+        raise ColabPolicyError("`drive-push` accepts either --src OR (--base with --names), not both.")
+    if not has_src and not (has_base and has_names):
+        raise ColabPolicyError("`drive-push` requires either --src <path> or both --base <dir> and --names <a b ...>.")
+
+    clean_src: Optional[str] = None
+    clean_base: Optional[str] = None
+    clean_names: list[str] = []
+    if has_src:
+        clean_src = validate_server_path(src, label="--src")
+        check_push_path_allowed(clean_src)
+        check_drive_deny_globs(clean_src, policy.drive_deny_globs, target_kind="server", label="drive-push --src")
+    else:
+        clean_base = validate_server_path(base, label="--base")
+        check_push_path_allowed(clean_base)
+        check_drive_deny_globs(clean_base, policy.drive_deny_globs, target_kind="server", label="drive-push --base")
+        clean_names = _validate_drive_push_names(names)
+        if not rel_drive.lower().endswith(".tar"):
+            raise ColabPolicyError("`drive-push --base --names` requires a '--drive .../*.tar' destination.")
+        for nm in clean_names:
+            joined = f"{clean_base.rstrip('/')}/{nm}"
+            check_push_path_allowed(joined)
+            check_drive_deny_globs(joined, policy.drive_deny_globs, target_kind="server", label="drive-push --names")
+            check_drive_deny_globs(nm, policy.drive_deny_globs, target_kind="drive", label="drive-push --names")
+
+    _assert_rclone_safe_env(cfg, policy)
+
+    # 1. Fail-fast check on Drive destination before scanning or streaming.
+    exists_dst, dst_stat = _stat_drive_object(cfg, policy, remote, rel_drive, timeout=45.0)
+    if exists_dst and isinstance(dst_stat, dict):
+        if bool(dst_stat.get("IsDir")):
+            raise ColabPolicyError(
+                f"Refused `drive-push`: Drive destination '{remote}:{rel_drive}' is an existing directory."
+            )
+        if not overwrite:
+            raise ColabPolicyError(
+                f"Drive object '{remote}:{rel_drive}' already exists; pass --overwrite to replace."
+            )
+
+    t0 = time.monotonic()
+    deadline: Optional[float] = (t0 + to_s) if to_s > 0.0 else None
+    eff_stall_s = (
+        float(stall_seconds)
+        if stall_seconds is not None
+        else float(getattr(policy, "push_stall_seconds", getattr(cfg, "push_stall_seconds", DEFAULT_PUSH_STALL_SECONDS)))
+    )
+    if not math.isfinite(eff_stall_s) or eff_stall_s < 0.0:
+        eff_stall_s = DEFAULT_PUSH_STALL_SECONDS
+
+    drive_parent = posixpath.dirname(rel_drive)
+    drive_base = posixpath.basename(rel_drive)
+    max_bytes = int(round(policy.push_max_gb * 1_000_000_000)) if policy.push_max_gb > 0.0 else 0
+
+    # 2. Server-side preflight (embedded base64 JSON over stdin — zero paths/globs in remote argv).
+    preflight_cfg: dict[str, Any] = {
+        "mode_src": "src" if has_src else "base_names",
+        "src": clean_src,
+        "base": clean_base,
+        "names": clean_names,
+        "dereference": bool(dereference),
+        "drive_is_tar": rel_drive.lower().endswith(".tar"),
+        "drive_dir": drive_parent,
+        "max_bytes": max_bytes,
+        "max_entries": 500_000,
+        "has_deny_globs": bool(policy.drive_deny_globs),
+    }
+    preflight_script = _build_server_drive_push_preflight_script(preflight_cfg, deny_globs=policy.drive_deny_globs)
+    build_ssh = ssh_builder or default_ssh_cmd
+    ssh_argv = build_ssh(canon_host, _build_ssh_stdin_python_cmd())
+
+    def _drain_head_tail(
+        stream: Any,
+        *,
+        half_bytes: int,
+        dest: list[bytes],
+        touch_state: Optional[dict[str, Any]] = None,
+    ) -> None:
+        head = bytearray()
+        tail = bytearray()
+        overflow = False
+        try:
+            while True:
+                chunk = stream.read(16384)
+                if not chunk:
+                    break
+                if touch_state is not None:
+                    touch_state["last_mono"] = time.monotonic()
+                if not overflow and len(head) < half_bytes:
+                    need = half_bytes - len(head)
+                    head.extend(chunk[:need])
+                    rem = chunk[need:]
+                    if not rem:
+                        continue
+                    chunk = rem
+                tail.extend(chunk)
+                if len(tail) > half_bytes:
+                    overflow = True
+                    del tail[:-half_bytes]
+        except (OSError, ValueError):
+            pass
+        finally:
+            if overflow:
+                dest.append(bytes(head) + b"\n...[stderr truncated]...\n" + bytes(tail))
+            else:
+                dest.append(bytes(head) + bytes(tail))
+            with contextlib.suppress(OSError):
+                stream.close()
+
+    def _feed_stdin_thread(fh: Any, data: bytes) -> None:
+        try:
+            fh.write(data)
+            fh.flush()
+        except OSError:
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                fh.close()
+
+    # Preflight polls with abort_cb + stall watchdog (no arbitrary 180 s cap when `--timeout 0` on huge dirs/archives).
+    pf_state = {"last_mono": time.monotonic()}
+    pf_out_h: list[bytes] = []
+    pf_err_h: list[bytes] = []
+    pf_stall_s = max(180.0, eff_stall_s) if eff_stall_s > 0.0 else 0.0
+    p_job = KillOnCloseJob()
+    p_proc = subprocess.Popen(
+        ssh_argv,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        creationflags=_NO_WINDOW if os.name == "nt" else 0,
+    )
+    p_job.assign(p_proc.pid)
+    assert p_proc.stdin is not None and p_proc.stdout is not None and p_proc.stderr is not None
+    tp_in = threading.Thread(target=_feed_stdin_thread, args=(p_proc.stdin, preflight_script.encode("utf-8")), daemon=True)
+    tp_out = threading.Thread(
+        target=_drain_head_tail,
+        kwargs={"stream": p_proc.stdout, "half_bytes": MAX_CLI_STDOUT_BYTES // 2, "dest": pf_out_h, "touch_state": pf_state},
+        daemon=True,
+    )
+    tp_err = threading.Thread(
+        target=_drain_head_tail,
+        kwargs={"stream": p_proc.stderr, "half_bytes": MAX_CLI_STDERR_BYTES // 2, "dest": pf_err_h, "touch_state": pf_state},
+        daemon=True,
+    )
+    tp_in.start()
+    tp_out.start()
+    tp_err.start()
+    pf_kill_reason: Optional[str] = None
+    try:
+        while p_proc.poll() is None:
+            now_pf = time.monotonic()
+            if abort_cb:
+                try:
+                    if abort_cb():
+                        pf_kill_reason = "aborted"
+                        break
+                except Exception:  # noqa: BLE001
+                    pf_kill_reason = "aborted"
+                    break
+            if deadline is not None and now_pf > deadline:
+                pf_kill_reason = "timeout"
+                break
+            if pf_stall_s > 0.0 and (now_pf - pf_state["last_mono"]) > pf_stall_s:
+                pf_kill_reason = "stalled"
+                break
+            time.sleep(0.1)
+        if pf_kill_reason is not None:
+            p_job.terminate()
+            kill_process_tree(p_proc.pid)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                p_proc.wait(timeout=3.0)
+            if pf_kill_reason == "aborted":
+                raise ColabError(f"drive-push server preflight aborted on '{safe_host}'.")
+            if pf_kill_reason == "stalled":
+                raise ColabError(f"drive-push server preflight stalled (> {pf_stall_s:g}s) on '{safe_host}'.")
+            raise ColabError(f"drive-push server preflight timed out on '{safe_host}'.")
+    finally:
+        if p_proc.poll() is None:
+            p_job.terminate()
+            kill_process_tree(p_proc.pid)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                p_proc.wait(timeout=3.0)
+        p_job.close()
+        for thr in (tp_in, tp_out, tp_err):
+            thr.join(timeout=2.0)
+
+    out_ps = (pf_out_h[0] if pf_out_h else b"").decode("utf-8", "replace")
+    err_ps = (pf_err_h[0] if pf_err_h else b"").decode("utf-8", "replace")
+    kv_p = _parse_kv_lines(out_ps)
+    pf_raw = kv_p.get("WF_PREFLIGHT")
+    pf_obj: Optional[dict[str, Any]] = None
+    if pf_raw:
+        with contextlib.suppress(ValueError):
+            parsed_pf = json.loads(pf_raw)
+            if isinstance(parsed_pf, dict):
+                pf_obj = parsed_pf
+    if pf_obj is None or not pf_obj.get("ok"):
+        raw_err_msg = (
+            str(pf_obj.get("error"))
+            if isinstance(pf_obj, dict) and pf_obj.get("error")
+            else (err_ps or out_ps)
+        )
+        err_msg = sanitize_diagnostic(raw_err_msg, limit=240)
+        if isinstance(pf_obj, dict) and pf_obj.get("kind") == "policy":
+            if err_msg.startswith("too_large:"):
+                raise ColabPolicyError(
+                    f"drive-push refused on '{safe_host}': exceeds ZTC_WF_PUSH_MAX_GB={policy.push_max_gb:g} ({err_msg})."
+                )
+            raise ColabPolicyError(f"drive-push refused on '{safe_host}': {err_msg}")
+        raise ColabError(f"drive-push server preflight failed on '{safe_host}': {err_msg}")
+
+    try:
+        push_mode = str(pf_obj["push_mode"])
+        member_count = int(pf_obj["member_count"])
+        total_raw_bytes = int(pf_obj["total_raw_bytes"])
+        members_sha256 = str(pf_obj["members_sha256"])
+        if push_mode not in ("tar", "single_file") or member_count < 0 or total_raw_bytes < 0:
+            raise ValueError("invalid preflight fields")
+    except (KeyError, TypeError, ValueError):
+        raise ColabError(f"drive-push server preflight returned malformed payload on '{safe_host}'.") from None
+    _check_push_max_bytes(total_raw_bytes, policy.push_max_gb, label="drive-push")
+
+    # 3. Best-effort Drive free-space check (includes tar overhead: 1536 B/member + 10240 B EOF blocks).
+    estimated_bytes = (
+        total_raw_bytes + member_count * 1536 + 10240
+        if push_mode == "tar"
+        else total_raw_bytes
+    )
+    free_space_status = _check_drive_free_space_for_push(
+        cfg, policy, remote, estimated_bytes,
+        timeout=min(30.0, max(5.0, (deadline - time.monotonic()) if deadline is not None else 30.0)),
+    )
+
+    # 4. Stream Server -> PC RAM -> unique temporary sibling on Data Drive (NEVER writes directly to final path!).
+    tmp_name = f".ztc-partial-{uuid.uuid4().hex[:12]}-{drive_base}"
+    tmp_rel = f"{drive_parent}/{tmp_name}" if drive_parent else tmp_name
+    tmp_target = f"{remote}:{tmp_rel}"
+
+    stream_cfg = dict(preflight_cfg)
+    stream_cfg["push_mode"] = push_mode
+    stream_cfg["expect_members_sha256"] = members_sha256
+    stream_script = _build_server_drive_push_stream_script(stream_cfg, deny_globs=policy.drive_deny_globs)
+
+    rclone_env = _build_rclone_env(cfg, policy)
+    rclone_base = _resolve_rclone_argv(cfg, policy) + ["--ask-password=false"]
+    rcmd = rclone_base + [
+        "rcat",
+        "--drive-chunk-size=64M",
+        "--drive-stop-on-upload-limit",
+        tmp_target,
+    ]
+
+    sjob = KillOnCloseJob()
+    rjob = KillOnCloseJob()
+    sproc: Optional[subprocess.Popen[bytes]] = None
+    rproc: Optional[subprocess.Popen[bytes]] = None
+    s_err_h: list[bytes] = []
+    r_err_h: list[bytes] = []
+    t_se: Optional[threading.Thread] = None
+    t_re: Optional[threading.Thread] = None
+    t_in: Optional[threading.Thread] = None
+    wd_stop = threading.Event()
+    wd_thread: Optional[threading.Thread] = None
+
+    pc_md5 = hashlib.md5(usedforsecurity=False)
+    bytes_streamed = 0
+    progress_state = {"last_mono": time.monotonic(), "bytes": 0, "finalizing": False}
+    watchdog_reason: list[str] = []
+    pipe_broken = False
+    need_tmp_cleanup = False
+    promoted = False
+    keep_tmp_on_error = False
+
+    def _kill_both() -> None:
+        if sproc is not None and sproc.poll() is None:
+            sjob.terminate()
+            kill_process_tree(sproc.pid)
+        if rproc is not None and rproc.poll() is None:
+            rjob.terminate()
+            kill_process_tree(rproc.pid)
+
+    def _wait_both_dead() -> None:
+        if sproc is not None and sproc.poll() is None:
+            sjob.terminate()
+            kill_process_tree(sproc.pid)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                sproc.wait(timeout=4.0)
+        if rproc is not None and rproc.poll() is None:
+            rjob.terminate()
+            kill_process_tree(rproc.pid)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                rproc.wait(timeout=5.0)
+
+    def _watchdog_loop() -> None:
+        while not wd_stop.is_set():
+            try:
+                now_m = time.monotonic()
+                if abort_cb and abort_cb():
+                    watchdog_reason.append("aborted")
+                    _kill_both()
+                    return
+                if deadline is not None and now_m > deadline:
+                    watchdog_reason.append("timeout")
+                    _kill_both()
+                    return
+                if eff_stall_s > 0.0 and not progress_state["finalizing"]:
+                    if (now_m - progress_state["last_mono"]) > eff_stall_s:
+                        watchdog_reason.append("stalled")
+                        _kill_both()
+                        return
+            except Exception:  # noqa: BLE001 - fail safe on abort_cb exception
+                watchdog_reason.append("aborted")
+                _kill_both()
+                return
+            wd_stop.wait(timeout=0.25)
+
+    try:
+        try:
+            sproc = subprocess.Popen(
+                ssh_argv,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                creationflags=_NO_WINDOW if os.name == "nt" else 0,
+            )
+            sjob.assign(sproc.pid)
+            rproc = subprocess.Popen(
+                rcmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                env=rclone_env,
+                creationflags=_NO_WINDOW if os.name == "nt" else 0,
+            )
+            rjob.assign(rproc.pid)
+            need_tmp_cleanup = True
+            assert sproc.stdin is not None and sproc.stdout is not None and sproc.stderr is not None
+            assert rproc.stdin is not None and rproc.stderr is not None
+
+            # Keep head+tail of server stderr so WF_PUSH_TRAILER is never truncated AND keepalives refresh stall clock!
+            t_se = threading.Thread(
+                target=_drain_head_tail,
+                kwargs={"stream": sproc.stderr, "half_bytes": MAX_CLI_STDERR_BYTES // 2, "dest": s_err_h, "touch_state": progress_state},
+                daemon=True,
+            )
+            t_re = threading.Thread(target=_drain_bounded, args=(rproc.stderr, MAX_CLI_STDERR_BYTES, r_err_h, [False]), daemon=True)
+            t_se.start()
+            t_re.start()
+
+            t_in = threading.Thread(target=_feed_stdin_thread, args=(sproc.stdin, stream_script.encode("utf-8")), daemon=True)
+            t_in.start()
+
+            wd_thread = threading.Thread(target=_watchdog_loop, name="wf-dpush-wd", daemon=True)
+            wd_thread.start()
+
+            last_prog_emit = time.monotonic()
+            while True:
+                if watchdog_reason:
+                    break
+                buf = sproc.stdout.read(_DRIVE_PUSH_CHUNK_BYTES)
+                if not buf:
+                    break
+                pc_md5.update(buf)
+                bytes_streamed += len(buf)
+                now_m = time.monotonic()
+                progress_state["last_mono"] = now_m
+                progress_state["bytes"] = bytes_streamed
+                try:
+                    rproc.stdin.write(buf)
+                except OSError:
+                    pipe_broken = True
+                    if sproc.poll() is None:
+                        sjob.terminate()
+                        kill_process_tree(sproc.pid)
+                    break
+                if progress_cb is not None and (now_m - last_prog_emit) >= _DRIVE_PUSH_PROGRESS_INTERVAL_S:
+                    last_prog_emit = now_m
+                    dt_now = max(0.001, now_m - t0)
+                    with contextlib.suppress(Exception):
+                        progress_cb(bytes_streamed, dt_now, (bytes_streamed / 1_000_000.0) / dt_now)
+
+            progress_state["finalizing"] = True
+            with contextlib.suppress(OSError):
+                rproc.stdin.flush()
+            with contextlib.suppress(OSError):
+                rproc.stdin.close()
+
+            # Do not choke 64 MiB chunk finalize on modest production stall values (e.g. 30 s);
+            # only shrink finalize wait when stall_s is explicitly tiny (< 5 s, e.g. unit tests).
+            fin_wait = _DRIVE_PUSH_FINALIZE_TIMEOUT_S
+            if 0.0 < eff_stall_s < 5.0:
+                fin_wait = min(fin_wait, max(1.0, eff_stall_s * 2.0))
+            if deadline is not None:
+                fin_wait = max(1.0, min(fin_wait, deadline - time.monotonic()))
+
+            try:
+                sproc.wait(timeout=min(60.0, fin_wait))
+            except subprocess.TimeoutExpired:
+                _kill_both()
+                watchdog_reason.append("ssh_finalize_timeout")
+            try:
+                rproc.wait(timeout=fin_wait)
+            except subprocess.TimeoutExpired:
+                _kill_both()
+                watchdog_reason.append("rclone_finalize_timeout")
+
+            wd_stop.set()
+            if wd_thread is not None:
+                wd_thread.join(timeout=2.0)
+            if t_in is not None:
+                t_in.join(timeout=2.0)
+            if t_se is not None:
+                t_se.join(timeout=2.0)
+            if t_re is not None:
+                t_re.join(timeout=2.0)
+
+            rc_s = int(sproc.returncode if sproc.returncode is not None else 1)
+            rc_r = int(rproc.returncode if rproc.returncode is not None else 1)
+            s_err_s = (s_err_h[0] if s_err_h else b"").decode("utf-8", "replace")
+            r_err_s = (r_err_h[0] if r_err_h else b"").decode("utf-8", "replace")[:_DRIVE_PUSH_MAX_STDERR_CHARS]
+        finally:
+            wd_stop.set()
+            _wait_both_dead()
+            sjob.close()
+            rjob.close()
+            for thr in (wd_thread, t_in, t_se, t_re):
+                if thr is not None and thr.is_alive():
+                    thr.join(timeout=1.5)
+
+        def _fail_and_cleanup(msg: str, *, as_policy: bool = False) -> None:
+            nonlocal need_tmp_cleanup
+            cleaned, cl_err = _cleanup_partial_drive_object(
+                cfg, policy, remote, tmp_rel, verify_absent_after_delay=True
+            )
+            need_tmp_cleanup = False
+            cl_note = "partial Drive object removed" if cleaned else f"partial cleanup warning: {cl_err}"
+            full_msg = f"{msg} ({cl_note})."
+            if as_policy:
+                raise ColabPolicyError(full_msg)
+            raise ColabError(full_msg)
+
+        if watchdog_reason:
+            why = watchdog_reason[0]
+            if why == "aborted":
+                _fail_and_cleanup("drive-push aborted")
+            elif why == "timeout":
+                _fail_and_cleanup(f"drive-push timed out after {to_s:g}s")
+            elif why == "stalled":
+                _fail_and_cleanup(f"drive-push stalled with no progress for > {eff_stall_s:g}s")
+            else:
+                _fail_and_cleanup(f"drive-push failed during finalize ({why})")
+
+        if pipe_broken and rc_r != 0:
+            _fail_and_cleanup(_format_rclone_err(f"rclone rcat exited early for '{remote}:{rel_drive}'", rc_r, r_err_s, remote))
+
+        if rc_s != 0:
+            kv_se = _parse_kv_lines(s_err_s)
+            is_pol = kv_se.get("WF_PUSH_ERR_KIND") == "policy"
+            why_s = sanitize_diagnostic(kv_se.get("WF_PUSH_ERR") or s_err_s, limit=240)
+            _fail_and_cleanup(f"drive-push server stream failed on '{safe_host}': {why_s}", as_policy=is_pol)
+
+        if rc_r != 0:
+            _fail_and_cleanup(_format_rclone_err(f"rclone rcat failed for '{remote}:{rel_drive}'", rc_r, r_err_s, remote))
+
+        # 5. Triple MD5 verification: Server trailer == PC in-pass MD5 == Drive temp object MD5!
+        pc_md5_hex = pc_md5.hexdigest().lower()
+        trailer = _parse_push_trailer(s_err_s)
+        tr_bytes = -1
+        tr_members = member_count
+        if isinstance(trailer, dict):
+            raw_tb = trailer.get("bytes", -1)
+            if isinstance(raw_tb, int) and not isinstance(raw_tb, bool):
+                tr_bytes = raw_tb
+            raw_tm = trailer.get("members")
+            if isinstance(raw_tm, int) and not isinstance(raw_tm, bool) and raw_tm >= 0:
+                tr_members = raw_tm
+        if (
+            not isinstance(trailer, dict)
+            or trailer.get("ok") is not True
+            or tr_bytes != bytes_streamed
+            or str(trailer.get("md5") or "").lower() != pc_md5_hex
+        ):
+            safe_tr = sanitize_diagnostic(repr(trailer), limit=160)
+            _fail_and_cleanup(
+                f"drive-push server-to-PC integrity mismatch on '{safe_host}' "
+                f"(pc_bytes={bytes_streamed}, pc_md5={pc_md5_hex}, trailer={safe_tr})"
+            )
+
+        try:
+            tmp_exists, tmp_stat = _stat_drive_object(cfg, policy, remote, tmp_rel, timeout=60.0)
+        except ColabError as exc:
+            _fail_and_cleanup(f"drive-push post-upload stat failed: {exc}")
+            raise  # unreachable
+        if not tmp_exists or not isinstance(tmp_stat, dict):
+            _fail_and_cleanup(f"drive-push temporary object missing after rcat ('{tmp_rel}')")
+        drv_md5, drv_size = _extract_stat_md5_and_size(tmp_stat)  # type: ignore[arg-type]
+        if drv_md5 is None:
+            _fail_and_cleanup(
+                f"drive-push requires an MD5-capable Data Drive remote (remote '{remote}:' returned no MD5 hash; "
+                "crypt/hashless remotes are unsupported)"
+            )
+        if drv_md5 != pc_md5_hex or drv_size != bytes_streamed:
+            _fail_and_cleanup(
+                f"drive-push MD5/size mismatch on Data Drive: expected md5={pc_md5_hex} size={bytes_streamed}, "
+                f"got md5={drv_md5} size={drv_size}"
+            )
+
+        # 6. Promote unique temp sibling -> final Drive path via server-side `rclone moveto`.
+        final_target = f"{remote}:{rel_drive}"
+        mov_args = ["moveto"]
+        if not overwrite:
+            mov_args.append("--ignore-existing")
+        mov_args += [tmp_target, final_target]
+        try:
+            rc_m, _, err_m = _run_rclone(
+                mov_args,
+                config=cfg, policy=policy, timeout=_DRIVE_PUSH_PROMOTE_TIMEOUT_S,
+            )
+        except ColabError as exc:
+            if overwrite:
+                # If rclone deleted the previous target before failing/timing out, preserve verified temp copy!
+                fin_after, _ = (False, None)
+                with contextlib.suppress(ColabError):
+                    fin_after, _ = _stat_drive_object(cfg, policy, remote, rel_drive, timeout=30.0)
+                if not fin_after:
+                    keep_tmp_on_error = True
+                    raise ColabError(
+                        f"rclone moveto promote failed for '{final_target}' ({exc}); final target missing, "
+                        f"verified staged object preserved at '{tmp_target}'."
+                    ) from None
+            _fail_and_cleanup(f"rclone moveto promote failed for '{final_target}': {exc}")
+            raise  # unreachable
+
+        if rc_m != 0:
+            err_fmt = _format_rclone_err(
+                f"rclone moveto promote failed for '{final_target}'",
+                rc_m, err_m[:_DRIVE_PUSH_MAX_STDERR_CHARS], remote,
+            )
+            if overwrite:
+                fin_after, _ = (False, None)
+                with contextlib.suppress(ColabError):
+                    fin_after, _ = _stat_drive_object(cfg, policy, remote, rel_drive, timeout=30.0)
+                if not fin_after:
+                    keep_tmp_on_error = True
+                    raise ColabError(
+                        f"{err_fmt}; final target missing, verified staged object preserved at '{tmp_target}'."
+                    )
+            _fail_and_cleanup(err_fmt)
+
+        if overwrite:
+            promoted = True
+            need_tmp_cleanup = False
+
+        # Verify promotion outcome (under overwrite=False, detect concurrent writer race!).
+        try:
+            still_tmp, _ = _stat_drive_object(cfg, policy, remote, tmp_rel, timeout=45.0)
+            fin_exists, fin_stat = _stat_drive_object(cfg, policy, remote, rel_drive, timeout=45.0)
+        except ColabError as exc:
+            if promoted:
+                raise ColabError(
+                    f"drive-push promoted '{final_target}' successfully, but post-promote verification failed: {exc}"
+                ) from None
+            _fail_and_cleanup(f"drive-push post-promote verify failed: {exc}")
+            raise  # unreachable
+        fin_md5, fin_size = _extract_stat_md5_and_size(fin_stat) if (fin_exists and isinstance(fin_stat, dict)) else (None, -1)
+        if not overwrite and (still_tmp or not fin_exists or fin_md5 != pc_md5_hex or fin_size != bytes_streamed):
+            _fail_and_cleanup(
+                f"Drive object '{final_target}' already exists (concurrent write); pass --overwrite to replace",
+                as_policy=True,
+            )
+        promoted = True
+        need_tmp_cleanup = False
+        if not fin_exists or fin_md5 != pc_md5_hex or fin_size != bytes_streamed:
+            raise ColabError(
+                f"drive-push promoted '{final_target}', but final verification mismatched: "
+                f"expected md5={pc_md5_hex} size={bytes_streamed}, got md5={fin_md5} size={fin_size}."
+            )
+    except BaseException:
+        if need_tmp_cleanup and not promoted and not keep_tmp_on_error:
+            _cleanup_partial_drive_object(cfg, policy, remote, tmp_rel, verify_absent_after_delay=True)
+            need_tmp_cleanup = False
+        raise
+
+    # 7. Post-promotion duplicate-name check (advisory warning only; Google Drive allows duplicate names).
+    warnings: list[str] = []
+    with contextlib.suppress(ColabError, OSError, ValueError):
+        parent_target = f"{remote}:{drive_parent}" if drive_parent else f"{remote}:"
+        rc_p, out_p, _ = _run_rclone(["lsjson", parent_target], config=cfg, policy=policy, timeout=30.0)
+        if rc_p == 0 and out_p.strip():
+            p_items = json.loads(out_p)
+            if isinstance(p_items, list):
+                same_name = [it for it in p_items if isinstance(it, dict) and str(it.get("Name") or "") == drive_base]
+                if len(same_name) > 1:
+                    warnings.append(
+                        f"Duplicate filenames detected for '{drive_base}' in '{parent_target}' ({len(same_name)} copies); "
+                        f"run `rclone dedupe {parent_target}` to clean up."
+                    )
+
+    elapsed = max(0.001, time.monotonic() - t0)
+    out_res: dict[str, Any] = {
+        "ok": True,
+        "direction": "drive-push",
+        "via": "data_drive",
+        "remote": remote,
+        "drive_path": rel_drive,
+        "mode": push_mode,
+        "host": safe_host,
+        "bytes": bytes_streamed,
+        "seconds": round(elapsed, 3),
+        "mb_per_s": round((bytes_streamed / 1_000_000.0) / elapsed, 3),
+        "md5": pc_md5_hex,
+        "md5_ok": True,
+        "member_count": tr_members,
+        "dereference": bool(dereference),
+        "overwrite": bool(overwrite),
+        "pc_disk_bytes": 0,
+        "free_space_check": free_space_status,
+    }
+    if warnings:
+        out_res["warnings"] = warnings
+    return out_res
+
+
 # ---------------------------------------------------------------------------- modular CLI registration (minimal cli.py diff)
 
 def register_drive_cli(c_sub: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
-    """Register `colab save` and `colab drive-pull` subcommands on the `colab` parser."""
+    """Register `colab save`, `colab drive-push`, and `colab drive-pull` subcommands on the `colab` parser."""
     p_save = c_sub.add_parser(
         "save",
         help="Save files/checkpoints from a Colab runtime to the dedicated Data Drive (default: wfdrive).",
@@ -3094,17 +4818,51 @@ def register_drive_cli(c_sub: argparse._SubParsersAction) -> None:  # type: igno
     p_save.add_argument(
         "--drive",
         required=True,
-        help="Destination path under ZTC_WF_DATA_DRIVE_REMOTE (recommended: ztc-results/<job_id>/<sub>).",
+        help="Destination path under ZTC_WF_DATA_DRIVE_REMOTE (e.g. ztc-results/<job_id>/<sub> or ztc-datasets/<ds>/...).",
     )
     p_save.add_argument(
         "--allow-datasets",
         action="store_true",
-        help="Explicitly allow writing under ztc-datasets/ (refused by default; coordinator only unless frozen).",
+        help="Compatibility flag for writing under ztc-datasets/ (no longer needed when ZTC_WF_DRIVE_WORKER_WRITE=full).",
+    )
+    p_save.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Replace existing files under ztc-datasets/ or another job's ztc-results/ (refused by default).",
     )
     p_save.add_argument("--timeout", type=float, default=1800.0, help="Overall timeout in seconds (default: 1800).")
     p_save.add_argument("--job-id", default=None)
     p_save.add_argument("--json", dest="as_json", action="store_true")
     p_save.add_argument("--state-dir", dest="state_dir_sub", default=None)
+
+    p_dpush = c_sub.add_parser(
+        "drive-push",
+        help=(
+            "Stream an SSH server directory/files through PC RAM (zero PC disk) to the dedicated Data Drive "
+            "(single-pass MD5 verify; raw single-file mode when --src is a file and either --drive does not "
+            "end in .tar or --src itself is a valid .tar)."
+        ),
+    )
+    p_dpush.add_argument("--host", required=True, help="Allowed SSH host alias.")
+    p_dpush.add_argument("--src", default=None, help="Absolute directory or file on the SSH server (mutually exclusive with --base/--names).")
+    p_dpush.add_argument("--base", default=None, help="Base absolute directory on the SSH server (paired with --names).")
+    p_dpush.add_argument("--names", nargs="+", default=None, help="Relative file/dir names under --base to pack into tar.")
+    p_dpush.add_argument("--drive", required=True, help="Destination object path under ZTC_WF_DATA_DRIVE_REMOTE (e.g. ztc-datasets/<ds>/<name>.tar).")
+    p_dpush.add_argument("--overwrite", action="store_true", help="Replace an existing Drive object (refused by default).")
+    p_dpush.add_argument(
+        "--no-dereference",
+        action="store_true",
+        help="Preserve safe relative intra-tree symlinks instead of dereferencing (default dereferences symlinks).",
+    )
+    p_dpush.add_argument(
+        "--timeout",
+        type=float,
+        default=0.0,
+        help="Overall wall-clock timeout in seconds; 0 = no fixed limit (default: 0; stall watchdog still applies).",
+    )
+    p_dpush.add_argument("--job-id", default=None)
+    p_dpush.add_argument("--json", dest="as_json", action="store_true")
+    p_dpush.add_argument("--state-dir", dest="state_dir_sub", default=None)
 
     p_dp = c_sub.add_parser(
         "drive-pull",
@@ -3128,7 +4886,7 @@ def handle_drive_cli(
     restore_path_fn: Callable[[str], str],
     print_json_fn: Callable[[Any], None],
 ) -> Optional[int]:
-    """Handle `save` and `drive-pull` subcommands; returns exit code or `None` if not handled."""
+    """Handle `save`, `drive-push`, and `drive-pull` subcommands; returns exit code or `None` if not handled."""
     sub = getattr(args, "colab_cmd", None)
     if sub == "save":
         res = drive_save_from_runtime(
@@ -3138,8 +4896,41 @@ def handle_drive_cli(
             src=restore_path_fn(args.src),
             drive_path=restore_path_fn(str(args.drive)).lstrip("/"),
             allow_datasets=bool(args.allow_datasets),
+            overwrite=bool(args.overwrite),
             timeout=float(args.timeout),
         )
+        print_json_fn(res)
+        return 0
+    if sub == "drive-push":
+        as_json = bool(getattr(args, "as_json", False))
+
+        def _stderr_progress(nbytes: int, elapsed_s: float, mb_s: float) -> None:
+            sys.stderr.write(
+                f"[drive-push] {nbytes / 1_000_000.0:.1f} MB streamed ({mb_s:.2f} MB/s, {elapsed_s:.0f}s elapsed)\n"
+            )
+            sys.stderr.flush()
+
+        clean_src = restore_path_fn(args.src) if args.src is not None else None
+        clean_base = restore_path_fn(args.base) if args.base is not None else None
+        res = drive_push_from_server(
+            cfg,
+            ctx,
+            host=args.host,
+            drive_path=restore_path_fn(str(args.drive)).lstrip("/"),
+            src=clean_src,
+            base=clean_base,
+            names=list(args.names) if args.names is not None else None,
+            overwrite=bool(args.overwrite),
+            dereference=not bool(args.no_dereference),
+            timeout=float(args.timeout),
+            progress_cb=(None if as_json else _stderr_progress),
+        )
+        if not as_json:
+            sys.stderr.write(
+                f"[drive-push] done: {int(res.get('bytes') or 0) / 1_000_000.0:.2f} MB "
+                f"-> {res.get('remote')}:{res.get('drive_path')} (md5={res.get('md5')})\n"
+            )
+            sys.stderr.flush()
         print_json_fn(res)
         return 0
     if sub == "drive-pull":

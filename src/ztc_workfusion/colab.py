@@ -77,10 +77,13 @@ from .config import (
     DEFAULT_COLAB_POLL_SEC,
     DEFAULT_DATA_DRIVE_REMOTE,
     DEFAULT_DRIVE_CACHE_GB,
+    DEFAULT_DRIVE_WORKER_WRITE,
     DEFAULT_PUSH_MAX_GB,
+    DEFAULT_PUSH_STALL_SECONDS,
     KNOWN_COLAB_ACCELERATORS,
     KNOWN_COLAB_GPU_ACCELERATORS,
     KNOWN_COLAB_TPU_ACCELERATORS,
+    VALID_DRIVE_WORKER_WRITE,
     WorkfusionConfig,
     load_local_env,
     normalize_colab_allowed,
@@ -335,11 +338,13 @@ class ColabPolicy:
     allow_loopback: bool = False
     allowed_ssh_hosts: tuple[str, ...] = ()
     data_drive_remote: Optional[str] = DEFAULT_DATA_DRIVE_REMOTE
+    drive_worker_write: str = "results"
     rclone_cli: Optional[str] = None
     rclone_command_prefix: Optional[tuple[str, ...]] = None
     rclone_config: Optional[str] = None
     drive_deny_globs: tuple[str, ...] = ()
     push_max_gb: float = DEFAULT_PUSH_MAX_GB
+    push_stall_seconds: float = DEFAULT_PUSH_STALL_SECONDS
     allow_datasets: bool = False
 
 
@@ -1924,6 +1929,90 @@ class ColabClient:
 
 # ---------------------------------------------------------------------------- policy freezing & ancestry
 
+def _parse_frozen_drive_worker_write(raw: Any) -> str:
+    """Fail-closed parser for frozen `drive_worker_write` dicts.
+
+    Missing dict, missing `drive_worker_write` key (legacy v1.4/v1.3/v1.2 policies, even with
+    `allow_datasets: true`), or invalid values ALWAYS yield `'results'`.
+    """
+    if not isinstance(raw, dict) or "drive_worker_write" not in raw:
+        return "results"
+    val = raw.get("drive_worker_write")
+    if isinstance(val, str):
+        clean = val.strip().lower()
+        if clean in VALID_DRIVE_WORKER_WRITE:
+            return clean
+    return "results"
+
+
+def _read_global_policy_checked(policy_file: Path) -> tuple[bool, bool, Optional[dict[str, Any]]]:
+    """Return `(exists, corrupt, parsed_dict_or_none)` for `<state_dir>/colab/policy.json`."""
+    try:
+        exists = policy_file.exists()
+    except OSError as exc:
+        logger.warning("Could not stat colab policy file %s: %s (failing closed)", policy_file, exc)
+        return True, True, None
+    if not exists:
+        return False, False, None
+    try:
+        raw_txt = policy_file.read_text(encoding="utf-8")
+        obj = json.loads(raw_txt)
+    except (OSError, ValueError) as exc:
+        logger.warning("Could not read/parse colab policy file %s: %s (failing closed)", policy_file, exc)
+        return True, True, None
+    if not isinstance(obj, dict):
+        logger.warning("Invalid non-object colab policy file %s (failing closed)", policy_file)
+        return True, True, None
+    return True, False, obj
+
+
+def effective_drive_worker_write(
+    spec_colab_raw: Any,
+    global_policy_raw: Any,
+    current_config: Optional[WorkfusionConfig],
+    *,
+    require_spec: bool = True,
+    global_policy_exists: bool = False,
+    global_policy_corrupt: bool = False,
+    ambient_env_raw: Optional[str] = None,
+) -> str:
+    """Single authoritative computation of effective worker Drive write scope (`'full'` | `'results'`).
+
+    Implements strict logical AND with fail-closed defaults:
+    - When `require_spec=True` (worker jobs), `spec_colab_raw` MUST be a dict with
+      `drive_worker_write == 'full'`; missing block, missing key (legacy frozen dict), or
+      invalid value yields `'results'` (even if legacy `allow_datasets: true` is present).
+    - Global `policy.json` is neutral ONLY when absent; if present, corrupt, or non-`'full'`,
+      yields `'results'`.
+    - `current_config.drive_worker_write` (when provided) must be `'full'`, else `'results'`.
+    - `ambient_env_raw` (if non-empty) must be `'full'`, else `'results'` (invalid tightens).
+    """
+    if require_spec:
+        if _parse_frozen_drive_worker_write(spec_colab_raw) != "full":
+            return "results"
+    elif isinstance(spec_colab_raw, dict):
+        if _parse_frozen_drive_worker_write(spec_colab_raw) != "full":
+            return "results"
+
+    if global_policy_corrupt:
+        return "results"
+    if global_policy_exists or global_policy_raw is not None:
+        if _parse_frozen_drive_worker_write(global_policy_raw) != "full":
+            return "results"
+
+    if current_config is not None:
+        cur_val = str(getattr(current_config, "drive_worker_write", "results") or "").strip().lower()
+        if cur_val != "full":
+            return "results"
+
+    if ambient_env_raw is not None:
+        s_env = str(ambient_env_raw).strip().lower()
+        if s_env and s_env != "full":
+            return "results"
+
+    return "full"
+
+
 def policy_from_config(config: WorkfusionConfig) -> ColabPolicy:
     return ColabPolicy(
         daily_cu=float(config.colab_daily_cu),
@@ -1939,11 +2028,13 @@ def policy_from_config(config: WorkfusionConfig) -> ColabPolicy:
         allow_loopback=bool(config.allow_loopback_colab_url or config.colab_command_prefix is not None),
         allowed_ssh_hosts=tuple(config.allowed_ssh_hosts),
         data_drive_remote=config.data_drive_remote,
+        drive_worker_write=config.drive_worker_write,
         rclone_cli=config.rclone_cli,
         rclone_command_prefix=tuple(config.rclone_command_prefix) if config.rclone_command_prefix else None,
         rclone_config=str(config.rclone_config) if config.rclone_config else None,
         drive_deny_globs=tuple(config.drive_deny_globs),
         push_max_gb=float(config.push_max_gb),
+        push_stall_seconds=float(config.push_stall_seconds),
         allow_datasets=False,
     )
 
@@ -1968,19 +2059,20 @@ def policy_to_runtime_dict(config: WorkfusionConfig) -> dict[str, Any]:
         "allowed_ssh_hosts": list(config.allowed_ssh_hosts),
         "drive_cache_gb": float(config.drive_cache_gb),
         "data_drive_remote": config.data_drive_remote,
+        "drive_worker_write": config.drive_worker_write,
         "rclone_cli": config.rclone_cli,
         "rclone_command_prefix": list(config.rclone_command_prefix) if config.rclone_command_prefix else None,
         "rclone_config": str(config.rclone_config) if config.rclone_config else None,
         "drive_deny_globs": list(config.drive_deny_globs),
         "push_max_gb": float(config.push_max_gb),
-        "allow_datasets": False,
+        "push_stall_seconds": float(config.push_stall_seconds),
     }
 
 
 def policy_from_dict(raw: Any, fallback: WorkfusionConfig) -> ColabPolicy:
     base = policy_from_config(fallback)
     if not isinstance(raw, dict):
-        return base
+        return dataclasses.replace(base, drive_worker_write="results", allow_datasets=False)
     daily = base.daily_cu
     if isinstance(raw.get("daily_cu"), (int, float)) and not isinstance(raw["daily_cu"], bool):
         v = float(raw["daily_cu"])
@@ -2020,6 +2112,8 @@ def policy_from_dict(raw: Any, fallback: WorkfusionConfig) -> ColabPolicy:
         )
     else:
         data_drive_remote = None
+    # Fail closed on legacy frozen dicts lacking `drive_worker_write` (even if legacy `allow_datasets: true`).
+    dww = _parse_frozen_drive_worker_write(raw)
     rc_pref = raw.get("rclone_command_prefix")
     rclone_cmd_prefix = (
         tuple(str(x) for x in rc_pref if isinstance(x, str))
@@ -2044,7 +2138,11 @@ def policy_from_dict(raw: Any, fallback: WorkfusionConfig) -> ColabPolicy:
         v_pm = float(raw["push_max_gb"])
         if math.isfinite(v_pm) and v_pm >= 0.0:
             push_max = v_pm
-    allow_ds = bool(raw.get("allow_datasets", False)) if isinstance(raw.get("allow_datasets"), bool) else False
+    push_stall = base.push_stall_seconds
+    if isinstance(raw.get("push_stall_seconds"), (int, float)) and not isinstance(raw["push_stall_seconds"], bool):
+        v_ps = float(raw["push_stall_seconds"])
+        if math.isfinite(v_ps) and v_ps >= 0.0:
+            push_stall = v_ps
     return ColabPolicy(
         daily_cu=daily,
         max_runtimes=max_rt,
@@ -2059,12 +2157,14 @@ def policy_from_dict(raw: Any, fallback: WorkfusionConfig) -> ColabPolicy:
         allow_loopback=bool(raw.get("allow_loopback", False) or cmd_prefix is not None),
         allowed_ssh_hosts=hosts,
         data_drive_remote=data_drive_remote,
+        drive_worker_write=dww,
         rclone_cli=rclone_cli,
         rclone_command_prefix=rclone_cmd_prefix,
         rclone_config=rclone_cfg,
         drive_deny_globs=deny_globs,
         push_max_gb=push_max,
-        allow_datasets=allow_ds,
+        push_stall_seconds=push_stall,
+        allow_datasets=False,
     )
 
 
@@ -2093,6 +2193,18 @@ def config_from_runner_rt(rt: dict[str, Any]) -> WorkfusionConfig:
         )
     else:
         data_drive_remote = None
+    # Effective worker write on runner: frozen spec AND global policy.json AND live ambient env (fail closed).
+    policy_file = WorkfusionConfig(state_dir=state_dir).colab_policy_file
+    p_exists, p_corrupt, p_obj = _read_global_policy_checked(policy_file)
+    eff_dww = effective_drive_worker_write(
+        cr,
+        p_obj,
+        None,
+        require_spec=True,
+        global_policy_exists=p_exists,
+        global_policy_corrupt=p_corrupt,
+        ambient_env_raw=os.environ.get("ZTC_WF_DRIVE_WORKER_WRITE"),
+    )
     rc_pref = cr.get("rclone_command_prefix")
     rclone_cmd_prefix = tuple(str(x) for x in rc_pref) if isinstance(rc_pref, list) and rc_pref else None
     rclone_cli = (
@@ -2108,6 +2220,12 @@ def config_from_runner_rt(rt: dict[str, Any]) -> WorkfusionConfig:
     dg_raw = cr.get("drive_deny_globs")
     deny_globs = normalize_drive_deny_globs([str(x) for x in dg_raw]) if isinstance(dg_raw, list) else ()
     push_max_gb = float(cr.get("push_max_gb", DEFAULT_PUSH_MAX_GB))
+    raw_ps = cr.get("push_stall_seconds", DEFAULT_PUSH_STALL_SECONDS)
+    push_stall_s = (
+        float(raw_ps)
+        if isinstance(raw_ps, (int, float)) and not isinstance(raw_ps, bool) and math.isfinite(float(raw_ps)) and float(raw_ps) >= 0.0
+        else DEFAULT_PUSH_STALL_SECONDS
+    )
     return WorkfusionConfig(
         state_dir=state_dir,
         allowed_ssh_hosts=hosts,
@@ -2125,11 +2243,13 @@ def config_from_runner_rt(rt: dict[str, Any]) -> WorkfusionConfig:
         allow_loopback_colab_url=bool(cr.get("allow_loopback", False) or cmd_prefix is not None),
         drive_cache_gb=float(cr.get("drive_cache_gb", DEFAULT_DRIVE_CACHE_GB)),
         data_drive_remote=data_drive_remote,
+        drive_worker_write=eff_dww,
         rclone_cli=rclone_cli,
         rclone_command_prefix=rclone_cmd_prefix,
         rclone_config=rclone_cfg,
         drive_deny_globs=deny_globs,
         push_max_gb=push_max_gb,
+        push_stall_seconds=push_stall_s,
     )
 
 
@@ -2277,7 +2397,7 @@ def resolve_caller_context(
 
 
 def load_effective_policy(config: WorkfusionConfig, ctx: CallerContext, spec: Optional[dict[str, Any]]) -> ColabPolicy:
-    """In worker mode, strictly ignore env overrides and use frozen spec/state policy."""
+    """In worker mode, strictly ignore env overrides and use frozen spec/state policy (strict AND tightening)."""
     cfg_for_sd = dataclasses.replace(config, state_dir=ctx.state_dir) if ctx.state_dir != config.state_dir else config
     if ctx.is_worker:
         rt_colab = (
@@ -2286,7 +2406,16 @@ def load_effective_policy(config: WorkfusionConfig, ctx: CallerContext, spec: Op
                 and isinstance(spec["runtime"].get("colab"), dict))
             else None
         )
-        frozen = read_json(cfg_for_sd.colab_policy_file, default=None)
+        p_exists, p_corrupt, frozen = _read_global_policy_checked(cfg_for_sd.colab_policy_file)
+        eff_dww = effective_drive_worker_write(
+            rt_colab,
+            frozen,
+            cfg_for_sd,
+            require_spec=True,
+            global_policy_exists=p_exists,
+            global_policy_corrupt=p_corrupt,
+            ambient_env_raw=os.environ.get("ZTC_WF_DRIVE_WORKER_WRITE"),
+        )
         if isinstance(rt_colab, dict):
             pol = policy_from_dict(rt_colab, cfg_for_sd)
             # If global frozen policy tightened caps/globs since job submit, take the stricter bound.
@@ -2304,11 +2433,19 @@ def load_effective_policy(config: WorkfusionConfig, ctx: CallerContext, spec: Op
                     data_drive_remote=ddr,
                     drive_deny_globs=union_globs,
                     push_max_gb=stricter_push_max,
-                    allow_datasets=bool(pol.allow_datasets and fpol.allow_datasets),
+                    drive_worker_write=eff_dww,
+                    allow_datasets=False,
                 )
+            else:
+                pol = dataclasses.replace(pol, drive_worker_write=eff_dww, allow_datasets=False)
             return pol
         if isinstance(frozen, dict):
-            return policy_from_dict(frozen, cfg_for_sd)
+            return dataclasses.replace(
+                policy_from_dict(frozen, cfg_for_sd),
+                drive_worker_write=eff_dww,
+                allow_datasets=False,
+            )
+        return dataclasses.replace(policy_from_config(cfg_for_sd), drive_worker_write="results", allow_datasets=False)
     return policy_from_config(cfg_for_sd)
 
 

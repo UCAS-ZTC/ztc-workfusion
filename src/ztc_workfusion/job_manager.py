@@ -979,6 +979,23 @@ class JobManager:
                     brief_template_override=bool(resolved_tmpl and resolved_tmpl.is_override),
                     task_body_override=resolved_tmpl.expanded if resolved_tmpl is not None else None,
                 )
+                created_ns = time.time_ns()
+                now = round(created_ns / 1e9, 2)
+                rt_dict = self._runtime()
+                rt_dict["stall_seconds"] = job_stall_seconds
+                eff_dww = "results"
+                if colab_enabled:
+                    from .colab import effective_drive_worker_write
+                    rt_colab = policy_to_runtime_dict(self.config)
+                    eff_dww = effective_drive_worker_write(
+                        rt_colab,
+                        rt_colab,
+                        self.config,
+                        require_spec=True,
+                        ambient_env_raw=os.environ.get("ZTC_WF_DRIVE_WORKER_WRITE"),
+                    )
+                    rt_colab["drive_worker_write"] = eff_dww
+                    rt_dict["colab"] = rt_colab
                 if colab_enabled:
                     prompt_kwargs.update(
                         colab=True,
@@ -989,18 +1006,13 @@ class JobManager:
                         colab_idle_min=self.config.colab_idle_min,
                         colab_cli_prefix=self._cli_prefix(),
                         data_drive_remote=self.config.data_drive_remote,
+                        drive_worker_write=eff_dww,
                         state_dir=self.config.state_dir,
                     )
                 jfiles.prompt.write_text(
                     build_prompt_document(**prompt_kwargs),
                     encoding="utf-8", newline="\n",
                 )
-                created_ns = time.time_ns()
-                now = round(created_ns / 1e9, 2)
-                rt_dict = self._runtime()
-                rt_dict["stall_seconds"] = job_stall_seconds
-                if colab_enabled:
-                    rt_dict["colab"] = policy_to_runtime_dict(self.config)
                 jspec: dict[str, Any] = {
                     "job_id": jid, "task_title": task_title.strip(), "model": chosen_model,
                     "priority": chosen_priority,

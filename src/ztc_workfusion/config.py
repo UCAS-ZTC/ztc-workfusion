@@ -121,14 +121,19 @@ DEFAULT_DRIVE_CACHE_GB: float = 2000.0
 MAX_DRIVE_CACHE_GB: float = 100000.0
 DEFAULT_DATA_DRIVE_REMOTE: str = "wfdrive"
 DATA_DRIVE_REMOTE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+VALID_DRIVE_WORKER_WRITE: tuple[str, ...] = ("full", "results")
+DEFAULT_DRIVE_WORKER_WRITE: str = "full"
 DEFAULT_PUSH_MAX_GB: float = 0.0  # 0 = unlimited
 MAX_PUSH_MAX_GB: float = 100000.0
+DEFAULT_PUSH_STALL_SECONDS: float = 600.0
+MAX_PUSH_STALL_SECONDS: float = 86400.0
 COLAB_WORKER_STRIP_PREFIXES: tuple[str, ...] = (
     "ZTC_WF_COLAB_",
     "ZTC_WF_DRIVE_",
     "ZTC_WF_DATA_DRIVE_",
     "ZTC_WF_RCLONE",
     "ZTC_WF_PUSH_MAX_GB",
+    "ZTC_WF_PUSH_STALL_S",
     "RCLONE_",
 )
 VALID_COLAB_AUTH: tuple[str, ...] = ("oauth2", "adc")
@@ -479,6 +484,37 @@ def _data_drive_remote_from_env() -> Optional[str]:
     return s if DATA_DRIVE_REMOTE_RE.match(s) else None
 
 
+def normalize_drive_worker_write(
+    value: object, *, default: str = DEFAULT_DRIVE_WORKER_WRITE
+) -> str:
+    """Validate `drive_worker_write` (`'full'` or `'results'`). Raises `ValueError` on invalid input."""
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, str):
+        raise ValueError(
+            f"drive_worker_write must be one of {VALID_DRIVE_WORKER_WRITE}, got {value!r}."
+        )
+    v = value.strip().lower()
+    if not v:
+        return default
+    if v not in VALID_DRIVE_WORKER_WRITE:
+        raise ValueError(
+            f"drive_worker_write must be one of {VALID_DRIVE_WORKER_WRITE}, got {value!r}."
+        )
+    return v
+
+
+def _drive_worker_write_from_env() -> str:
+    """Read `ZTC_WF_DRIVE_WORKER_WRITE` from env (default `'full'`; invalid values fail closed to `'results'`)."""
+    raw = os.environ.get("ZTC_WF_DRIVE_WORKER_WRITE")
+    if raw is None or not raw.strip():
+        return DEFAULT_DRIVE_WORKER_WRITE
+    v = raw.strip().lower()
+    if v in VALID_DRIVE_WORKER_WRITE:
+        return v
+    return "results"
+
+
 def normalize_drive_deny_globs(items: tuple[str, ...] | list[str] | str | None) -> tuple[str, ...]:
     """Normalize comma-separated or sequence Drive/server upload deny globs."""
     if items is None:
@@ -597,13 +633,15 @@ class WorkfusionConfig:
     quota_poll_seconds: float = float(DEFAULT_QUOTA_POLL_SEC)
     quota_max_hours: float = DEFAULT_QUOTA_MAX_HOURS
     quota_resume_gap_seconds: float = DEFAULT_QUOTA_RESUME_GAP_SEC
-    # Dedicated data Drive via rclone (v1.4.0+; ZTC_WF_DATA_DRIVE_REMOTE, ZTC_WF_RCLONE, ZTC_WF_RCLONE_CONFIG).
+    # Dedicated data Drive via rclone (v1.4.0+ / v1.5.0+; ZTC_WF_DATA_DRIVE_REMOTE, ZTC_WF_DRIVE_WORKER_WRITE, ...).
     data_drive_remote: Optional[str] = DEFAULT_DATA_DRIVE_REMOTE
+    drive_worker_write: str = DEFAULT_DRIVE_WORKER_WRITE
     rclone_cli: Optional[str] = field(default_factory=resolve_default_rclone)
     rclone_command_prefix: Optional[tuple[str, ...]] = None
     rclone_config: Optional[Path] = None
     drive_deny_globs: tuple[str, ...] = ()
     push_max_gb: float = DEFAULT_PUSH_MAX_GB
+    push_stall_seconds: float = DEFAULT_PUSH_STALL_SECONDS
     # Test-only Drive endpoint overrides (dataclass-only, never read from env).
     drive_api_base: Optional[str] = None
     drive_upload_base: Optional[str] = None
@@ -687,11 +725,20 @@ class WorkfusionConfig:
             object.__setattr__(
                 self, "data_drive_remote", normalize_data_drive_remote(self.data_drive_remote, default=None)
             )
+        object.__setattr__(
+            self, "drive_worker_write", normalize_drive_worker_write(self.drive_worker_write)
+        )
         object.__setattr__(self, "drive_deny_globs", normalize_drive_deny_globs(self.drive_deny_globs))
         pm = float(self.push_max_gb)
         if not math.isfinite(pm) or pm < 0.0:
             raise ValueError(f"push_max_gb must be a finite non-negative number, got {self.push_max_gb!r}.")
         object.__setattr__(self, "push_max_gb", min(pm, MAX_PUSH_MAX_GB))
+        ps = float(self.push_stall_seconds)
+        if isinstance(self.push_stall_seconds, bool) or not math.isfinite(ps) or ps < 0.0:
+            raise ValueError(
+                f"push_stall_seconds must be a finite non-negative number (0 = off), got {self.push_stall_seconds!r}."
+            )
+        object.__setattr__(self, "push_stall_seconds", min(ps, MAX_PUSH_STALL_SECONDS))
 
     # ---- derived paths -------------------------------------------------
     @property
@@ -954,8 +1001,12 @@ class WorkfusionConfig:
                 "ZTC_WF_QUOTA_RESUME_GAP_SEC", DEFAULT_QUOTA_RESUME_GAP_SEC, 1.0, MAX_QUOTA_RESUME_GAP_SEC,
             ),
             data_drive_remote=_data_drive_remote_from_env(),
+            drive_worker_write=_drive_worker_write_from_env(),
             rclone_cli=resolve_default_rclone(),
             rclone_config=_optional_path_from_env("ZTC_WF_RCLONE_CONFIG"),
             drive_deny_globs=normalize_drive_deny_globs(os.environ.get("ZTC_WF_DRIVE_DENY_GLOBS", "")),
             push_max_gb=_env_float("ZTC_WF_PUSH_MAX_GB", DEFAULT_PUSH_MAX_GB, 0.0, MAX_PUSH_MAX_GB),
+            push_stall_seconds=_env_float(
+                "ZTC_WF_PUSH_STALL_S", DEFAULT_PUSH_STALL_SECONDS, 0.0, MAX_PUSH_STALL_SECONDS
+            ),
         )

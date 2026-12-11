@@ -91,11 +91,20 @@ _SAFE_SESSION_LOCK_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _ALLOWED_RELAY_OPS = frozenset({
     "exec", "fetch", "cache_put", "cache_list", "cache_rm", "cache_verify",
-    "drive_fetch", "drive_save", "drive_pull",
+    "drive_fetch", "drive_save", "drive_pull", "drive_push",
 })
 _DRIVE_LANE_OPS = frozenset({
     "fetch", "cache_put", "cache_list", "cache_rm", "cache_verify",
     "drive_fetch", "drive_save", "drive_pull",
+})
+_PUSH_LANE_OPS = frozenset({"drive_push"})
+_DRIVE_SAVE_ALLOWED_KEYS = frozenset({
+    "version", "req_id", "epoch", "created_at", "not_after", "op",
+    "session", "src", "drive_path", "allow_datasets", "overwrite", "timeout",
+})
+_DRIVE_PUSH_ALLOWED_KEYS = frozenset({
+    "version", "req_id", "epoch", "created_at", "not_after", "op",
+    "host", "drive_path", "src", "base", "names", "overwrite", "dereference", "timeout",
 })
 
 # Allowlisted host environment variable prefixes/names for runner-spawned Colab CLI children.
@@ -879,11 +888,17 @@ def _submit_relay_request(
     job_dir: Path,
     payload: dict[str, Any],
     *,
-    wait_after_start_s: float,
+    wait_after_start_s: Optional[float],
     queue_wait_cap_s: float = 360.0,
     stale_s: float = HEARTBEAT_STALE_S,
+    progress_cb: Optional[Callable[[int, float, float], None]] = None,
 ) -> dict[str, Any]:
-    """Atomically write `req-<uuid>.json`, monitor heartbeat `seq` monotonically, return `resp-<uuid>.json`."""
+    """Atomically write `req-<uuid>.json`, monitor heartbeat `seq` monotonically, return `resp-<uuid>.json`.
+
+    When `wait_after_start_s is None` (e.g. `drive-push --timeout 0`), there is no fixed wall-clock
+    execution limit after launch; the worker relies on heartbeat `seq` freshness and the runner's
+    stall watchdog / cancellation checks.
+    """
     from .colab import ColabError
 
     files = JobFiles(job_dir)
@@ -898,8 +913,9 @@ def _submit_relay_request(
 
     req_id = uuid.uuid4().hex
     now_wall = time.time()
-    # Absolute expiry covering queue wait + execution window so abandoned requests never ghost-execute.
-    not_after = now_wall + max(wait_after_start_s, queue_wait_cap_s) + 30.0
+    # Absolute expiry covering pre-launch queue wait (+ execution window when bounded) so abandoned requests never ghost-execute.
+    na_window = queue_wait_cap_s if wait_after_start_s is None else max(wait_after_start_s, queue_wait_cap_s)
+    not_after = now_wall + na_window + 30.0
     full_payload = dict(payload)
     full_payload["version"] = RELAY_PROTOCOL_VERSION
     full_payload["req_id"] = req_id
@@ -943,13 +959,15 @@ def _submit_relay_request(
             pass
         except OSError:
             pass
-        # 2. Already claimed (or busy): write cancel-<uuid> marker so runner skips launch if still queued!
+        # 2. Already claimed (or busy): write cancel-<uuid> marker so runner skips launch or aborts!
         with contextlib.suppress(OSError):
             write_json_excl_atomic(cancel_path, {"req_id": req_id, "cancelled_at": round(time.time(), 3)}, prefix=".c_")
 
     t_submit = time.monotonic()
     t_started: Optional[float] = None
     last_hb_check = t_submit
+    last_prog_m = t_submit
+    last_prog_bytes = -1
 
     try:
         while True:
@@ -990,6 +1008,19 @@ def _submit_relay_request(
                         last_seq_mono = now_m
                     if t_started is None and hb.get("active_req_id") == req_id and hb.get("phase") == "running":
                         t_started = now_m
+                    if (
+                        progress_cb is not None
+                        and hb.get("active_req_id") == req_id
+                        and isinstance(hb.get("bytes_streamed"), int)
+                        and not isinstance(hb.get("bytes_streamed"), bool)
+                    ):
+                        bs = int(hb["bytes_streamed"])
+                        if (now_m - last_prog_m) >= 30.0 or (bs != last_prog_bytes and (now_m - last_prog_m) >= 25.0):
+                            elapsed = max(0.001, now_m - (t_started if t_started is not None else t_submit))
+                            with contextlib.suppress(Exception):
+                                progress_cb(bs, elapsed, (float(bs) / 1_000_000.0) / elapsed)
+                            last_prog_m = now_m
+                            last_prog_bytes = bs
                 if (now_m - last_seq_mono) > stale_s:
                     _abandon()
                     raise ColabError(
@@ -998,17 +1029,18 @@ def _submit_relay_request(
 
             # Deadline: execution clock starts at `started` (not claim), with queue wait cap before start.
             if t_started is not None:
-                if (now_m - t_started) > wait_after_start_s:
+                if wait_after_start_s is not None and (now_m - t_started) > wait_after_start_s:
                     _abandon()
                     raise ColabError(
                         f"Timed out waiting for relay response ({wait_after_start_s:.0f}s after start); "
                         "remote command may still be running."
                     )
             else:
-                if (now_m - t_submit) > max(queue_wait_cap_s, wait_after_start_s):
+                q_lim = queue_wait_cap_s if wait_after_start_s is None else max(queue_wait_cap_s, wait_after_start_s)
+                if (now_m - t_submit) > q_lim:
                     _abandon()
                     raise ColabError(
-                        f"Timed out waiting in Colab relay queue ({max(queue_wait_cap_s, wait_after_start_s):.0f}s)."
+                        f"Timed out waiting in Colab relay queue ({q_lim:.0f}s)."
                     )
 
             time.sleep(WORKER_POLL_INTERVAL_S)
@@ -1298,10 +1330,11 @@ def submit_relay_drive_save(
     src: str,
     drive_path: str,
     allow_datasets: bool = False,
+    overwrite: bool = False,
     timeout: float = 1800.0,
     stale_s: float = HEARTBEAT_STALE_S,
 ) -> dict[str, Any]:
-    """Worker-side entry point: delegate Data Drive `save` to the v1.4 runner relay."""
+    """Worker-side entry point: delegate Data Drive `save` to the runner relay."""
     from .colab import ColabError, ColabPolicyError
 
     to_s = float(timeout)
@@ -1313,6 +1346,7 @@ def submit_relay_drive_save(
         "src": str(src),
         "drive_path": str(drive_path),
         "allow_datasets": bool(allow_datasets),
+        "overwrite": bool(overwrite),
         "timeout": round(to_s, 3),
     }
     resp = _submit_relay_request(
@@ -1324,6 +1358,59 @@ def submit_relay_drive_save(
     )
     if not resp.get("ok"):
         msg = str(resp.get("error") or "Relayed drive_save failed.")
+        if resp.get("error_kind") == "policy":
+            raise ColabPolicyError(msg)
+        raise ColabError(msg)
+    result = resp.get("result")
+    return dict(result) if isinstance(result, dict) else {"ok": True}
+
+
+def submit_relay_drive_push(
+    job_dir: Path,
+    *,
+    host: str,
+    drive_path: str,
+    src: Optional[str] = None,
+    base: Optional[str] = None,
+    names: Optional[list[str]] = None,
+    overwrite: bool = False,
+    dereference: bool = True,
+    timeout: float = 0.0,
+    stale_s: float = HEARTBEAT_STALE_S,
+    progress_cb: Optional[Callable[[int, float, float], None]] = None,
+) -> dict[str, Any]:
+    """Worker-side entry point: delegate Data Drive `drive-push` to the v1.5 runner relay."""
+    from .colab import ColabError, ColabPolicyError
+    from .colab_rclone import _validate_drive_push_timeout
+
+    to_s = _validate_drive_push_timeout(timeout)
+    payload: dict[str, Any] = {
+        "op": "drive_push",
+        "host": str(host),
+        "drive_path": str(drive_path),
+        "overwrite": bool(overwrite),
+        "dereference": bool(dereference),
+        "timeout": 0.0 if to_s == 0.0 else round(to_s, 3),
+    }
+    if src is not None:
+        payload["src"] = str(src)
+    if base is not None:
+        payload["base"] = str(base)
+    if names is not None:
+        payload["names"] = [str(n) for n in names]
+
+    wait_after: Optional[float] = None if to_s == 0.0 else (to_s + 120.0)
+    queue_cap = 360.0 if to_s == 0.0 else max(360.0, to_s + 120.0)
+    resp = _submit_relay_request(
+        job_dir,
+        payload,
+        wait_after_start_s=wait_after,
+        queue_wait_cap_s=queue_cap,
+        stale_s=stale_s,
+        progress_cb=progress_cb,
+    )
+    if not resp.get("ok"):
+        msg = str(resp.get("error") or "Relayed drive_push failed.")
         if resp.get("error_kind") == "policy":
             raise ColabPolicyError(msg)
         raise ColabError(msg)
@@ -1415,10 +1502,15 @@ class ColabExecRelay:
         self._drive_token_provider = drive_token_provider
         self._ssh_builder = ssh_builder
 
-        # Freeze policy in memory at start (never re-read worker-writable policy!).
-        from .colab import policy_from_dict
-        rt_colab = (self.spec.get("runtime") or {}).get("colab") if isinstance(self.spec.get("runtime"), dict) else None
-        self._policy = policy_from_dict(rt_colab, self.config)
+        # Freeze policy in memory at start using strict frozen AND current worker rules (never re-read worker-writable policy!).
+        from .colab import CallerContext, load_effective_policy
+        worker_init_ctx = CallerContext(
+            is_worker=True,
+            job_id=self.job_id,
+            job_dir=self.job_dir,
+            state_dir=self.config.state_dir,
+        )
+        self._policy = load_effective_policy(self.config, worker_init_ctx, self.spec)
 
         # Authoritative audit log lives under `<state_dir>/colab/relay/<job_id>/audit.jsonl`!
         self.audit_path = self.config.colab_relay_audit_dir / self.job_id / "audit.jsonl"
@@ -1428,17 +1520,21 @@ class ColabExecRelay:
         self._seq = 0
         self._phase = "idle"
         self._active_req_id: Optional[str] = None
+        self._bytes_streamed: Optional[int] = None
         self._state_lock = threading.Lock()
+        self._active_drive_targets: set[tuple[str, str]] = set()
         self._stop_ev = threading.Event()
         self._cancel_sticky = False
         self._abort_sessions: set[str] = set()
         self._seen_uuids: set[str] = set()
         self._queue: queue.Queue[Optional[_QueuedRequest]] = queue.Queue()
         self._drive_queue: queue.Queue[Optional[_QueuedRequest]] = queue.Queue()
+        self._push_queue: queue.Queue[Optional[_QueuedRequest]] = queue.Queue()
         self._pin: Optional[_DirPin] = None
         self._t_scan: Optional[threading.Thread] = None
         self._t_exec: Optional[threading.Thread] = None
         self._t_drive: Optional[threading.Thread] = None
+        self._t_push: Optional[threading.Thread] = None
         self._pid = os.getpid()
         self._pid_ident = process_identity(self._pid)
         self._last_gc_m = 0.0
@@ -1466,9 +1562,11 @@ class ColabExecRelay:
         self._t_scan = threading.Thread(target=self._scanner_loop, name=f"wf-relay-scan-{self.job_id[-6:]}", daemon=True)
         self._t_exec = threading.Thread(target=self._executor_loop, args=(self._queue, True), name=f"wf-relay-exec-{self.job_id[-6:]}", daemon=True)
         self._t_drive = threading.Thread(target=self._executor_loop, args=(self._drive_queue, False), name=f"wf-relay-drv-{self.job_id[-6:]}", daemon=True)
+        self._t_push = threading.Thread(target=self._executor_loop, args=(self._push_queue, False), name=f"wf-relay-push-{self.job_id[-6:]}", daemon=True)
         self._t_scan.start()
         self._t_exec.start()
         self._t_drive.start()
+        self._t_push.start()
 
     def abort_session(self, session_name: str) -> None:
         """Signal any active/queued exec targeting `session_name` to abort immediately (used before teardown)."""
@@ -1484,17 +1582,21 @@ class ColabExecRelay:
         self._stop_ev.set()
         self._queue.put(None)
         self._drive_queue.put(None)
+        self._push_queue.put(None)
         if self._t_scan is not None:
-            self._t_scan.join(timeout=max(1.0, timeout * 0.3))
+            self._t_scan.join(timeout=max(1.0, timeout * 0.25))
             self._t_scan = None
         if self._t_exec is not None:
-            self._t_exec.join(timeout=max(1.0, timeout * 0.4))
+            self._t_exec.join(timeout=max(1.0, timeout * 0.25))
             self._t_exec = None
         if self._t_drive is not None:
-            self._t_drive.join(timeout=max(1.0, timeout * 0.3))
+            self._t_drive.join(timeout=max(1.0, timeout * 0.25))
             self._t_drive = None
-        # Drain any queued items that never launched across both lanes.
-        for q_ref in (self._queue, self._drive_queue):
+        if self._t_push is not None:
+            self._t_push.join(timeout=max(1.0, timeout * 0.25))
+            self._t_push = None
+        # Drain any queued items that never launched across all lanes.
+        for q_ref in (self._queue, self._drive_queue, self._push_queue):
             while True:
                 try:
                     item = q_ref.get_nowait()
@@ -1544,10 +1646,79 @@ class ColabExecRelay:
                 "seq": self._seq,
                 "phase": "stopped" if stopped else self._phase,
                 "active_req_id": None if stopped else self._active_req_id,
+                "bytes_streamed": None if stopped else self._bytes_streamed,
                 "updated_at": round(time.time(), 3),
                 "stopped": bool(stopped),
             }
         write_json_excl_atomic(self.relay_dir / "heartbeat.json", payload, prefix=".hb_")
+
+    def _effective_drive_policy(self) -> Any:
+        """Tightening-only refresh of `self._policy` against current global `policy.json` (never loosens)."""
+        import dataclasses
+        from .colab import _read_global_policy_checked, effective_drive_worker_write, policy_from_dict
+
+        pol = self._policy
+        p_exists, p_corrupt, frozen = _read_global_policy_checked(self.config.colab_policy_file)
+        if not p_exists and not p_corrupt:
+            return pol
+        rt_colab = (
+            self.spec["runtime"]["colab"]
+            if (isinstance(self.spec.get("runtime"), dict) and isinstance(self.spec["runtime"].get("colab"), dict))
+            else None
+        )
+        eff_dww = "results"
+        if pol.drive_worker_write == "full":
+            eff_dww = effective_drive_worker_write(
+                rt_colab,
+                frozen,
+                self.config,
+                require_spec=True,
+                global_policy_exists=p_exists,
+                global_policy_corrupt=p_corrupt,
+                ambient_env_raw=os.environ.get("ZTC_WF_DRIVE_WORKER_WRITE"),
+            )
+        if isinstance(frozen, dict):
+            fpol = policy_from_dict(frozen, self.config)
+            union_globs = tuple(dict.fromkeys((*pol.drive_deny_globs, *fpol.drive_deny_globs)))
+            pos_caps = [x for x in (pol.push_max_gb, fpol.push_max_gb) if x > 0.0]
+            stricter_push_max = min(pos_caps) if pos_caps else 0.0
+            ddr = pol.data_drive_remote if fpol.data_drive_remote is not None else None
+            return dataclasses.replace(
+                pol,
+                data_drive_remote=ddr,
+                drive_deny_globs=union_globs,
+                push_max_gb=stricter_push_max,
+                drive_worker_write=eff_dww,
+                allow_datasets=False,
+            )
+        return dataclasses.replace(pol, drive_worker_write=eff_dww, allow_datasets=False)
+
+    @contextlib.contextmanager
+    def _drive_target_lock(self, remote: str, rel_drive: str) -> Iterator[bool]:
+        """Refuse overlapping Drive writes to the same or prefix-overlapping `(remote, rel_drive)` within this relay."""
+        rem_s = str(remote)
+        rel_l = str(rel_drive).strip().strip("/").lower()
+        key = (rem_s, rel_l)
+        with self._state_lock:
+            conflict = any(
+                k_rem == rem_s and (
+                    k_rel == rel_l
+                    or k_rel.startswith(rel_l + "/")
+                    or rel_l.startswith(k_rel + "/")
+                )
+                for (k_rem, k_rel) in self._active_drive_targets
+            )
+            if conflict:
+                acquired = False
+            else:
+                self._active_drive_targets.add(key)
+                acquired = True
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                with self._state_lock:
+                    self._active_drive_targets.discard(key)
 
     def _append_audit(self, entry: dict[str, Any]) -> None:
         try:
@@ -1768,13 +1939,15 @@ class ColabExecRelay:
                 continue
             self._seen_uuids.add(rid)
             q_item = _QueuedRequest(req_id=rid, claimed_path=claimed_p, enqueued_at=time.monotonic())
-            # Route long Drive ops onto the dedicated Drive lane so `cache_put`/`fetch` never starve FIFO `exec`!
+            # Route long Drive ops onto dedicated Drive/Push lanes so `drive_push` never starves `save`/`fetch` or `exec`!
             target_q = self._queue
             raw_peek, err_peek = read_safe_bounded_file(claimed_p, max_bytes=MAX_RELAY_REQUEST_BYTES)
             if err_peek is None and raw_peek is not None:
                 with contextlib.suppress(ValueError, UnicodeDecodeError):
                     op_peek = json.loads(raw_peek.decode("utf-8")).get("op")
-                    if op_peek in _DRIVE_LANE_OPS:
+                    if op_peek in _PUSH_LANE_OPS:
+                        target_q = self._push_queue
+                    elif op_peek in _DRIVE_LANE_OPS:
                         target_q = self._drive_queue
             target_q.put(q_item)
 
@@ -1940,7 +2113,12 @@ class ColabExecRelay:
             return
         epoch_req = obj.get("epoch") if isinstance(obj.get("epoch"), str) else ""
         raw_na = obj.get("not_after")
-        not_after = float(raw_na) if isinstance(raw_na, (int, float)) and not isinstance(raw_na, bool) and math.isfinite(float(raw_na)) else (time.time() + 600.0)
+        now_w = time.time()
+        max_na = now_w + MAX_RELAY_ASYNC_TIMEOUT_S + 3600.0
+        if isinstance(raw_na, (int, float)) and not isinstance(raw_na, bool) and math.isfinite(float(raw_na)):
+            not_after = min(float(raw_na), max_na)
+        else:
+            not_after = now_w + 600.0
 
         if op == "exec":
             self._handle_exec(item, obj, epoch_req=epoch_req, not_after=not_after, t0=t0)
@@ -1960,6 +2138,8 @@ class ColabExecRelay:
             self._handle_drive_save(item, obj, epoch_req=epoch_req, not_after=not_after, t0=t0)
         elif op == "drive_pull":
             self._handle_drive_pull(item, obj, epoch_req=epoch_req, not_after=not_after, t0=t0)
+        elif op == "drive_push":
+            self._handle_drive_push(item, obj, epoch_req=epoch_req, not_after=not_after, t0=t0)
 
     def _make_client(self) -> Any:
         from .colab import ColabClient
@@ -2719,18 +2899,34 @@ class ColabExecRelay:
         self, item: _QueuedRequest, obj: dict[str, Any], *, epoch_req: str, not_after: float, t0: float
     ) -> None:
         from .colab import CallerContext, ColabError, ColabPolicyError, sanitize_diagnostic
-        from .colab_rclone import drive_save_from_runtime
+        from .colab_rclone import _require_data_drive_remote, drive_save_from_runtime, normalize_drive_path
 
         rid = item.req_id
+        extra_keys = set(obj.keys()) - _DRIVE_SAVE_ALLOWED_KEYS
+        if extra_keys:
+            self._emit_error_response(
+                rid, op="drive_save", session=None, code_sha256=None, returncode=2,
+                error="Unexpected field(s) in relay drive_save request.", error_kind="policy",
+                duration_s=time.monotonic() - t0, claimed_path=item.claimed_path,
+            )
+            return
         sess = obj.get("session")
         src = obj.get("src")
         drive_path = obj.get("drive_path")
-        req_allow_ds = bool(obj.get("allow_datasets", False))
+        raw_allow_ds = obj.get("allow_datasets", False)
+        raw_overwrite = obj.get("overwrite", False)
         raw_to = obj.get("timeout", 1800.0)
         if not isinstance(sess, str) or not isinstance(src, str) or not isinstance(drive_path, str):
             self._emit_error_response(
                 rid, op="drive_save", session=None, code_sha256=None, returncode=2,
                 error="Relay drive_save requires string `session`, `src`, and `drive_path`.", error_kind="policy",
+                duration_s=time.monotonic() - t0, claimed_path=item.claimed_path,
+            )
+            return
+        if not isinstance(raw_allow_ds, bool) or not isinstance(raw_overwrite, bool):
+            self._emit_error_response(
+                rid, op="drive_save", session=sess, code_sha256=None, returncode=2,
+                error="Relay drive_save `allow_datasets` and `overwrite` must be booleans.", error_kind="policy",
                 duration_s=time.monotonic() - t0, claimed_path=item.claimed_path,
             )
             return
@@ -2741,10 +2937,11 @@ class ColabExecRelay:
                 duration_s=time.monotonic() - t0, claimed_path=item.claimed_path,
             )
             return
-        if req_allow_ds and not bool(getattr(self._policy, "allow_datasets", False)):
+        req_policy = self._effective_drive_policy()
+        if raw_allow_ds and str(getattr(req_policy, "drive_worker_write", "results") or "results").strip().lower() != "full":
             self._emit_error_response(
                 rid, op="drive_save", session=sess, code_sha256=None, returncode=2,
-                error="Refused: workers cannot pass --allow-datasets unless explicitly frozen in policy.",
+                error="Refused: worker `colab save` is restricted to `ztc-results/<job_id>/...` (`ZTC_WF_DRIVE_WORKER_WRITE=results`); `--allow-datasets` is not permitted.",
                 error_kind="policy", duration_s=time.monotonic() - t0, claimed_path=item.claimed_path,
             )
             return
@@ -2760,31 +2957,10 @@ class ColabExecRelay:
             )
             return
 
-        started_p = self.relay_dir / f"started-{rid}"
-        with contextlib.suppress(OSError):
-            write_json_excl_atomic(started_p, {"req_id": rid, "started_at": round(time.time(), 3)}, prefix=".st_")
-        self._set_phase("running", rid)
-        with contextlib.suppress(OSError):
-            self._write_heartbeat(stopped=False)
-
-        runner_ctx = CallerContext(is_worker=False, job_id=self.job_id, job_dir=self.job_dir, state_dir=self.config.state_dir)
-        rem_to = max(15.0, to_s - (time.monotonic() - t0))
         try:
-            res = drive_save_from_runtime(
-                self.config,
-                runner_ctx,
-                session=sess,
-                src=src,
-                drive_path=drive_path,
-                allow_datasets=bool(req_allow_ds and getattr(self._policy, "allow_datasets", False)),
-                timeout=rem_to,
-                client_factory=self._client_factory,
-                abort_cb=lambda: (
-                    self._stop_ev.is_set() or self._is_job_cancelled() or not self._runtime_still_active_unlocked(sess)
-                ),
-                _enforce_worker_job_id=self.job_id,
-                _spec_override=self.spec,
-                _policy_override=self._policy,
+            lock_remote = _require_data_drive_remote(self.config, req_policy)
+            lock_rel = normalize_drive_path(
+                drive_path, remote=lock_remote, allow_root=False, reject_stray_colon=True, label="--drive"
             )
         except ColabPolicyError as exc:
             self._emit_error_response(
@@ -2793,47 +2969,99 @@ class ColabExecRelay:
                 duration_s=time.monotonic() - t0, claimed_path=item.claimed_path,
             )
             return
-        except (ColabError, OSError, TimeoutError) as exc:
-            self._emit_error_response(
-                rid, op="drive_save", session=sess, code_sha256=None, returncode=1,
-                error=sanitize_diagnostic(exc, limit=260), error_kind="runtime",
-                duration_s=time.monotonic() - t0, claimed_path=item.claimed_path,
-            )
-            return
 
-        dur = round(time.monotonic() - t0, 3)
-        resp = {
-            "version": RELAY_PROTOCOL_VERSION,
-            "req_id": rid,
-            "job_id": self.job_id,
-            "ok": True,
-            "returncode": 0,
-            "result": res,
-            "duration_s": dur,
-            "finished_at": round(time.time(), 3),
-        }
-        with contextlib.suppress(OSError):
-            write_json_excl_atomic(self.relay_dir / f"resp-{rid}.json", resp, prefix=".resp_")
-        self._append_audit({
-            "ts": round(time.time(), 3),
-            "req_id": rid,
-            "job_id": self.job_id,
-            "op": "drive_save",
-            "session": sess,
-            "code_sha256": None,
-            "returncode": 0,
-            "duration_s": dur,
-            "stdout_bytes": int(res.get("bytes") or 0),
-            "stderr_bytes": 0,
-            "truncated": False,
-            "timed_out": False,
-            "outcome_unknown": False,
-            "error": None,
-        })
-        with contextlib.suppress(OSError):
-            item.claimed_path.unlink()
-        with contextlib.suppress(OSError):
-            started_p.unlink()
+        with self._drive_target_lock(lock_remote, lock_rel) as got_target:
+            if not got_target:
+                self._emit_error_response(
+                    rid, op="drive_save", session=sess, code_sha256=None, returncode=2,
+                    error=f"Refused: another Drive write to '{lock_remote}:{lock_rel}' is already in progress in this job.",
+                    error_kind="policy", duration_s=time.monotonic() - t0, claimed_path=item.claimed_path,
+                )
+                return
+
+            started_p = self.relay_dir / f"started-{rid}"
+            with contextlib.suppress(OSError):
+                write_json_excl_atomic(started_p, {"req_id": rid, "started_at": round(time.time(), 3)}, prefix=".st_")
+            self._set_phase("running", rid)
+            with contextlib.suppress(OSError):
+                self._write_heartbeat(stopped=False)
+
+            runner_ctx = CallerContext(is_worker=False, job_id=self.job_id, job_dir=self.job_dir, state_dir=self.config.state_dir)
+            rem_to = max(15.0, to_s - (time.monotonic() - t0))
+            try:
+                res = drive_save_from_runtime(
+                    self.config,
+                    runner_ctx,
+                    session=sess,
+                    src=src,
+                    drive_path=drive_path,
+                    allow_datasets=bool(raw_allow_ds),
+                    overwrite=bool(raw_overwrite),
+                    timeout=rem_to,
+                    client_factory=self._client_factory,
+                    abort_cb=lambda: (
+                        self._stop_ev.is_set()
+                        or self._is_job_cancelled()
+                        or (self.relay_dir / f"cancel-{rid}").exists()
+                        or not self._runtime_still_active_unlocked(sess)
+                    ),
+                    _enforce_worker_job_id=self.job_id,
+                    _spec_override=self.spec,
+                    _policy_override=req_policy,
+                )
+            except ColabPolicyError as exc:
+                self._emit_error_response(
+                    rid, op="drive_save", session=sess, code_sha256=None, returncode=2,
+                    error=sanitize_diagnostic(exc, limit=260), error_kind="policy",
+                    duration_s=time.monotonic() - t0, claimed_path=item.claimed_path,
+                )
+                return
+            except (ColabError, OSError, TimeoutError) as exc:
+                self._emit_error_response(
+                    rid, op="drive_save", session=sess, code_sha256=None, returncode=1,
+                    error=sanitize_diagnostic(exc, limit=260), error_kind="runtime",
+                    duration_s=time.monotonic() - t0, claimed_path=item.claimed_path,
+                )
+                return
+            finally:
+                with self._state_lock:
+                    if self._active_req_id == rid:
+                        self._phase = "idle"
+                        self._active_req_id = None
+
+            dur = round(time.monotonic() - t0, 3)
+            resp = {
+                "version": RELAY_PROTOCOL_VERSION,
+                "req_id": rid,
+                "job_id": self.job_id,
+                "ok": True,
+                "returncode": 0,
+                "result": res,
+                "duration_s": dur,
+                "finished_at": round(time.time(), 3),
+            }
+            with contextlib.suppress(OSError):
+                write_json_excl_atomic(self.relay_dir / f"resp-{rid}.json", resp, prefix=".resp_")
+            self._append_audit({
+                "ts": round(time.time(), 3),
+                "req_id": rid,
+                "job_id": self.job_id,
+                "op": "drive_save",
+                "session": sess,
+                "code_sha256": None,
+                "returncode": 0,
+                "duration_s": dur,
+                "stdout_bytes": int(res.get("bytes") or 0),
+                "stderr_bytes": 0,
+                "truncated": False,
+                "timed_out": False,
+                "outcome_unknown": False,
+                "error": None,
+            })
+            with contextlib.suppress(OSError):
+                item.claimed_path.unlink()
+            with contextlib.suppress(OSError):
+                started_p.unlink()
 
     def _handle_drive_pull(
         self, item: _QueuedRequest, obj: dict[str, Any], *, epoch_req: str, not_after: float, t0: float
@@ -2953,3 +3181,226 @@ class ColabExecRelay:
             item.claimed_path.unlink()
         with contextlib.suppress(OSError):
             started_p.unlink()
+
+    def _handle_drive_push(
+        self, item: _QueuedRequest, obj: dict[str, Any], *, epoch_req: str, not_after: float, t0: float
+    ) -> None:
+        from .colab import CallerContext, ColabError, ColabPolicyError, sanitize_diagnostic
+        from .colab_rclone import (
+            _redact_host_user,
+            _require_data_drive_remote,
+            _validate_drive_push_timeout,
+            drive_push_from_server,
+            normalize_drive_path,
+        )
+
+        rid = item.req_id
+        extra_keys = set(obj.keys()) - _DRIVE_PUSH_ALLOWED_KEYS
+        if extra_keys:
+            self._emit_error_response(
+                rid, op="drive_push", session=None, code_sha256=None, returncode=2,
+                error="Unexpected field(s) in relay drive_push request.", error_kind="policy",
+                duration_s=time.monotonic() - t0, claimed_path=item.claimed_path,
+            )
+            return
+
+        host = obj.get("host")
+        drive_path = obj.get("drive_path")
+        src = obj.get("src")
+        base = obj.get("base")
+        names = obj.get("names")
+        overwrite = obj.get("overwrite", False)
+        dereference = obj.get("dereference", True)
+        raw_to = obj.get("timeout", 0.0)
+
+        if not isinstance(host, str) or not host.strip() or not isinstance(drive_path, str) or not drive_path.strip():
+            self._emit_error_response(
+                rid, op="drive_push", session=None, code_sha256=None, returncode=2,
+                error="Relay drive_push requires non-empty string `host` and `drive_path`.", error_kind="policy",
+                duration_s=time.monotonic() - t0, claimed_path=item.claimed_path,
+            )
+            return
+        if src is not None and not isinstance(src, str):
+            self._emit_error_response(
+                rid, op="drive_push", session=None, code_sha256=None, returncode=2,
+                error="Relay drive_push `src` must be a string.", error_kind="policy",
+                duration_s=time.monotonic() - t0, claimed_path=item.claimed_path,
+            )
+            return
+        if base is not None and not isinstance(base, str):
+            self._emit_error_response(
+                rid, op="drive_push", session=None, code_sha256=None, returncode=2,
+                error="Relay drive_push `base` must be a string.", error_kind="policy",
+                duration_s=time.monotonic() - t0, claimed_path=item.claimed_path,
+            )
+            return
+        if names is not None and (not isinstance(names, list) or len(names) > 4096 or not all(isinstance(x, str) for x in names)):
+            self._emit_error_response(
+                rid, op="drive_push", session=None, code_sha256=None, returncode=2,
+                error="Relay drive_push `names` must be a list of strings.", error_kind="policy",
+                duration_s=time.monotonic() - t0, claimed_path=item.claimed_path,
+            )
+            return
+        if not isinstance(overwrite, bool) or not isinstance(dereference, bool):
+            self._emit_error_response(
+                rid, op="drive_push", session=None, code_sha256=None, returncode=2,
+                error="Relay drive_push `overwrite` and `dereference` must be booleans.", error_kind="policy",
+                duration_s=time.monotonic() - t0, claimed_path=item.claimed_path,
+            )
+            return
+        try:
+            to_s = _validate_drive_push_timeout(raw_to)
+        except ColabPolicyError as exc:
+            self._emit_error_response(
+                rid, op="drive_push", session=None, code_sha256=None, returncode=2,
+                error=sanitize_diagnostic(exc, limit=260), error_kind="policy",
+                duration_s=time.monotonic() - t0, claimed_path=item.claimed_path,
+            )
+            return
+
+        if self.spec.get("read_only") is True or str(self.spec.get("mode") or "").strip().lower() in ("read_only", "readonly", "ro"):
+            self._emit_error_response(
+                rid, op="drive_push", session=None, code_sha256=None, returncode=2,
+                error="`colab drive-push` is refused in read_only job mode.", error_kind="policy",
+                duration_s=time.monotonic() - t0, claimed_path=item.claimed_path,
+            )
+            return
+        spec_hosts = self.spec.get("ssh_hosts")
+        if not isinstance(spec_hosts, list) or not spec_hosts or host not in spec_hosts:
+            self._emit_error_response(
+                rid, op="drive_push", session=None, code_sha256=None, returncode=2,
+                error="SSH host is not in this job's allowed ssh_hosts.", error_kind="policy",
+                duration_s=time.monotonic() - t0, claimed_path=item.claimed_path,
+            )
+            return
+
+        gate = self._check_pre_exec_gates(rid, None, epoch_req=epoch_req, not_after=not_after)
+        if gate is not None:
+            rc_g, err_g, kind_g = gate
+            self._emit_error_response(
+                rid, op="drive_push", session=None, code_sha256=None, returncode=rc_g,
+                error=err_g, error_kind=kind_g, duration_s=time.monotonic() - t0, claimed_path=item.claimed_path,
+            )
+            return
+
+        req_policy = self._effective_drive_policy()
+        try:
+            lock_remote = _require_data_drive_remote(self.config, req_policy)
+            lock_rel = normalize_drive_path(
+                drive_path, remote=lock_remote, allow_root=False, reject_trailing_slash=True, reject_stray_colon=True, label="--drive"
+            )
+        except ColabPolicyError as exc:
+            self._emit_error_response(
+                rid, op="drive_push", session=None, code_sha256=None, returncode=2,
+                error=sanitize_diagnostic(exc, limit=260), error_kind="policy",
+                duration_s=time.monotonic() - t0, claimed_path=item.claimed_path,
+            )
+            return
+
+        with self._drive_target_lock(lock_remote, lock_rel) as got_target:
+            if not got_target:
+                self._emit_error_response(
+                    rid, op="drive_push", session=None, code_sha256=None, returncode=2,
+                    error=f"Refused: another Drive write to '{lock_remote}:{lock_rel}' is already in progress in this job.",
+                    error_kind="policy", duration_s=time.monotonic() - t0, claimed_path=item.claimed_path,
+                )
+                return
+
+            started_p = self.relay_dir / f"started-{rid}"
+            with contextlib.suppress(OSError):
+                write_json_excl_atomic(started_p, {"req_id": rid, "started_at": round(time.time(), 3)}, prefix=".st_")
+            with self._state_lock:
+                self._phase = "running"
+                self._active_req_id = rid
+                self._bytes_streamed = 0
+            with contextlib.suppress(OSError):
+                self._write_heartbeat(stopped=False)
+
+            def _on_progress(n_bytes: int, _elapsed_s: float, _rate_bps: float) -> None:
+                with self._state_lock:
+                    self._bytes_streamed = int(n_bytes)
+                with contextlib.suppress(OSError):
+                    self._write_heartbeat(stopped=False)
+
+            runner_ctx = CallerContext(is_worker=False, job_id=self.job_id, job_dir=self.job_dir, state_dir=self.config.state_dir)
+            eff_to = 0.0 if to_s == 0.0 else max(1.0, to_s - (time.monotonic() - t0))
+            try:
+                res = drive_push_from_server(
+                    self.config,
+                    runner_ctx,
+                    host=host,
+                    drive_path=drive_path,
+                    src=src,
+                    base=base,
+                    names=list(names) if names is not None else None,
+                    overwrite=overwrite,
+                    dereference=dereference,
+                    timeout=eff_to,
+                    progress_cb=_on_progress,
+                    ssh_builder=self._ssh_builder,
+                    abort_cb=lambda: (
+                        self._stop_ev.is_set()
+                        or self._is_job_cancelled()
+                        or (self.relay_dir / f"cancel-{rid}").exists()
+                    ),
+                    _enforce_worker_job_id=self.job_id,
+                    _spec_override=self.spec,
+                    _policy_override=req_policy,
+                )
+            except ColabPolicyError as exc:
+                self._emit_error_response(
+                    rid, op="drive_push", session=None, code_sha256=None, returncode=2,
+                    error=sanitize_diagnostic(exc, limit=260), error_kind="policy",
+                    duration_s=time.monotonic() - t0, claimed_path=item.claimed_path,
+                )
+                return
+            except (ColabError, OSError, TimeoutError) as exc:
+                self._emit_error_response(
+                    rid, op="drive_push", session=None, code_sha256=None, returncode=1,
+                    error=sanitize_diagnostic(exc, limit=260), error_kind="runtime",
+                    duration_s=time.monotonic() - t0, claimed_path=item.claimed_path,
+                )
+                return
+            finally:
+                with self._state_lock:
+                    self._bytes_streamed = None
+                    if self._active_req_id == rid:
+                        self._phase = "idle"
+                        self._active_req_id = None
+
+            dur = round(time.monotonic() - t0, 3)
+            resp = {
+                "version": RELAY_PROTOCOL_VERSION,
+                "req_id": rid,
+                "job_id": self.job_id,
+                "ok": True,
+                "returncode": 0,
+                "result": res,
+                "duration_s": dur,
+                "finished_at": round(time.time(), 3),
+            }
+            with contextlib.suppress(OSError):
+                write_json_excl_atomic(self.relay_dir / f"resp-{rid}.json", resp, prefix=".resp_")
+            self._append_audit({
+                "ts": round(time.time(), 3),
+                "req_id": rid,
+                "job_id": self.job_id,
+                "op": "drive_push",
+                "session": None,
+                "host": _redact_host_user(host),
+                "drive_path": res.get("drive_path"),
+                "md5": res.get("md5"),
+                "code_sha256": None,
+                "returncode": 0,
+                "duration_s": dur,
+                "stdout_bytes": int(res.get("bytes") or 0),
+                "stderr_bytes": 0,
+                "truncated": False,
+                "timed_out": False,
+                "outcome_unknown": False,
+                "error": None,
+            })
+            with contextlib.suppress(OSError):
+                item.claimed_path.unlink()
+            with contextlib.suppress(OSError):
+                started_p.unlink()
