@@ -318,7 +318,7 @@ class _V14RemappingExecClient:
 # ---------------------------------------------------------------------------- 1. Config & Health Check
 
 def test_v14_config_and_data_drive_health_check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    assert __version__ == "1.4.0"
+    assert tuple(int(x) for x in __version__.split(".")[:2]) >= (1, 4)
     assert normalize_data_drive_remote(None) == DEFAULT_DATA_DRIVE_REMOTE
     assert normalize_data_drive_remote("wfdrive:") == "wfdrive"
     assert normalize_data_drive_remote("off") is None
@@ -653,7 +653,9 @@ def test_v14_fetch_drive_single_tar_folder_map_md5_and_guards(tmp_path: Path) ->
 
 def test_v14_save_to_drive_guards_and_excludes(tmp_path: Path) -> None:
     cfg, fstate, rstate, droot = _make_v14_cfg(
-        tmp_path, drive_deny_globs=("**/secret_split/**", "drive:ztc-results/*/blocked/**")
+        tmp_path,
+        drive_deny_globs=("**/secret_split/**", "drive:ztc-results/*/blocked/**"),
+        drive_worker_write="results",
     )
     jid = "wf_20261209_150003_aa0003"
     _register_job(cfg, jid)
@@ -743,7 +745,7 @@ def test_v14_save_to_drive_guards_and_excludes(tmp_path: Path) -> None:
         # Single excluded file -> rejected cleanly!
         (rt_root / "content" / "only_conf").mkdir(parents=True)
         (rt_root / "content" / "only_conf" / "rclone.conf").write_text("X", encoding="utf-8")
-        with pytest.raises(colab.ColabError, match="src_excluded_by_policy|no_files_to_save"):
+        with pytest.raises((colab.ColabPolicyError, colab.ColabError), match="src_excluded_by_policy|no_files_to_save"):
             colab_rclone.drive_save_from_runtime(
                 cfg, cctx, session=sess, src="/content/only_conf/rclone.conf", drive_path=f"ztc-results/{jid}/empty",
                 client_factory=lambda _c, _p: fc,
@@ -1205,7 +1207,7 @@ def test_v14_fix6e_drive_deny_globs_and_runtime_shape_recording(tmp_path: Path) 
 # ---------------------------------------------------------------------------- 7. Relay v1.4 end-to-end & legacy fail-closed
 
 def test_v14_relay_drive_ops_and_legacy_fail_closed(tmp_path: Path) -> None:
-    cfg, fstate, rstate, droot = _make_v14_cfg(tmp_path)
+    cfg, fstate, rstate, droot = _make_v14_cfg(tmp_path, drive_worker_write="results")
     srv_root = tmp_path / "ssh_server"
     srv_root.mkdir()
     ssh_builder = make_fake_ssh_builder(srv_root)

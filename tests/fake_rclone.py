@@ -289,12 +289,13 @@ def _handle_rclone_cli(argv: list[str]) -> int:
         if faults.get("null_quota"):
             sys.stdout.write(json.dumps({"total": None, "used": 1048576, "free": None}) + "\n")
             return 0
+        free_b = int(faults["about_free_bytes"]) if faults.get("about_free_bytes") is not None else 1_900_000_000_000
         sys.stdout.write(
             json.dumps(
                 {
                     "total": 2_000_000_000_000,
-                    "used": 100_000_000_000,
-                    "free": 1_900_000_000_000,
+                    "used": max(0, 2_000_000_000_000 - free_b),
+                    "free": free_b,
                     "trashed": 0,
                 }
             )
@@ -475,14 +476,25 @@ def _handle_rclone_cli(argv: list[str]) -> int:
     if sub in ("copy", "copyto"):
         excludes = []
         ignore_case = False
+        ignore_existing = False
+        files_from_raw: Optional[str] = None
         pos = []
         j = 0
         while j < len(sargs):
             if sargs[j] == "--exclude" and j + 1 < len(sargs):
                 excludes.append(sargs[j + 1])
                 j += 2
+            elif sargs[j] == "--files-from-raw" and j + 1 < len(sargs):
+                files_from_raw = sargs[j + 1]
+                j += 2
+            elif sargs[j].startswith("--files-from-raw="):
+                files_from_raw = sargs[j].split("=", 1)[1]
+                j += 1
             elif sargs[j] == "--ignore-case":
                 ignore_case = True
+                j += 1
+            elif sargs[j] == "--ignore-existing":
+                ignore_existing = True
                 j += 1
             elif sargs[j].startswith("-"):
                 j += 1
@@ -511,11 +523,21 @@ def _handle_rclone_cli(argv: list[str]) -> int:
         src_p = _map_drive_path(drive_root, src_rel) if src_rem is not None else Path(src_rel)
         dst_p = _map_drive_path(drive_root, dst_rel) if dst_rem is not None else Path(dst_rel)
 
+        # Optional race fault: simulate another writer creating a destination file right before copy!
+        race_map = faults.get("copy_race_create")
+        if isinstance(race_map, dict) and dst_rem is not None:
+            for r_rel, r_txt in race_map.items():
+                rp_f = _map_drive_path(drive_root, str(r_rel))
+                rp_f.parent.mkdir(parents=True, exist_ok=True)
+                rp_f.write_bytes(str(r_txt).encode("utf-8"))
+
         if not src_p.exists():
             sys.stderr.write(f"source not found: {pos[0]}\n")
             return 3
 
         if sub == "copyto":
+            if ignore_existing and dst_p.exists():
+                return 0
             dst_p.parent.mkdir(parents=True, exist_ok=True)
             data = src_p.read_bytes()
             corrupt_paths = set(str(x).strip("/") for x in (faults.get("md5_corrupt_paths") or []))
@@ -525,11 +547,35 @@ def _handle_rclone_cli(argv: list[str]) -> int:
             return 0
 
         # `copy`
+        if files_from_raw is not None:
+            ffp = Path(files_from_raw)
+            if not ffp.is_file():
+                sys.stderr.write(f"files-from-raw not found: {files_from_raw}\n")
+                return 1
+            rel_list = [ln.strip() for ln in ffp.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            dst_p.mkdir(parents=True, exist_ok=True)
+            for rp in rel_list:
+                rp_norm = rp.replace("\\", "/").lstrip("/")
+                cp = src_p / Path(*rp_norm.split("/"))
+                if not cp.is_file():
+                    continue
+                if _match_rclone_exclude(rp_norm, excludes, ignore_case=ignore_case):
+                    continue
+                out_f = dst_p / Path(*rp_norm.split("/"))
+                if ignore_existing and out_f.exists():
+                    continue
+                out_f.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(cp, out_f)
+            return 0
+
         if src_p.is_file():
             if _match_rclone_exclude(src_p.name, excludes, ignore_case=ignore_case):
                 return 0
             dst_p.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src_p, dst_p / src_p.name)
+            out_f = dst_p / src_p.name
+            if ignore_existing and out_f.exists():
+                return 0
+            shutil.copy2(src_p, out_f)
             return 0
 
         dst_p.mkdir(parents=True, exist_ok=True)
@@ -541,8 +587,195 @@ def _handle_rclone_cli(argv: list[str]) -> int:
                 if _match_rclone_exclude(rp, excludes, ignore_case=ignore_case):
                     continue
                 out_f = dst_p / Path(*rp.split("/"))
+                if ignore_existing and out_f.exists():
+                    continue
                 out_f.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(cp, out_f)
+        return 0
+
+    if sub == "lsf":
+        recursive = "-R" in sargs or "--recursive" in sargs
+        files_only = "--files-only" in sargs
+        pos = [a for a in sargs if not a.startswith("-")]
+        if not pos:
+            sys.stderr.write("lsf requires target\n")
+            return 1
+        rem, rel = _split_remote_spec(pos[0])
+        err_ini = _validate_ini_config(cfg_path, rem, state)
+        if err_ini:
+            sys.stderr.write(err_ini + "\n")
+            return 1
+        target = _map_drive_path(drive_root, rel)
+        if not target.exists():
+            sys.stderr.write(f"directory not found: {rel}\n")
+            return 3
+        if target.is_file():
+            sys.stdout.write(target.name + "\n")
+            return 0
+        lines: list[str] = []
+        if recursive:
+            for dp, dns, fns in os.walk(target):
+                dns.sort()
+                fns.sort()
+                dp_p = Path(dp)
+                if not files_only:
+                    for dn in dns:
+                        lines.append((dp_p / dn).relative_to(target).as_posix() + "/")
+                for fn in fns:
+                    lines.append((dp_p / fn).relative_to(target).as_posix())
+        else:
+            for child in sorted(target.iterdir()):
+                if files_only and child.is_dir():
+                    continue
+                lines.append(child.name + ("/" if child.is_dir() else ""))
+        for ln in lines:
+            sys.stdout.write(ln + "\n")
+        return 0
+
+    if sub == "check":
+        files_from_raw = None
+        pos = []
+        j = 0
+        while j < len(sargs):
+            if sargs[j] == "--files-from-raw" and j + 1 < len(sargs):
+                files_from_raw = sargs[j + 1]
+                j += 2
+            elif sargs[j].startswith("--files-from-raw="):
+                files_from_raw = sargs[j].split("=", 1)[1]
+                j += 1
+            elif sargs[j].startswith("-"):
+                j += 1
+            else:
+                pos.append(sargs[j])
+                j += 1
+        if len(pos) < 2:
+            sys.stderr.write("check requires src and dst\n")
+            return 1
+        src_rem, src_rel = _split_remote_spec(pos[0])
+        dst_rem, dst_rel = _split_remote_spec(pos[1])
+        err_ini = _validate_ini_config(cfg_path, src_rem or dst_rem, state)
+        if err_ini:
+            sys.stderr.write(err_ini + "\n")
+            return 1
+        src_p = _map_drive_path(drive_root, src_rel) if src_rem is not None else Path(src_rel)
+        dst_p = _map_drive_path(drive_root, dst_rel) if dst_rem is not None else Path(dst_rel)
+        rels: list[str] = []
+        if files_from_raw is not None:
+            rels = [ln.strip().replace("\\", "/").lstrip("/") for ln in Path(files_from_raw).read_text(encoding="utf-8").splitlines() if ln.strip()]
+        else:
+            for dp, _, fns in os.walk(src_p):
+                for fn in fns:
+                    rels.append((Path(dp) / fn).relative_to(src_p).as_posix())
+        diffs = 0
+        for rp in rels:
+            sf = src_p / Path(*rp.split("/"))
+            df = dst_p / Path(*rp.split("/"))
+            if not sf.is_file():
+                continue
+            if not df.is_file():
+                sys.stderr.write(f"ERROR : {rp}: file not in destination\n")
+                diffs += 1
+            elif _md5_file(sf) != _md5_file(df):
+                sys.stderr.write(f"ERROR : {rp}: md5 differ\n")
+                diffs += 1
+        return 1 if diffs else 0
+
+    if sub == "rcat":
+        pos = [a for a in sargs if not a.startswith("-")]
+        if not pos:
+            sys.stderr.write("rcat requires destination\n")
+            return 1
+        rem, rel = _split_remote_spec(pos[0])
+        err_ini = _validate_ini_config(cfg_path, rem, state)
+        if err_ini:
+            sys.stderr.write(err_ini + "\n")
+            return 1
+        if faults.get("upload_quota"):
+            sys.stderr.write("ERROR : storageQuotaExceeded\n")
+            return 1
+        if faults.get("rcat_error"):
+            sys.stderr.write(str(faults["rcat_error"]) + "\n")
+            return 1
+        stall_s = float(faults.get("rcat_stall_seconds") or 0.0)
+        if stall_s > 0.0:
+            time.sleep(stall_s)
+        fail_after = faults.get("rcat_fail_after_bytes")
+        dst_p = _map_drive_path(drive_root, rel)
+        dst_p.parent.mkdir(parents=True, exist_ok=True)
+        buf = bytearray()
+        while True:
+            chunk = sys.stdin.buffer.read(65536)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if fail_after is not None and len(buf) >= int(fail_after):
+                dst_p.write_bytes(bytes(buf[: int(fail_after)]))
+                sys.stderr.write("ERROR : simulated rcat failure mid-stream\n")
+                return 1
+        data = bytes(buf)
+        if faults.get("rcat_corrupt_md5") and data:
+            data = data[:-1] + bytes([data[-1] ^ 0xFF])
+        dst_p.write_bytes(data)
+        return 0
+
+    if sub == "moveto":
+        ignore_existing = "--ignore-existing" in sargs
+        pos = [a for a in sargs if not a.startswith("-")]
+        if len(pos) < 2:
+            sys.stderr.write("moveto requires src and dst\n")
+            return 1
+        src_rem, src_rel = _split_remote_spec(pos[0])
+        dst_rem, dst_rel = _split_remote_spec(pos[1])
+        err_ini = _validate_ini_config(cfg_path, src_rem or dst_rem, state)
+        if err_ini:
+            sys.stderr.write(err_ini + "\n")
+            return 1
+        if faults.get("moveto_delete_then_fail"):
+            dst_p = _map_drive_path(drive_root, dst_rel) if dst_rem is not None else Path(dst_rel)
+            if dst_p.is_file():
+                dst_p.unlink()
+            sys.stderr.write("ERROR : simulated moveto failure after deleting destination\n")
+            return 1
+        if faults.get("moveto_error"):
+            sys.stderr.write(str(faults["moveto_error"]) + "\n")
+            return 1
+        src_p = _map_drive_path(drive_root, src_rel) if src_rem is not None else Path(src_rel)
+        dst_p = _map_drive_path(drive_root, dst_rel) if dst_rem is not None else Path(dst_rel)
+        if not src_p.is_file():
+            sys.stderr.write(f"source object not found: {pos[0]}\n")
+            return 3
+        race_payload = faults.get("moveto_race_create")
+        if race_payload is not None:
+            dst_p.parent.mkdir(parents=True, exist_ok=True)
+            dst_p.write_bytes(str(race_payload).encode("utf-8"))
+        if ignore_existing and dst_p.exists():
+            # Real `rclone moveto --ignore-existing` leaves existing destination untouched and keeps source.
+            return 0
+        dst_p.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(src_p, dst_p)
+        return 0
+
+    if sub == "deletefile":
+        pos = [a for a in sargs if not a.startswith("-")]
+        if not pos:
+            sys.stderr.write("deletefile requires target\n")
+            return 1
+        rem, rel = _split_remote_spec(pos[0])
+        err_ini = _validate_ini_config(cfg_path, rem, state)
+        if err_ini:
+            sys.stderr.write(err_ini + "\n")
+            return 1
+        if faults.get("deletefile_error"):
+            sys.stderr.write(str(faults["deletefile_error"]) + "\n")
+            return 1
+        target = _map_drive_path(drive_root, rel)
+        if not target.exists():
+            sys.stderr.write(f"object not found: {rel}\n")
+            return 3
+        if target.is_dir():
+            sys.stderr.write(f"is a directory: {rel}\n")
+            return 1
+        target.unlink()
         return 0
 
     sys.stderr.write(f"fake_rclone: unsupported subcommand {sub!r}\n")
