@@ -588,6 +588,9 @@ async def test_park_releases_slot_resumes_same_conv_and_verifies_all_turns(
         assert res1["park_resumes"] == 1
         assert res1["verification"]["ok"] is True  # both turn-1 (2.418) and turn-2 (0.942) verified!
         assert read_status(JobFiles(Path(sub1["job_dir"])))["started_at"] == started_before
+        # Leaving the park stamps `resumed_at` (grace start for the Colab idle reaper).
+        resumed_at = read_status(JobFiles(Path(sub1["job_dir"]))).get("resumed_at")
+        assert isinstance(resumed_at, float) and resumed_at >= float(started_before)
 
         # Verify SAME conversation resumed and model-authored resume_prompt was NOT put in argv
         calls = [json.loads(ln) for ln in call_log.read_text(encoding="utf-8").splitlines() if ln.strip()]

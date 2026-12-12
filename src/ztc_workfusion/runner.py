@@ -4044,11 +4044,14 @@ def _execute(
             )
             return False
         _clear_recover_stamp(files)
+        # `resumed_at` is written in the SAME status write as RUNNING so the Colab idle reaper can
+        # never observe a resumed owner without its post-resume grace stamp.
         upd_ok = _safe_sw_update(
             sw,
             force=True,
             status=JobStatus.RUNNING.value,
             parked=None,
+            resumed_at=round(_now(), 2),
             park_count=park_count,
             park_resumes=park_resumes,
             parked_seconds_total=parked_seconds_total,
@@ -4287,6 +4290,7 @@ def _execute(
             force=True,
             status=JobStatus.RUNNING.value,
             parked=None,
+            resumed_at=round(_now(), 2),
             quota_resumes=quota_resumes,
             quota_seconds_total=quota_seconds_total,
             active_tool=None,

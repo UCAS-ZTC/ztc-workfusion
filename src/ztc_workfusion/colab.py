@@ -75,6 +75,7 @@ from .config import (
     DEFAULT_COLAB_IDLE_MIN,
     DEFAULT_COLAB_MAX_RUNTIMES,
     DEFAULT_COLAB_POLL_SEC,
+    DEFAULT_COLAB_RESUME_GRACE_MIN,
     DEFAULT_DATA_DRIVE_REMOTE,
     DEFAULT_DRIVE_CACHE_GB,
     DEFAULT_DRIVE_WORKER_WRITE,
@@ -329,6 +330,9 @@ class ColabPolicy:
     max_runtimes: int = DEFAULT_COLAB_MAX_RUNTIMES
     allowed: tuple[str, ...] = DEFAULT_COLAB_ALLOWED
     idle_min: float = DEFAULT_COLAB_IDLE_MIN
+    # Minutes after an owner job resumes (park / quota wait / runner restart) before idle reaping may
+    # apply to its runtimes; negative = same as `idle_min`.
+    resume_grace_min: float = DEFAULT_COLAB_RESUME_GRACE_MIN
     poll_seconds: int = DEFAULT_COLAB_POLL_SEC
     cli_config: Optional[str] = None
     auth: Optional[str] = None
@@ -2019,6 +2023,7 @@ def policy_from_config(config: WorkfusionConfig) -> ColabPolicy:
         max_runtimes=int(config.colab_max_runtimes),
         allowed=tuple(config.colab_allowed),
         idle_min=float(config.colab_idle_min),
+        resume_grace_min=float(config.colab_resume_grace_min),
         poll_seconds=int(config.colab_poll_seconds),
         cli_config=str(config.colab_cli_config) if config.colab_cli_config else None,
         auth=config.colab_auth,
@@ -2049,6 +2054,7 @@ def policy_to_runtime_dict(config: WorkfusionConfig) -> dict[str, Any]:
         "max_runtimes": int(config.colab_max_runtimes),
         "allowed": list(config.colab_allowed),
         "idle_min": float(config.colab_idle_min),
+        "resume_grace_min": float(config.colab_resume_grace_min),
         "poll_seconds": int(config.colab_poll_seconds),
         "cli_config": str(config.colab_cli_config) if config.colab_cli_config else None,
         "auth": config.colab_auth,
@@ -2089,6 +2095,11 @@ def policy_from_dict(raw: Any, fallback: WorkfusionConfig) -> ColabPolicy:
         v = float(raw["idle_min"])
         if math.isfinite(v) and v >= 0.0:
             idle_m = v
+    grace_m = base.resume_grace_min
+    if isinstance(raw.get("resume_grace_min"), (int, float)) and not isinstance(raw["resume_grace_min"], bool):
+        v = float(raw["resume_grace_min"])
+        if math.isfinite(v):
+            grace_m = v
     poll_s = base.poll_seconds
     if isinstance(raw.get("poll_seconds"), int) and not isinstance(raw["poll_seconds"], bool) and raw["poll_seconds"] >= 0:
         poll_s = int(raw["poll_seconds"])
@@ -2148,6 +2159,7 @@ def policy_from_dict(raw: Any, fallback: WorkfusionConfig) -> ColabPolicy:
         max_runtimes=max_rt,
         allowed=allowed,
         idle_min=idle_m,
+        resume_grace_min=grace_m,
         poll_seconds=poll_s,
         cli_config=str(raw["cli_config"]) if isinstance(raw.get("cli_config"), str) and raw["cli_config"] else None,
         auth=str(raw["auth"]) if isinstance(raw.get("auth"), str) and raw["auth"] in ("oauth2", "adc") else None,
@@ -2166,6 +2178,22 @@ def policy_from_dict(raw: Any, fallback: WorkfusionConfig) -> ColabPolicy:
         push_stall_seconds=push_stall,
         allow_datasets=False,
     )
+
+
+def _runner_rt_grace_min(cr: dict[str, Any]) -> float:
+    """Resume grace from a frozen runtime dict; absent / invalid (legacy specs) -> live env or default."""
+    raw = cr.get("resume_grace_min")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(float(raw)):
+        return float(raw)
+    env_raw = os.environ.get("ZTC_WF_COLAB_RESUME_GRACE_MIN", "").strip()
+    if env_raw:
+        try:
+            v = float(env_raw)
+        except ValueError:
+            v = DEFAULT_COLAB_RESUME_GRACE_MIN
+        if math.isfinite(v):
+            return v
+    return DEFAULT_COLAB_RESUME_GRACE_MIN
 
 
 def config_from_runner_rt(rt: dict[str, Any]) -> WorkfusionConfig:
@@ -2239,6 +2267,7 @@ def config_from_runner_rt(rt: dict[str, Any]) -> WorkfusionConfig:
         colab_max_runtimes=int(cr.get("max_runtimes", DEFAULT_COLAB_MAX_RUNTIMES)),
         colab_allowed=allowed,
         colab_idle_min=float(cr.get("idle_min", DEFAULT_COLAB_IDLE_MIN)),
+        colab_resume_grace_min=_runner_rt_grace_min(cr),
         colab_poll_seconds=int(cr.get("poll_seconds", DEFAULT_COLAB_POLL_SEC)),
         allow_loopback_colab_url=bool(cr.get("allow_loopback", False) or cmd_prefix is not None),
         drive_cache_gb=float(cr.get("drive_cache_gb", DEFAULT_DRIVE_CACHE_GB)),
@@ -3231,6 +3260,79 @@ def _runtime_idle_minutes(rec: dict[str, Any], now_epoch: float) -> float:
     return round(max(0.0, (now_epoch - ref) / 60.0), 2)
 
 
+# ---------------------------------------------------------------------------- owner-state grace
+
+_OWNER_FP_KEYS: tuple[str, ...] = ("parked", "status", "attempt", "runner_pid", "runner_started_at", "resumed_at")
+
+
+def _epoch_or_none(v: Any) -> Optional[float]:
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) and float(v) > 0.0:
+        return round(float(v), 2)
+    return None
+
+
+def effective_resume_grace_min(policy: ColabPolicy) -> float:
+    """Minutes of idle-reaping grace after an owner resumes; a negative setting means the idle limit itself."""
+    g = float(policy.resume_grace_min)
+    return float(policy.idle_min) if g < 0.0 else g
+
+
+def _owner_fingerprint(jst: dict[str, Any], is_parked: bool) -> dict[str, Any]:
+    """Compact owner-job state that the idle reaper compares across and within reconcile passes.
+
+    A change of any field (park / quota-wait entered or left, runner restarted, continue attempt,
+    explicit `resumed_at` stamp) counts as an owner state change.
+    """
+    pid = jst.get("runner_pid")
+    try:
+        attempt = int(jst.get("attempt") or 1)
+    except (TypeError, ValueError):
+        attempt = 1
+    return {
+        "parked": bool(is_parked),
+        "status": str(jst.get("status") or ""),
+        "attempt": attempt,
+        "runner_pid": pid if isinstance(pid, int) and not isinstance(pid, bool) else None,
+        "runner_started_at": _epoch_or_none(jst.get("runner_started_at")),
+        "resumed_at": _epoch_or_none(jst.get("resumed_at")),
+    }
+
+
+def _owner_fingerprint_changed(prev: Any, cur: dict[str, Any]) -> bool:
+    if not isinstance(prev, dict):
+        return False  # first observation (or a legacy record): nothing to compare against
+    return any(prev.get(k) != cur.get(k) for k in _OWNER_FP_KEYS)
+
+
+def _owner_change_reason(prev: dict[str, Any], cur: dict[str, Any]) -> str:
+    if prev.get("parked") and not cur.get("parked"):
+        return "owner_left_park"
+    if prev.get("runner_pid") != cur.get("runner_pid") or prev.get("runner_started_at") != cur.get("runner_started_at"):
+        return "owner_runner_restarted"
+    if prev.get("attempt") != cur.get("attempt"):
+        return "owner_new_attempt"
+    if prev.get("resumed_at") != cur.get("resumed_at"):
+        return "owner_resumed"
+    return "owner_state_changed"
+
+
+def idle_grace_from(jst: dict[str, Any], rrec: dict[str, Any]) -> float:
+    """Latest moment that opens an idle grace: owner resume stamp, runner (re)start, or an observed change."""
+    return max(
+        _epoch_or_none(jst.get("resumed_at")) or 0.0,
+        _epoch_or_none(jst.get("runner_started_at")) or 0.0,
+        _epoch_or_none(rrec.get("idle_grace_from")) or 0.0,
+    )
+
+
+def in_resume_grace(jst: dict[str, Any], rrec: dict[str, Any], now_epoch: float, grace_min: float) -> bool:
+    """True while the owner's most recent resume / restart is younger than `grace_min` minutes."""
+    if grace_min <= 0.0:
+        return False
+    ref = idle_grace_from(jst, rrec)
+    return ref > 0.0 and (now_epoch - ref) < grace_min * 60.0
+
+
 def _find_new_unmapped(
     live: list[LiveSession],
     pre_unmapped: list[dict[str, Any]],
@@ -4170,6 +4272,10 @@ def reconcile_and_reap(
 
     to_stop: list[tuple[str, Optional[str], str]] = []  # (name, endpoint, reason)
     to_check_idle: list[tuple[str, Optional[str]]] = []
+    # Owner fingerprint seen in Step 1 for each idle candidate; any later difference in this pass
+    # (park entered / left, runner restart, resume stamp) cancels the idle stop.
+    idle_owner_fp: dict[str, dict[str, Any]] = {}
+    grace_min = effective_resume_grace_min(policy)
     dead_parked_to_recover: list[str] = []
     orphan_suspects: list[str] = []
     touched_jobs: set[tuple[str, Optional[str]]] = set()
@@ -4332,6 +4438,27 @@ def reconcile_and_reap(
             r_alive = runner_alive(jfiles)
             is_parked = job_effectively_parked(jfiles, jst, runner_is_alive=r_alive)
 
+            # Remember the owner's state across passes. A change (left a park / quota wait,
+            # runner restarted, new attempt) opens an idle grace measured from the owner's own stamp
+            # (`resumed_at` / `runner_started_at`) or, for runners that write no stamp, from this
+            # observation; the idle reaper never acts on this runtime in the pass that saw the change.
+            owner_fp = _owner_fingerprint(jst, is_parked)
+            prev_owner_fp = rrec.get("owner_seen")
+            owner_changed = _owner_fingerprint_changed(prev_owner_fp, owner_fp)
+            if prev_owner_fp != owner_fp:
+                rrec["owner_seen"] = owner_fp
+            if owner_changed:
+                rrec["owner_changed_at"] = round(now, 2)
+                stamped = any(
+                    owner_fp.get(k) is not None and owner_fp.get(k) != prev_owner_fp.get(k)
+                    for k in ("resumed_at", "runner_started_at")
+                )
+                if not is_parked:
+                    rrec["idle_grace_reason"] = _owner_change_reason(prev_owner_fp, owner_fp)
+                    if not stamped:
+                        # Legacy runner without a resume stamp: measure the grace from this observation.
+                        rrec["idle_grace_from"] = round(now, 2)
+
             # Budget caps apply to BOTH RUNNING and PARKED jobs so nothing drains CU overnight.
             spec_obj = read_json(jfiles.spec, default=None) or {}
             j_budget = _job_budget_from_sources(reg, jid, spec_obj)
@@ -4369,13 +4496,20 @@ def reconcile_and_reap(
                     to_stop.append((rname, ep, "owner_runner_dead"))
                     continue
 
-            # Idle check ONLY for active non-parked jobs with NO live in-flight operation leases.
+            # Idle check ONLY for active non-parked jobs with NO live in-flight operation leases, never in
+            # the pass that observed an owner state change, and never inside the post-resume grace.
             live_leases = _prune_dead_leases(rrec, now)
             rrec["leases"] = live_leases
-            if policy.idle_min > 0.0 and not live_leases:
+            if (
+                policy.idle_min > 0.0
+                and not live_leases
+                and not owner_changed
+                and not in_resume_grace(jst, rrec, now, grace_min)
+            ):
                 idle_m = _runtime_idle_minutes(rrec, now)
                 if idle_m >= policy.idle_min:
                     to_check_idle.append((rname, ep))
+                    idle_owner_fp[rname] = owner_fp
 
         # Live `wf-` sessions completely unknown to our registry -> candidate orphan!
         # NEVER touch non-`wf-` sessions (user's manual runtimes), unmapped `[?]` not in registry,
@@ -4438,7 +4572,14 @@ def reconcile_and_reap(
                     jdir = store.job_dir(jid) if jid else None
                     if jdir is not None and jdir.is_dir():
                         jfiles = JobFiles(jdir)
-                        if not job_effectively_parked(jfiles, read_status(jfiles)):
+                        st_chk = read_status(jfiles)
+                        parked_chk = job_effectively_parked(jfiles, st_chk)
+                        fp_chk = _owner_fingerprint(st_chk, parked_chk)
+                        if (
+                            not parked_chk
+                            and not _owner_fingerprint_changed(idle_owner_fp.get(rname), fp_chk)
+                            and not in_resume_grace(st_chk, rchk, clock(), grace_min)
+                        ):
                             to_stop.append((rname, ep, "idle_timeout"))
 
     # Step 4: execute confirmed stops outside `colab_runtimes.lock`.
@@ -4479,11 +4620,21 @@ def reconcile_and_reap(
                         idle_now = _runtime_idle_minutes(rcas, now_cas)
                         jid_cas = str(rcas.get("job_id") or "")
                         jd_cas = store.job_dir(jid_cas) if jid_cas else None
-                        parked_now = (
-                            jd_cas is not None and jd_cas.is_dir()
-                            and job_effectively_parked(JobFiles(jd_cas), read_status(JobFiles(jd_cas)))
-                        )
-                        if rst_cas != "active" or live_ls or idle_now < policy.idle_min or parked_now:
+                        owner_moved = True
+                        parked_now = False
+                        if jd_cas is not None and jd_cas.is_dir():
+                            st_cas = read_status(JobFiles(jd_cas))
+                            parked_now = job_effectively_parked(JobFiles(jd_cas), st_cas)
+                            owner_moved = (
+                                _owner_fingerprint_changed(
+                                    idle_owner_fp.get(rname), _owner_fingerprint(st_cas, parked_now)
+                                )
+                                or in_resume_grace(st_cas, rcas, now_cas, grace_min)
+                            )
+                        if (
+                            rst_cas != "active" or live_ls or idle_now < policy.idle_min
+                            or parked_now or owner_moved
+                        ):
                             skip_stop = True
                         else:
                             rcas["state"] = "stopping"

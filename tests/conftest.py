@@ -36,6 +36,7 @@ def _ignore_machine_local_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -
         "ZTC_WF_COLAB_MAX_RUNTIMES",
         "ZTC_WF_COLAB_ALLOWED",
         "ZTC_WF_COLAB_IDLE_MIN",
+        "ZTC_WF_COLAB_RESUME_GRACE_MIN",
         "ZTC_WF_COLAB_POLL_SEC",
         "ZTC_WF_COLAB_ALLOW_LOOPBACK",
         "ZTC_WF_DRIVE_CACHE_GB",

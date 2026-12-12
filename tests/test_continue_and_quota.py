@@ -921,6 +921,10 @@ async def test_auto_quota_wait_wake_on_agy_usage_slot_released_no_email_leak(
     assert r1["report"]["outcome"] == "success"
     assert r1["quota_resumes"] == 1
     assert r1["verification"]["ok"] is True
+    # The RUNNING write after the quota wait carries the resume stamp the Colab idle reaper uses.
+    st_q = read_status(JobFiles(Path(s1["job_dir"])))
+    assert isinstance(st_q.get("resumed_at"), float)
+    assert st_q["resumed_at"] >= float(st_q["started_at"])
 
     # Same conversation_id resumed, quota_resume_1.md created, ZERO email leakage anywhere!
     calls = [json.loads(ln) for ln in call_log.read_text(encoding="utf-8").splitlines() if ln.strip()]

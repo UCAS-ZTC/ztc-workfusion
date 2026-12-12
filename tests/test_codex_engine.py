@@ -419,6 +419,9 @@ async def test_codex_quota_park_backoff_and_wake(
     res = await mgr.poll_task(sub["job_id"], wait_seconds=30)
     assert res["status"] == "SUCCESS", res
     assert res["quota_resumes"] == 1 and res["engine"] == "codex"
+    st = read_status(JobFiles(Path(sub["job_dir"])))
+    assert isinstance(st.get("resumed_at"), float)
+    assert st["resumed_at"] >= st["started_at"]
     log = (Path(sub["job_dir"]) / "runner.log").read_text(encoding="utf-8")
     assert "group=codex" in log and "codex quota-wait waking (reset_time)" in log
     calls = _calls(codex_env["log"])
@@ -491,6 +494,7 @@ async def test_handover_agy_to_codex_and_back(
     assert call["thread_in"] is None and "Original brief text." in call["stdin"] and "Finish it on GPT" in call["stdin"]
     st = read_status(JobFiles(jdir))
     assert st["conversations"]["agy"] == agy_conv and st["conversations"]["codex"] == call["thread"]
+    assert "resumed_at" not in st  # A terminal continue did not leave a quota park.
     assert st["engine_model"] == GPT_X
     assert [a.get("engines") or [a.get("engine")] for a in st["attempts"]] == [["agy"], ["codex"]]
 
@@ -547,6 +551,7 @@ async def test_handover_from_quota_park_keeps_job_and_colab(
     # Remote parks and same-engine models are refused; a GPT model hands the quota-parked job over.
     bad, bad_pay = await mgr.supervise_task(jid, action="continue", message="x", model="gemini-4-neon-high")
     assert not bad and "quota wait" in bad_pay["error"]
+    assert "resumed_at" not in read_status(JobFiles(Path(sub["job_dir"])))
     monkeypatch.setenv("FAKE_CODEX_DELAY", "2.5")
     monkeypatch.setenv("FAKE_CODEX_OUTCOME", "partial")
     ok, pay = await mgr.supervise_task(jid, action="continue", message="Gemini is out of quota; finish on GPT.",
@@ -562,6 +567,8 @@ async def test_handover_from_quota_park_keeps_job_and_colab(
     assert rec["last_activity_at"] > old + 3600  # idle clock restarted at the handover
     st_now = read_status(JobFiles(Path(sub["job_dir"])))
     assert st_now["runner_pid"] != old_runner
+    assert st_now["resumed_at"] == st_now["reopened_at"]
+    assert st_now["resumed_at"] >= st_p["parked"]["since"]
     res = await mgr.poll_task(jid, wait_seconds=30)
     assert res["status"] == "SUCCESS" and res["engine"] == "codex", res
     ho = (Path(sub["job_dir"]) / "handover_1.md").read_text(encoding="utf-8")

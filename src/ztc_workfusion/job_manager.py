@@ -2527,6 +2527,9 @@ class JobManager:
                             "job_dir": str(files.dir),
                             "waiting_for": f"queued to continue (attempt {new_attempt})",
                         }
+                        if quota_handover:
+                            # Leaving the quota park happens here, before the new runner starts.
+                            st_new["resumed_at"] = now_ep
                         if q_ns is not None:
                             st_new["queue_created_ns"] = q_ns
                         if chosen_model is not None:

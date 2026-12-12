@@ -118,6 +118,9 @@ KNOWN_COLAB_ACCELERATORS: frozenset[str] = frozenset(
 DEFAULT_COLAB_ALLOWED: tuple[str, ...] = ("T4", "L4", "G4", "A100", "H100")
 DEFAULT_COLAB_IDLE_MIN: float = 20.0
 MAX_COLAB_IDLE_MIN: float = 1440.0
+# Grace (minutes) after an owner job leaves a park / quota wait or its runner (re)starts, before the
+# idle reaper may stop its runtimes. A negative value means "same as the idle limit".
+DEFAULT_COLAB_RESUME_GRACE_MIN: float = -1.0
 DEFAULT_COLAB_POLL_SEC: int = 120
 MAX_COLAB_POLL_SEC: int = 86400
 DEFAULT_DRIVE_CACHE_GB: float = 2000.0
@@ -696,6 +699,7 @@ class WorkfusionConfig:
     colab_max_runtimes: int = DEFAULT_COLAB_MAX_RUNTIMES
     colab_allowed: tuple[str, ...] = DEFAULT_COLAB_ALLOWED
     colab_idle_min: float = DEFAULT_COLAB_IDLE_MIN
+    colab_resume_grace_min: float = DEFAULT_COLAB_RESUME_GRACE_MIN
     colab_poll_seconds: int = DEFAULT_COLAB_POLL_SEC
     allow_loopback_colab_url: bool = False
     # Google Drive data cache cap in decimal GB (v1.2.0+; ZTC_WF_DRIVE_CACHE_GB, default 2000).
@@ -763,6 +767,12 @@ class WorkfusionConfig:
         if not math.isfinite(ci) or ci < 0.0:
             raise ValueError(f"colab_idle_min must be a finite non-negative number, got {self.colab_idle_min!r}.")
         object.__setattr__(self, "colab_idle_min", min(ci, MAX_COLAB_IDLE_MIN))
+        cg = float(self.colab_resume_grace_min)
+        if not math.isfinite(cg):
+            raise ValueError(
+                f"colab_resume_grace_min must be a finite number (negative = idle limit), got {self.colab_resume_grace_min!r}."
+            )
+        object.__setattr__(self, "colab_resume_grace_min", -1.0 if cg < 0.0 else min(cg, MAX_COLAB_IDLE_MIN))
         cp = int(self.colab_poll_seconds)
         if isinstance(self.colab_poll_seconds, bool) or cp < 0:
             raise ValueError(
@@ -1088,6 +1098,9 @@ class WorkfusionConfig:
             ),
             colab_allowed=normalize_colab_allowed(_env_tuple("ZTC_WF_COLAB_ALLOWED", DEFAULT_COLAB_ALLOWED)),
             colab_idle_min=_env_float("ZTC_WF_COLAB_IDLE_MIN", DEFAULT_COLAB_IDLE_MIN, 0.0, MAX_COLAB_IDLE_MIN),
+            colab_resume_grace_min=_env_float(
+                "ZTC_WF_COLAB_RESUME_GRACE_MIN", DEFAULT_COLAB_RESUME_GRACE_MIN, -1.0, MAX_COLAB_IDLE_MIN,
+            ),
             colab_poll_seconds=_env_int("ZTC_WF_COLAB_POLL_SEC", DEFAULT_COLAB_POLL_SEC, 0, MAX_COLAB_POLL_SEC),
             allow_loopback_colab_url=_env_bool("ZTC_WF_COLAB_ALLOW_LOOPBACK", False),
             drive_cache_gb=_env_float("ZTC_WF_DRIVE_CACHE_GB", DEFAULT_DRIVE_CACHE_GB, 0.0, MAX_DRIVE_CACHE_GB),
