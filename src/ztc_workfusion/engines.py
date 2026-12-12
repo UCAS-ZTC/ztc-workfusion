@@ -110,3 +110,60 @@ def engine_for_runtime(model: Optional[str], rt: Optional[dict[str, Any]]) -> st
 
 def engine_label(engine: Optional[str]) -> str:
     return "GPT (codex)" if engine == ENGINE_CODEX else "Gemini (agy)"
+
+
+def normalize_attempts(
+    attempts: Any,
+    *,
+    submitted_model: Optional[str] = None,
+    current_model: Optional[str] = None,
+    rt: Optional[dict[str, Any]] = None,
+) -> list[dict[str, Any]]:
+    """Copy of `attempts` where every entry carries `engine` and `model`.
+
+    Entries archived before v1.6 may lack them. `model` falls back to the entry's
+    `actual_model`, then to the submitted model, then to the current model, taking
+    the first one whose engine agrees with the entry's recorded engine (if any).
+    `engine` falls back to the last of `engines`, then to the engine of the model.
+    """
+    if not isinstance(attempts, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for a in attempts:
+        if not isinstance(a, dict):
+            continue
+        e = dict(a)
+        engs = e.get("engines") if isinstance(e.get("engines"), list) else []
+        eng = e.get("engine") if e.get("engine") in ENGINES else None
+        if eng is None and engs and engs[-1] in ENGINES:
+            eng = engs[-1]
+        model = e.get("model") if valid_model_id(e.get("model")) else None
+        if model is None:
+            for cand in (e.get("actual_model"), submitted_model, current_model):
+                if valid_model_id(cand) and (eng is None or engine_for_runtime(cand, rt) == eng):
+                    model = str(cand).strip()
+                    break
+        if eng is None and model:
+            eng = engine_for_runtime(model, rt)
+        e["model"] = model
+        e["engine"] = eng
+        out.append(e)
+    return out
+
+
+def status_models(st: Any, spec: Any = None) -> tuple[Optional[str], Optional[str]]:
+    """(model of the current attempt, submitted model) for a status.json dict.
+
+    Status files written before v1.6 kept the submitted model in `model` after an engine
+    switch; for those (no `submitted_model` key) `engine_model` names the current model.
+    """
+    st = st if isinstance(st, dict) else {}
+    spec_m = spec.get("model") if isinstance(spec, dict) and valid_model_id(spec.get("model")) else None
+    top = st.get("model") if valid_model_id(st.get("model")) else None
+    submitted = st.get("submitted_model") if valid_model_id(st.get("submitted_model")) else None
+    if submitted is None:
+        submitted = spec_m or top
+        em = st.get("engine_model")
+        if valid_model_id(em):
+            top = em
+    return (top or submitted), submitted

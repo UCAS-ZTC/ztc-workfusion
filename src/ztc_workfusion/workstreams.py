@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from .digest import _clip_utf8, _flag_counts_and_blocking, _one_line, _utf8_len
+from .engines import status_models
 from .fsutil import FileLock, atomic_write_json, atomic_write_text, read_json
 from .jobstore import (JobFiles, JobStore, job_effectively_parked, job_still_pending, read_resolution,
                        read_status, runner_alive, session_slug, utc_timestamp)
@@ -290,7 +291,7 @@ def _build_turn_record(
         "status": disp_status,
         "outcome": outcome,
         "priority": prio,
-        "model": st.get("model") or (spec.get("model") if isinstance(spec, dict) else None),
+        "model": status_models(st, spec)[0],
         "engine": st.get("engine") or (spec.get("engine") if isinstance(spec, dict) else None) or "agy",
         "brief_template": bt_out,
         "summary": summary,

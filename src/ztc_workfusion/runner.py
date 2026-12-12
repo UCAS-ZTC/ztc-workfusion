@@ -52,7 +52,7 @@ from .config import (AGY_DEFAULT_MCP_TIMEOUT_S, ALLOWED_MODELS, BACKSTOP_CPU_THR
                      mcp_timeout_from_servers, normalize_priority_safe, read_mcp_servers)
 from .diagnostics import ProcessActivityTracker, collect_diagnostics
 from .engines import (DEFAULT_CODEX_MAX_CONCURRENT, ENGINE_AGY, ENGINE_CODEX, MAX_CODEX_CONCURRENT_CAP,
-                      codex_model_allowed, engine_for_runtime)
+                      codex_model_allowed, engine_for_runtime, normalize_attempts)
 from .fsutil import FileLock, atomic_write_json, read_json
 from .jobstore import (FAILED_REPORT_OUTCOMES, SUCCEEDED_REPORT_OUTCOMES, SUPERVISOR_ACTIONS,
                        JobFiles, JobStore, append_supervisor_decision, has_active_park_state,
@@ -4299,6 +4299,14 @@ def _execute(
         _refresh_workstream_quiet(spec, rt, files)
         return True
 
+    def _attempt_base_model() -> str:
+        """Model of the current attempt (submitted model, or the continue/handover model). Per-turn
+        park_resume_model switches are NOT included (they are recorded in park_resume_models)."""
+        cross = bool(continue_requested_model) and engine_for_runtime(continue_requested_model, rt) != spec_engine
+        if continue_requested_model and (cross or not model_switch_disabled):
+            return continue_requested_model
+        return spec["model"]
+
     def _select_attempt_model() -> str:
         """Model of the next turn. A cross-engine continue/handover model sticks for the whole attempt; the
         spec's park_resume_model only applies when it runs on the same engine as that model."""
@@ -4317,6 +4325,11 @@ def _execute(
         if tracker.conversation_id:
             convs[engine_now] = tracker.conversation_id
         out: dict[str, Any] = {
+            # top-level `model` = model of the current attempt (continue/handover model, not a per-turn
+            # park_resume_model switch); the submitted one stays in `submitted_model`
+            "model": (model_now if model_now and engine_for_runtime(model_now, rt)
+                      != engine_for_runtime(_attempt_base_model(), rt) else _attempt_base_model()),
+            "submitted_model": spec["model"],
             "engine": engine_now,
             "engine_model": (model_now if model_now and engine_for_runtime(model_now, rt) != spec_engine else None),
             "conversations": convs,
@@ -4921,6 +4934,8 @@ def _execute(
                 if a_ent.get("attempt") == job_attempt:
                     a_ent["engines"] = list(attempt_engines)
                     a_ent["engine"] = engine_now  # engine of the attempt's latest turn
+                    if not a_ent.get("model") or engine_for_runtime(a_ent.get("model"), rt) != engine_now:
+                        a_ent["model"] = _attempt_base_model()
                     break
         stderr_offset = files.stderr.stat().st_size if files.stderr.exists() else 0
         stop, returncode, spawn_error = _run_attempt(
@@ -5708,7 +5723,8 @@ def _execute(
     }
     commit_fields.update(_engine_status_fields(_select_attempt_model()))
     if attempts_final:
-        commit_fields["attempts"] = attempts_final
+        commit_fields["attempts"] = normalize_attempts(
+            attempts_final, submitted_model=spec["model"], current_model=commit_fields.get("model"), rt=rt)
     if quota_resumes > 0:
         commit_fields["quota_resumes"] = quota_resumes
     if quota_seconds_total > 0:
@@ -5971,7 +5987,8 @@ def write_full_result(files: JobFiles, spec: dict[str, Any], status: dict[str, A
         "status": status.get("status"),
         "attempt": int(status.get("attempt") or 1),
         "title": spec.get("task_title") or status.get("title"),
-        "model": spec.get("model") or status.get("model"),
+        "model": status.get("model") or spec.get("model"),
+        "submitted_model": status.get("submitted_model") or spec.get("model"),
         "priority": normalize_priority_safe(spec.get("priority") or status.get("priority")),
         "session_key": spec.get("session_key"),
         "conversation_id": status.get("conversation_id"),
@@ -5988,7 +6005,9 @@ def write_full_result(files: JobFiles, spec: dict[str, Any], status: dict[str, A
     if status.get("continues"):
         payload["continues"] = int(status["continues"])
     if isinstance(status.get("attempts"), list) and status["attempts"]:
-        payload["attempts"] = [dict(a) for a in status["attempts"] if isinstance(a, dict)]
+        payload["attempts"] = normalize_attempts(
+            status["attempts"], submitted_model=spec.get("model"), current_model=status.get("model"),
+            rt=spec.get("runtime") if isinstance(spec.get("runtime"), dict) else None)
     if isinstance(spec.get("write_scope"), list):
         payload["write_scope"] = list(spec["write_scope"])
     bt = spec.get("brief_template") or status.get("brief_template")

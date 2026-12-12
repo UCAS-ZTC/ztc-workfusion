@@ -23,7 +23,7 @@ import ztc_workfusion
 from . import claude_origin
 from .agy_runner import build_prompt_document, normalize_fuse_mode, probe_agy_version
 from .codex_runner import codex_version_tuple, probe_codex_login, probe_codex_version
-from .engines import ENGINE_AGY, ENGINE_CODEX, MIN_CODEX_VERSION
+from .engines import ENGINE_AGY, ENGINE_CODEX, MIN_CODEX_VERSION, normalize_attempts, status_models
 from .brief_templates import expand_brief_template
 from .colab import (colab_cli_available, colab_status_summary, freeze_policy_on_submit,
                     job_cu_spent, job_has_active_runtimes, policy_to_runtime_dict,
@@ -72,6 +72,11 @@ from .workstreams import (DEFAULT_WORKSTREAMS_MAX_BYTES, DEFAULT_WORKSTREAMS_SIN
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _WIN_RESERVED_DEVICE_RE = re.compile(r"^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)", re.IGNORECASE)
+
+
+def _spec_rt(spec: Any) -> Optional[dict[str, Any]]:
+    rt = spec.get("runtime") if isinstance(spec, dict) else None
+    return rt if isinstance(rt, dict) else None
 
 
 def _path_is_within(path: Path, root: Path) -> bool:
@@ -1302,6 +1307,15 @@ class JobManager:
                 full["continues"] = int(st["continues"])
             if "attempts" not in full and isinstance(st.get("attempts"), list) and st["attempts"]:
                 full["attempts"] = [dict(a) for a in st["attempts"] if isinstance(a, dict)]
+            spec_t = read_json(files.spec, default=None)
+            m_now, m_sub = status_models(st, spec_t)
+            if m_now:
+                full["model"] = m_now
+            if m_sub:
+                full["submitted_model"] = m_sub
+            if isinstance(full.get("attempts"), list):
+                full["attempts"] = normalize_attempts(
+                    full["attempts"], submitted_model=m_sub, current_model=m_now, rt=_spec_rt(spec_t))
             ws_scope = self._write_scope_for(job_id, st)
             if ws_scope is not None:
                 full["write_scope"] = ws_scope
@@ -1360,17 +1374,20 @@ class JobManager:
         eff_parked = job_effectively_parked(files, st)
         disp_status = JobStatus.PARKED.value if eff_parked else st.get("status")
         cur_att = int(st.get("attempt") or 1)
+        prog_spec = read_json(files.spec, default=None)
+        prog_model, prog_sub = status_models(st, prog_spec)
         progress: dict[str, Any] = {
             "job_id": job_id,
             "status": disp_status,
             "attempt": cur_att,
             "continues": int(st["continues"]) if st.get("continues") else None,
             "title": st.get("title"),
-            "model": st.get("model"),
+            "model": prog_model,
+            "submitted_model": prog_sub if prog_sub and prog_sub != prog_model else None,
             "engine": st.get("engine") or ENGINE_AGY,
             "engine_model": st.get("engine_model") or None,
             "token_usage": st.get("token_usage") or None,
-            "current_model": st.get("current_model") if st.get("current_model") and st.get("current_model") != st.get("model") else None,
+            "current_model": st.get("current_model") if st.get("current_model") and st.get("current_model") != prog_model else None,
             "park_resume_model": st.get("park_resume_model"),
             "park_resume_models": st.get("park_resume_models") or None,
             "priority": normalize_priority_safe(st.get("priority")),
@@ -2300,6 +2317,7 @@ class JobManager:
                         attempts: list[dict[str, Any]] = [
                             dict(a) for a in (st.get("attempts") or []) if isinstance(a, dict)
                         ]
+                        prev_model = status_models(st, spec)[0]
                         if not attempts:
                             attempts.append({
                                 "attempt": 1,
@@ -2316,6 +2334,7 @@ class JobManager:
                                     and st["attempt_engines"] else [job_engine]
                                 ),
                                 "engine": job_engine,
+                                "model": prev_model,
                             })
                         else:
                             prev_ent = next((a for a in reversed(attempts) if a.get("attempt") == prev_attempt), None)
@@ -2323,6 +2342,8 @@ class JobManager:
                                 prev_ent["ended_at"] = None  # still open: the parked runner was stopped
                             if prev_ent is not None and not prev_ent.get("engine"):
                                 prev_ent["engine"] = job_engine
+                            if prev_ent is not None and not prev_ent.get("model"):
+                                prev_ent["model"] = prev_ent.get("actual_model") or prev_model
                             if prev_ent is not None and prev_ent.get("ended_at") is None:
                                 prev_ent["status"] = status_val
                                 prev_ent["ended_at"] = st.get("finished_at") or now_ep
@@ -2341,12 +2362,15 @@ class JobManager:
                             "continue_file": continue_file.name,
                             "message_sha": msg_sha,
                             "message_len": msg_len,
-                            "model": chosen_model,
+                            "model": chosen_model or spec.get("model"),
                             "engine": target_engine,
                             "executed": False,
                         }
                         if quota_handover:
                             new_att_entry["from_quota_park"] = True
+                        attempts = normalize_attempts(
+                            attempts, submitted_model=status_models(st, spec)[1], current_model=prev_model,
+                            rt=_spec_rt(spec))
                         attempts.append(new_att_entry)
 
                         # 4. Compute strictly increasing next_alert_id across attempts & write continue_state.json.
@@ -2484,7 +2508,9 @@ class JobManager:
                             "continues": new_continues,
                             "attempts": attempts,
                             "title": st.get("title") or spec.get("task_title"),
-                            "model": st.get("model") or spec.get("model"),
+                            # top-level `model` = model of the new attempt; submitted one kept apart
+                            "model": chosen_model or spec.get("model"),
+                            "submitted_model": status_models(st, spec)[1] or spec.get("model"),
                             "priority": normalize_priority_safe(st.get("priority") or spec.get("priority")),
                             "session_key": skey,
                             "read_only": bool(spec.get("read_only")),
@@ -2759,7 +2785,9 @@ class JobManager:
         return {
             "job_id": job_id, "status": st.get("status"), "attempt": cur_att,
             "continues": int(st.get("continues") or 0),
-            "attempts": st.get("attempts") if isinstance(st.get("attempts"), list) else [],
+            "attempts": normalize_attempts(
+                st.get("attempts"), submitted_model=status_models(st, spec)[1],
+                current_model=status_models(st, spec)[0], rt=_spec_rt(spec)),
             "title": st.get("title"),
             "fuse_review_mode": spec.get("fuse_review"), "read_only": spec.get("read_only"),
             "write_scope": spec.get("write_scope"),
@@ -2793,7 +2821,8 @@ class JobManager:
                 "status": JobStatus.PARKED.value if eff_parked else st.get("status"),
                 "attempt": cur_att,
                 "title": str(st.get("title") or "")[:70],
-                "model": st.get("model"), "engine": st.get("engine") or ENGINE_AGY,
+                "model": status_models(st, read_json(files.spec, default=None))[0],
+                "engine": st.get("engine") or ENGINE_AGY,
                 "priority": normalize_priority_safe(st.get("priority")),
                 "session_key": st.get("session_key"),
                 "minutes": round((end - start) / 60, 1) if start else None,

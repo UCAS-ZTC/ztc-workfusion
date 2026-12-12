@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
+from .engines import status_models
 from .fsutil import FileLock, atomic_write_json, read_json
 from .park import count_park_progress, format_utc_iso, summarize_wait_for
 from .verify import _tokens, extract_flag_details
@@ -566,6 +567,7 @@ def build_finished_item(
         "status": st.get("status") or (full.get("status") if isinstance(full, dict) else "?"),
         "attempt": att_num,
         "engine": st.get("engine") or (full.get("engine") if isinstance(full, dict) else None) or "agy",
+        "model": status_models(st)[0] or (full.get("model") if isinstance(full, dict) else None),
         "priority": prio,
         "outcome": outcome,
         "minutes": minutes,
@@ -610,6 +612,7 @@ def build_active_item(
         "status": st.get("status") or "?",
         "attempt": att_num,
         "engine": st.get("engine") or "agy",
+        "model": status_models(st)[0],
         "priority": prio,
         "minutes": minutes,
         "stall_minutes": _safe_float(st.get("stall_minutes")),

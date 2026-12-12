@@ -15,13 +15,15 @@ from typing import Any
 import pytest
 
 from ztc_workfusion import colab as colab_mod
+from ztc_workfusion import digest as digest_mod
 from ztc_workfusion.agy_runner import StreamTracker, classify_failure
 from ztc_workfusion.codex_runner import (CodexEventTranslator, build_codex_command, build_fuse_overrides,
                                          classify_codex_failure, compose_codex_input, extract_hard_rules,
                                          parse_codex_login_status, parse_codex_report, toml_str,
                                          unwrap_shell_command)
 from ztc_workfusion.config import WorkfusionConfig
-from ztc_workfusion.engines import engine_for_model, parse_codex_models, split_codex_model
+from ztc_workfusion.engines import (engine_for_model, normalize_attempts, parse_codex_models, split_codex_model,
+                                   status_models)
 from ztc_workfusion.fsutil import atomic_write_json, read_json
 from ztc_workfusion.job_manager import JobManager
 from ztc_workfusion.jobstore import JobFiles, read_status
@@ -553,6 +555,8 @@ async def test_handover_from_quota_park_keeps_job_and_colab(
     assert pay["job_id"] == jid and pay["engine_switch"] == {"from": "agy", "to": "codex", "from_quota_park": True}
     run_snap = await _wait_status(mgr, jid, lambda p: p.get("status") == "RUNNING" and p.get("engine") == "codex")
     assert run_snap["attempt"] == 2
+    # the running GPT attempt displays as GPT (top-level model = model of the current attempt)
+    assert run_snap["model"] == GPT_H and run_snap["submitted_model"] == "gemini-4-neon-xhigh"
     rec = colab_mod._load_registry_unlocked(cfg.colab_runtimes_file)["runtimes"]["wf-qh-1"]
     assert rec["state"] == "active" and rec.get("stop_reason") is None  # not reaped by the switch
     assert rec["last_activity_at"] > old + 3600  # idle clock restarted at the handover
@@ -563,6 +567,19 @@ async def test_handover_from_quota_park_keeps_job_and_colab(
     ho = (Path(sub["job_dir"]) / "handover_1.md").read_text(encoding="utf-8")
     assert "quota" in ho.lower() and "Gemini is out of quota" in ho and "wf-qh-1" in ho
     assert res["attempts"][0]["status"] == "QUOTA_EXCEEDED" and res["attempts"][1]["from_quota_park"] is True
+    # model display after the handover: poll / status.json / full_result / list / digest items
+    assert res["model"] == GPT_H and res["submitted_model"] == "gemini-4-neon-xhigh"
+    assert [(a["engine"], a["model"]) for a in res["attempts"]] == [("agy", "gemini-4-neon-xhigh"), ("codex", GPT_H)]
+    jf = JobFiles(Path(sub["job_dir"]))
+    st_done = read_status(jf)
+    assert st_done["model"] == GPT_H and st_done["submitted_model"] == "gemini-4-neon-xhigh"
+    assert [(a["engine"], a["model"]) for a in st_done["attempts"]] == [("agy", "gemini-4-neon-xhigh"), ("codex", GPT_H)]
+    full_disk = json.loads(jf.full_result.read_text(encoding="utf-8"))
+    assert full_disk["model"] == GPT_H and full_disk["submitted_model"] == "gemini-4-neon-xhigh"
+    assert all(a.get("engine") and a.get("model") for a in full_disk["attempts"])
+    row = next(r for r in mgr.list_jobs(limit=10)["jobs"] if r["job_id"] == jid)
+    assert row["model"] == GPT_H and row["engine"] == "codex"
+    assert digest_mod.build_finished_item(jid, st_done, full_disk, str(jf.full_result))["model"] == GPT_H
     assert not JobFiles(Path(sub["job_dir"])).park_state.exists()
 
     # ... and back to agy (quota restored): resumes the original agy conversation.
@@ -757,6 +774,25 @@ def test_translator_prefers_final_answer_phase(tmp_path: Path) -> None:
     res = [e for e in out if e.get("event") == "result"][0]["result"]
     assert res["structured_output"]["summary"] == "final"
     assert res["usage"]["cache_write_input"] == 3
+
+
+def test_status_models_and_attempt_normalization_for_legacy_status() -> None:
+    # status.json written before v1.6 by a handover (shape seen in a real run): top-level model kept the
+    # submitted Gemini id, attempts[0] had no engine/model.
+    legacy = {"model": "gemini-4-neon-high", "engine": "codex", "engine_model": "gpt-6.3-astra-high",
+              "attempts": [{"attempt": 1, "engines": ["agy"], "engine": None, "model": None},
+                           {"attempt": 2, "engine": "codex", "model": "gpt-6.3-astra-high"}]}
+    assert status_models(legacy, {"model": "gemini-4-neon-high"}) == ("gpt-6.3-astra-high", "gemini-4-neon-high")
+    atts = normalize_attempts(legacy["attempts"], submitted_model="gemini-4-neon-high",
+                              current_model="gpt-6.3-astra-high")
+    assert [(a["engine"], a["model"]) for a in atts] == [("agy", "gemini-4-neon-high"),
+                                                         ("codex", "gpt-6.3-astra-high")]
+    # no engine recorded at all: derived from the model (gemini-* -> agy)
+    assert normalize_attempts([{"attempt": 1}], submitted_model="gemini-4-neon-xhigh")[0]["engine"] == "agy"
+    # v1.6 status: the explicit fields win
+    new = {"model": "gpt-6.2-sol-high", "submitted_model": "gemini-4-neon-high", "engine_model": None}
+    assert status_models(new) == ("gpt-6.2-sol-high", "gemini-4-neon-high")
+    assert status_models({"model": "gemini-4-neon-high"}) == ("gemini-4-neon-high", "gemini-4-neon-high")
 
 
 def test_model_not_found_is_a_plain_failure() -> None:
