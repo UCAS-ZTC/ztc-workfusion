@@ -33,10 +33,14 @@ from . import claude_origin
 from .agy_runner import (StreamTracker, build_agy_command, build_clean_worker_env,
                          build_stall_resume_prompt, classify_failure, extract_report,
                          probe_agy_version)
+from .codex_runner import (CODEX_SCRUBBED_ENV_NAMES, CodexEventTranslator, build_codex_command,
+                           build_fuse_overrides, build_handover_document, codex_extra_env,
+                           compose_codex_input, extract_hard_rules, is_codex_thread_id,
+                           probe_codex_version)
 from .colab import (ColabWatchdog, config_from_runner_rt, fetch_colab_wake_snapshots,
                     job_colab_runtimes_summary, job_cu_spent, job_has_active_runtimes,
                     owned_sessions_for_job, probe_colab_session_conditions, reap_job_runtimes,
-                    remaining_budget_hours_for_job)
+                    remaining_budget_hours_for_job, touch_job_runtimes_activity)
 from .config import (AGY_DEFAULT_MCP_TIMEOUT_S, ALLOWED_MODELS, BACKSTOP_CPU_THRESHOLD_S,
                      BACKSTOP_CPU_WINDOW_S, BACKSTOP_MAX_NUDGES, COLAB_WORKER_STRIP_PREFIXES,
                      DEFAULT_AGY_MCP_CONFIG, DEFAULT_QUOTA_MAX_HOURS, DEFAULT_QUOTA_POLL_SEC,
@@ -46,6 +50,8 @@ from .config import (AGY_DEFAULT_MCP_TIMEOUT_S, ALLOWED_MODELS, BACKSTOP_CPU_THR
                      effective_reserved_slots, effective_unattended_seconds,
                      mcp_timeout_from_servers, normalize_priority_safe, read_mcp_servers)
 from .diagnostics import ProcessActivityTracker, collect_diagnostics
+from .engines import (DEFAULT_CODEX_MAX_CONCURRENT, ENGINE_AGY, ENGINE_CODEX, MAX_CODEX_CONCURRENT_CAP,
+                      engine_for_runtime)
 from .fsutil import FileLock, atomic_write_json, read_json
 from .jobstore import (FAILED_REPORT_OUTCOMES, SUCCEEDED_REPORT_OUTCOMES, SUPERVISOR_ACTIONS,
                        JobFiles, JobStore, append_supervisor_decision, has_active_park_state,
@@ -63,10 +69,11 @@ from .quota import (MAX_QUOTA_BACKOFF_S, MAX_QUOTA_CONTRADICTIONS, MAX_QUOTA_RES
                     QUOTA_CONTRADICTION_WINDOW_S, QUOTA_PROGRESS_RESET_S,
                     build_continue_pointer_prompt, build_conv_lost_recovery_document,
                     build_quota_resume_document, build_quota_resume_pointer_prompt,
-                    cached_probe_agy_usage, format_quota_summary, model_usage_group,
-                    parse_quota_reset_epoch, probe_agy_usage, quota_gate_remaining, redact_emails,
+                    cached_probe_agy_usage, codex_backoff_seconds, format_quota_summary,
+                    model_usage_group, parse_codex_reset_epoch, parse_quota_reset_epoch, probe_agy_usage,
+                    quota_gate_remaining, read_codex_quota_state, record_codex_quota_event, redact_emails,
                     try_claim_quota_resume_gate)
-from .session_store import SessionStore
+from .session_store import SessionStore, session_conversations, session_engine
 from .verify import load_evidence, script_launches, verify_report
 from .workstreams import update_workstream
 
@@ -88,15 +95,24 @@ _sample_job_processes = sample_job_processes
 _probe_park_host = probe_host_conditions
 _probe_park_colab = probe_colab_session_conditions
 _probe_agy_usage = probe_agy_usage
+_probe_codex_version = probe_codex_version
 _SAFE_PROMPT_FILENAME_RE = re.compile(
-    r"^(?:prompt\.md|continue_\d+\.md|quota_resume_\d+\.md|conv_lost_recovery\.md)$"
+    r"^(?:prompt\.md|continue_\d+\.md|quota_resume_\d+\.md|conv_lost_recovery\.md|handover_\d+\.md)$"
 )
+# A codex turn that fails with an auth error is retried once after this jittered delay (a ChatGPT token refresh
+# by another codex process on the shared login can briefly invalidate the token this process read).
+_CODEX_AUTH_RETRY_DELAY_S: tuple[float, float] = (30.0, 90.0)
+_CODEX_INPUT_FILE = "codex_input.md"
+_CODEX_EVENTS_FILE = "codex_events.ndjson"
+_MAX_ENGINE_SWITCH_LOG = 20
 _PARK_TICK_SLICE_S: float = 0.5
 _PARK_MAX_CONSEC_TICK_ERRORS: int = 20
 _PARK_MAX_ERROR_WINDOW_S: float = 300.0
 _CONV_LOST_RE = re.compile(
     r"conversation\s+(?:not\s+found|missing|expired|does\s+not\s+exist)|"
-    r"(?:unknown|invalid|no\s+such)\s+conversation",
+    r"(?:unknown|invalid|no\s+such)\s+conversation|"
+    r"thread[\s_]+not[\s_]+found|no\s+(?:saved\s+)?(?:session|thread|rollout)s?\s+(?:file\s+)?found|"
+    r"session\s+(?:id\s+)?not\s+found",
     re.IGNORECASE,
 )
 _MODEL_SWITCH_ERR_RE = re.compile(
@@ -136,6 +152,65 @@ def _cached_agy_version(agy_argv: list[str]) -> Optional[str]:
     with _VERSION_LOCK:
         _VERSION_CACHE[key] = result
     return result
+
+
+def _cached_codex_version(codex_argv: list[str]) -> Optional[str]:
+    """Read `<codex> --version` once per runner start (keyed by argv)."""
+    key = ("codex",) + tuple(codex_argv)
+    with _VERSION_LOCK:
+        if key in _VERSION_CACHE:
+            return _VERSION_CACHE[key]
+    ok, ver, _ = _probe_codex_version(list(codex_argv), 15.0)
+    with _VERSION_LOCK:
+        _VERSION_CACHE[key] = ver if ok else None
+    return _VERSION_CACHE[key]
+
+
+def _codex_auth_retry_range() -> tuple[float, float]:
+    """Jitter range of the single codex auth retry (env ZTC_WF_CODEX_AUTH_RETRY_S=<seconds> pins it, for tests)."""
+    raw = os.environ.get("ZTC_WF_CODEX_AUTH_RETRY_S")
+    if raw:
+        try:
+            v = max(0.0, min(600.0, float(raw)))
+            return v, v
+        except ValueError:
+            pass
+    return _CODEX_AUTH_RETRY_DELAY_S
+
+
+def _rt_engine_models(rt: dict[str, Any]) -> set[str]:
+    """Every model id a job may run: the Gemini whitelist plus the codex whitelist frozen in spec.json."""
+    out: set[str] = set()
+    raw_allowed = rt.get("allowed_models")
+    if isinstance(raw_allowed, list) and raw_allowed:
+        out |= {str(m).strip() for m in raw_allowed if isinstance(m, str) and m.strip()}
+    else:
+        out |= set(ALLOWED_MODELS)
+    raw_cdx = rt.get("codex_models")
+    if isinstance(raw_cdx, list):
+        out |= {str(m).strip() for m in raw_cdx if isinstance(m, str) and m.strip()}
+    return out
+
+
+def _codex_cap(rt: dict[str, Any]) -> int:
+    raw = rt.get("codex_max_concurrent")
+    try:
+        cap = int(raw) if raw is not None and not isinstance(raw, bool) else DEFAULT_CODEX_MAX_CONCURRENT
+    except (TypeError, ValueError):
+        cap = DEFAULT_CODEX_MAX_CONCURRENT
+    return max(1, min(cap, MAX_CODEX_CONCURRENT_CAP))
+
+
+def _touch_colab_quiet(spec: dict[str, Any], rt: dict[str, Any], files: JobFiles, reason: str) -> None:
+    """Restart the idle clock of the job's live Colab runtimes at a wake / engine handover (never raises)."""
+    if spec.get("colab") is not True:
+        return
+    try:
+        n = touch_job_runtimes_activity(config_from_runner_rt(rt), str(spec.get("job_id") or ""))
+        if n:
+            _append_runner_log(files, f"colab idle clock restarted for {n} runtime(s) ({reason})")
+    except Exception as exc:  # noqa: BLE001
+        _append_runner_log(files, f"colab activity touch skipped ({reason}): {exc}")
 
 
 def _append_runner_log(files: JobFiles, message: str) -> None:
@@ -475,7 +550,9 @@ def _valid_continue_state(data: Any, *, expected_attempt: int) -> bool:
         return False
     conv = data.get("conversation_id")
     if not isinstance(conv, str) or not conv.strip():
-        return False
+        # v1.6: a continue that switches engine may start a fresh session (the job never got a conversation).
+        if not (conv is None and isinstance(data.get("handover"), dict)):
+            return False
     cf = data.get("continue_file")
     if not isinstance(cf, str) or not re.fullmatch(r"continue_\d+\.md", cf.strip()):
         return False
@@ -691,8 +768,10 @@ def _acquire_slot_lock(
     wait_label: Optional[str] = None,
     sup_state: Optional[dict[str, Any]] = None,
     park_state: Optional[dict[str, Any]] = None,
+    engine: str = ENGINE_AGY,
 ) -> tuple[Optional[FileLock], bool, bool, Optional[str]]:
-    """Acquire any free `slot_<i>.lock` in 0.5 s slices, keeping heartbeats fresh.
+    """Acquire any free `slot_<i>.lock` (agy pool) or `codex_slot_<i>.lock` (codex pool, `engine='codex'`)
+    in 0.5 s slices, keeping heartbeats fresh. The two pools are independent.
 
     When `park_state` and `sup_state` are supplied (slot re-acquisition after park wake), also processes
     `cancel` / `set_stall` and drains stale `wait` / `nudge` / `unpark` decisions.
@@ -707,9 +786,14 @@ def _acquire_slot_lock(
     # keep defaulting an omitted key to 0 so legacy specs (even priority='high') cannot use slot_4.
     reserved = effective_reserved_slots(rt.get("reserved_slots", 0))
     priority = normalize_priority_safe(spec.get("priority"))
-    slot_indices = allowed_slot_indices(cap, reserved, priority)
-    slots = [FileLock(locks_dir / f"slot_{i}.lock") for i in slot_indices]
-    msg = wait_label or _slot_wait_message(cap, reserved, priority)
+    if engine == ENGINE_CODEX:
+        c_cap = _codex_cap(rt)
+        slots = [FileLock(locks_dir / f"codex_slot_{i}.lock") for i in range(c_cap)]
+        msg = wait_label or f"a free codex slot (max {c_cap} concurrent codex jobs)"
+    else:
+        slot_indices = allowed_slot_indices(cap, reserved, priority)
+        slots = [FileLock(locks_dir / f"slot_{i}.lock") for i in slot_indices]
+        msg = wait_label or _slot_wait_message(cap, reserved, priority)
     last_title_refresh = time.monotonic()
     last_hb = 0.0
     announced_wait = False
@@ -757,16 +841,16 @@ def _acquire_slot_lock(
         time.sleep(0.5)
 
 
-def _wait_for_locks(spec: dict[str, Any], files: JobFiles, sw: StatusWriter
+def _wait_for_locks(spec: dict[str, Any], files: JobFiles, sw: StatusWriter, *, engine: str = ENGINE_AGY
                     ) -> tuple[Optional[FileLock], Optional[FileLock], bool, bool]:
-    """Wait for our turn in the session (FIFO), then the session lock, then a concurrency slot.
+    """Wait for our turn in the session (FIFO), then the session lock, then a concurrency slot of `engine`'s pool.
 
     Returns `(session_lock, slot_lock, cancelled, externally_terminated)`.
     """
     session_lock, cancelled, ext_term = _acquire_session_lock(spec, files, sw)
     if cancelled or ext_term:
         return None, None, cancelled, ext_term
-    slot_lock, s_cancelled, s_ext_term, _ = _acquire_slot_lock(spec, files, sw)
+    slot_lock, s_cancelled, s_ext_term, _ = _acquire_slot_lock(spec, files, sw, engine=engine)
     if s_cancelled or s_ext_term:
         if session_lock is not None:
             session_lock.release()
@@ -814,15 +898,21 @@ def _spawn_agy(
     *,
     extra_env: Optional[dict[str, str]] = None,
     strip_prefixes: tuple[str, ...] = (),
+    drop_names: Iterable[str] = (),
+    stdin_fh: Any = None,
 ) -> subprocess.Popen:
+    """Start the engine CLI (agy, or codex with `stdin_fh` = the turn input file) with the scrubbed worker env."""
     env = build_clean_worker_env()
     if strip_prefixes:
         ups = tuple(p.upper() for p in strip_prefixes)
         env = {k: v for k, v in env.items() if not k.upper().startswith(ups)}
+    drop_up = {str(n).upper() for n in drop_names}
+    if drop_up:
+        env = {k: v for k, v in env.items() if k.upper() not in drop_up}
     if extra_env:
         env.update(extra_env)
     kwargs: dict[str, Any] = {
-        "stdin": subprocess.DEVNULL,
+        "stdin": stdin_fh if stdin_fh is not None else subprocess.DEVNULL,
         "stdout": subprocess.PIPE,
         "stderr": stderr_fh,
         "cwd": cwd,
@@ -905,11 +995,127 @@ def _commit_cancelled_park_without_run(
                 expected_conversation_id=pstate.get("expected_conv") or pstate.get("conversation_id"),
                 increment_turn=False,
                 expected_last_job_id=spec["job_id"],
+                engine=str(pstate.get("engine") or ENGINE_AGY),
+                conversations=_clean_conversations(pstate.get("conversations")),
             )
         except (OSError, TimeoutError) as exc:
             _append_runner_log(files, f"could not update sessions.json on parked cancel: {exc}")
     if committed:
         _refresh_workstream_quiet(spec, rt, files)
+
+
+def _clean_conversations(raw: Any) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            if isinstance(k, str) and isinstance(v, str) and v.strip():
+                out[k] = v.strip()
+    return out
+
+
+def _extract_coordinator_message(text: str) -> str:
+    """The coordinator's own text from a continue document (between its two fixed headings)."""
+    m = re.search(r"^## Coordinator instructions\s*\n(.*?)(?=^## Report reminder|\Z)", text or "", flags=re.S | re.M)
+    return (m.group(1) if m else (text or "")).strip()
+
+
+def _read_text_quiet(path: Path, limit: int = 200_000) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")[:limit]
+    except OSError:
+        return ""
+
+
+def _collect_handover_facts(
+    *,
+    files: JobFiles,
+    spec: dict[str, Any],
+    rt: dict[str, Any],
+    tracker: StreamTracker,
+    attempts: list[dict[str, Any]],
+    park_info: Optional[dict[str, Any]],
+    catch_up_job: Optional[str],
+    undelivered_file: Optional[str],
+) -> dict[str, Any]:
+    """Bounded facts for an engine handover, taken from the job's own records (stream, status, results)."""
+    facts: dict[str, Any] = {}
+    fuse_name = str(rt.get("fuse_mcp_name") or "ztc-fuse")
+    try:
+        ev = load_evidence(files.stream, fuse_name=fuse_name)
+        facts["commands"] = [{"cmd": s.get("arg"), "exit": s.get("exit")} for s in ev.steps if s.get("tool") == "run_command"][-15:]
+        facts["writes"] = list(dict.fromkeys(str(w) for w in ev.writes))[-25:]
+    except Exception:  # noqa: BLE001
+        pass
+    facts["launches"] = list(tracker.launches[-15:])
+    if tracker.last_text:
+        facts["last_text"] = redact_emails(tracker.last_text)[-1200:]
+    prev: list[dict[str, Any]] = []
+    for a in attempts[-4:]:
+        if not isinstance(a, dict):
+            continue
+        ent = {k: a.get(k) for k in ("attempt", "status", "outcome", "error") if a.get(k) is not None}
+        eng = a.get("engines") or a.get("engine")
+        ent["engine"] = ",".join(eng) if isinstance(eng, list) else eng
+        att_n = a.get("attempt")
+        full = read_json(files.attempts_dir / str(att_n) / "full_result.json", default=None) if att_n else None
+        rep = full.get("report") if isinstance(full, dict) and isinstance(full.get("report"), dict) else None
+        if rep:
+            ent["summary"] = rep.get("summary")
+            ent["open_issues"] = [x for x in (rep.get("open_issues") or []) if isinstance(x, str)][:6]
+            ent["needs_decision"] = [x for x in (rep.get("needs_decision") or []) if isinstance(x, str)][:6]
+            sj = rep.get("server_jobs")
+            if isinstance(sj, list) and sj:
+                facts.setdefault("server_jobs", []).extend(sj[:10])
+        prev.append(ent)
+    if prev:
+        facts["previous"] = prev
+    if isinstance(park_info, dict) and park_info:
+        facts["park"] = {k: v for k, v in park_info.items() if v not in (None, "", [], {})}
+    if catch_up_job:
+        jdir = _jobs_index_dir_from_rt(rt)
+        idx = read_json(jdir / f"{catch_up_job}.json", default=None) if jdir else None
+        other_dir = Path(str(idx.get("job_dir"))) if isinstance(idx, dict) and idx.get("job_dir") else None
+        if other_dir is None:
+            cand = Path(spec["workspace_dir"]) / ".workfusion" / "jobs" / str(catch_up_job)
+            other_dir = cand if cand.is_dir() else None
+        if other_dir is not None:
+            ofull = read_json(other_dir / "full_result.json", default=None)
+            orep = ofull.get("report") if isinstance(ofull, dict) and isinstance(ofull.get("report"), dict) else {}
+            facts["previous"] = (facts.get("previous") or []) + [{
+                "attempt": f"job {catch_up_job}",
+                "engine": (ofull or {}).get("engine") or "agy",
+                "status": (ofull or {}).get("status"),
+                "outcome": orep.get("outcome"),
+                "summary": orep.get("summary"),
+                "open_issues": [x for x in (orep.get("open_issues") or []) if isinstance(x, str)][:6],
+            }]
+            if isinstance(orep.get("server_jobs"), list):
+                facts.setdefault("server_jobs", []).extend(orep["server_jobs"][:10])
+            facts["catch_up_result_file"] = str(other_dir / "full_result.json")
+    if spec.get("colab") is True:
+        try:
+            sd = Path(rt["state_dir"]) if rt.get("state_dir") else Path(rt["sessions_file"]).parent
+            facts["colab_runtimes"] = [
+                {k: r.get(k) for k in ("session", "accelerator", "state", "created_at")}
+                for r in job_colab_runtimes_summary(sd, str(spec["job_id"])) if r.get("state") in ("active", "creating")
+            ]
+        except Exception:  # noqa: BLE001
+            pass
+    if undelivered_file:
+        txt = _read_text_quiet(files.dir / undelivered_file, 12000)
+        if txt.strip():
+            facts["undelivered"] = {"file": undelivered_file, "text": txt}
+    return facts
+
+
+def _first_turn_engine(spec: dict[str, Any], rt: dict[str, Any], continue_state: Optional[dict[str, Any]]) -> str:
+    """Engine of the first turn of this runner (decides which slot pool to wait on)."""
+    model = spec.get("model")
+    if isinstance(continue_state, dict):
+        cm = continue_state.get("model")
+        if isinstance(cm, str) and cm.strip() in _rt_engine_models(rt):
+            model = cm.strip()
+    return engine_for_runtime(model, rt)
 
 
 def run_job(job_dir: Path, *, expected_attempt: Optional[int] = None) -> None:
@@ -1012,7 +1218,8 @@ def run_job(job_dir: Path, *, expected_attempt: Optional[int] = None) -> None:
             _execute(spec, files, sw, rt, locks, recovered_park_state=pstate)
             return
 
-        session_lock, slot_lock, cancelled, ext_term = _wait_for_locks(spec, files, sw)
+        first_engine = _first_turn_engine(spec, rt, continue_state)
+        session_lock, slot_lock, cancelled, ext_term = _wait_for_locks(spec, files, sw, engine=first_engine)
         locks.session = session_lock
         locks.slot = slot_lock
         if ext_term:
@@ -1310,9 +1517,17 @@ def _run_attempt(
     active_model: Optional[str] = None,
     job_attempt: int = 1,
     write_attempt_marker: bool = False,
+    engine: str = ENGINE_AGY,
+    translator: Optional[CodexEventTranslator] = None,
+    stdin_path: Optional[Path] = None,
+    usage_sink: Optional[dict[str, Any]] = None,
+    extra_status: Optional[dict[str, Any]] = None,
 ) -> tuple[dict[str, Any], Optional[int], Optional[str]]:
-    """Run one agy process invocation inside its own Windows Job object with stall alerting,
-    supervisor decision polling, and optional unattended backstop.
+    """Run one engine process invocation (agy, or codex with `translator`) inside its own Windows Job object
+    with stall alerting, supervisor decision polling, and optional unattended backstop.
+
+    For codex the raw JSONL goes to `codex_events.ndjson` and the translated agy-shaped events to stream.ndjson,
+    so tracking, verification and diagnostics are engine-independent.
 
     Returns (stop_dict, returncode, spawn_error_or_none).
     """
@@ -1329,8 +1544,10 @@ def _run_attempt(
     eof_seen = False
 
     tracker.begin_attempt()
-    # Per-attempt tailer, process tracker, and MCP config snapshot.
+    # Per-attempt tailer, process tracker, and MCP config snapshot. codex writes no agy_cli.log: its stall
+    # diagnostics tail the job's stderr file (codex prints its own warnings/errors there in --json mode).
     tailer = AgyLogTailer(files.agy_log)
+    diag_log_path = files.stderr if engine == ENGINE_CODEX else files.agy_log
     use_job_acct = _sample_job_processes is sample_job_processes
     proc_tracker = ProcessActivityTracker(
         sampler=lambda j: _sample_job_processes(j),
@@ -1370,19 +1587,33 @@ def _run_attempt(
                 except Exception as exc:  # noqa: BLE001
                     _append_runner_log(files, f"colab exec relay start failed: {exc}")
                     colab_relay = None
+            drop_names: tuple[str, ...] = ()
+            if engine == ENGINE_CODEX:
+                worker_extra_env = dict(worker_extra_env or {})
+                worker_extra_env.update(codex_extra_env(cmd))
+                drop_names = tuple(CODEX_SCRUBBED_ENV_NAMES)
+            eng_label = "codex" if engine == ENGINE_CODEX else "agy"
             try:
-                proc = _spawn_agy(
-                    cmd, str(workspace), stderr_fh,
-                    extra_env=worker_extra_env, strip_prefixes=worker_strip,
-                )
+                if stdin_path is not None:
+                    with open(stdin_path, "rb") as in_fh:
+                        proc = _spawn_agy(
+                            cmd, str(workspace), stderr_fh,
+                            extra_env=worker_extra_env, strip_prefixes=worker_strip,
+                            drop_names=drop_names, stdin_fh=in_fh,
+                        )
+                else:
+                    proc = _spawn_agy(
+                        cmd, str(workspace), stderr_fh,
+                        extra_env=worker_extra_env, strip_prefixes=worker_strip, drop_names=drop_names,
+                    )
             except OSError as exc:
-                return stop, None, f"Could not start agy ({cmd[0]}): {exc}"
+                return stop, None, f"Could not start {eng_label} ({cmd[0]}): {exc}"
             in_job = job.assign(proc.pid)
             if os.name == "nt" and not resume_process(proc):
                 job.terminate()
                 kill_process_tree(proc.pid)
                 proc.wait()
-                return stop, None, "Could not resume the suspended agy process."
+                return stop, None, f"Could not resume the suspended {eng_label} process."
 
             start_mono = time.monotonic()
             start_epoch = _now()
@@ -1413,6 +1644,7 @@ def _run_attempt(
                 "last_progress_at": start_epoch,
                 "resumes": attempt_index,
                 "agy_version": agy_version,
+                "engine": engine,
                 "stall_minutes": sup_state["stall_minutes"],
                 "next_alert_id": int(sup_state.get("next_alert_id") or 1),
             }
@@ -1434,6 +1666,8 @@ def _run_attempt(
                 start_fields["supervisor_log"] = list(sup_state["supervisor_log"])
             if sw.data.get("started_at") is None:
                 start_fields["started_at"] = start_epoch
+            if extra_status:
+                start_fields.update(extra_status)
             sw.update(force=True, **start_fields)
             _refresh_workstream_quiet(spec, spec.get("runtime") or {}, files)
 
@@ -1908,7 +2142,7 @@ def _run_attempt(
                                     proc_tracker=proc_tracker,
                                     now_mono=diag_now,
                                     agy_pid=running.pid,
-                                    agy_log_path=files.agy_log,
+                                    agy_log_path=diag_log_path,
                                     tool_meta=snap_tool_meta,
                                 )
                                 last_proc_sample = diag_now
@@ -1956,7 +2190,7 @@ def _run_attempt(
                                     proc_tracker=proc_tracker,
                                     now_mono=diag_now,
                                     agy_pid=running.pid,
-                                    agy_log_path=files.agy_log,
+                                    agy_log_path=diag_log_path,
                                     tool_meta=snap_tool_meta,
                                 )
                                 last_proc_sample = diag_now
@@ -2203,6 +2437,90 @@ def _run_attempt(
                         need_leading_nl = chk_fh.read(1) != b"\n"
             except OSError:
                 need_leading_nl = False
+            def _feed_one_event(ev: dict[str, Any], now_mono: float, now_epoch: float) -> bool:
+                """Feed one normalized event to the tracker and publish progress; True when the breaker tripped."""
+                breaker = tracker.feed(ev)
+                active_mcp_now = tracker.active_mcp
+                new_timeouts: dict[Any, tuple[str, float]] = {}
+                for akey, srv in active_mcp_now.items():
+                    prev_srv = known_mcp_keys.get(akey)
+                    if prev_srv is None or (prev_srv == "__default__" and srv != "__default__"):
+                        srv_timeout = (
+                            mcp_timeout_from_servers(mcp_servers, srv) if srv != "__default__" else None
+                        )
+                        allowance = float(
+                            srv_timeout if srv_timeout is not None else AGY_DEFAULT_MCP_TIMEOUT_S
+                        ) + MCP_STALL_GRACE_S
+                        new_timeouts[akey] = (srv, allowance)
+                        known_mcp_keys[akey] = srv
+                for akey in list(known_mcp_keys):
+                    if akey not in active_mcp_now:
+                        del known_mcp_keys[akey]
+                has_tt = bool(tracker.active_tool or tracker.trace)
+                tool_meta_now = tracker.active_tool_details(now_mono=now_mono)
+                with state_lock:
+                    for akey in list(mcp_starts):
+                        if akey not in active_mcp_now:
+                            del mcp_starts[akey]
+                    for akey, (srv, allowance) in new_timeouts.items():
+                        old = mcp_starts.get(akey)
+                        call_start = old[1] if old is not None else now_mono
+                        mcp_starts[akey] = (srv, call_start, call_start + allowance)
+                    prog["has_tool_or_trace"] = has_tt
+                    prog["activity"] = tracker.last_activity(saw_log_progress=prog["saw_log"])
+                    prog["active_tool_meta"] = tool_meta_now
+                sw.update(conversation_id=tracker.conversation_id, tool_calls=tracker.tool_calls,
+                          tool_errors=tracker.tool_errors, active_tool=tracker.active_tool,
+                          recent_trace=list(tracker.trace), launch_commands=tracker.launches[-10:],
+                          tokens=tracker.tokens, last_progress_at=now_epoch)
+                if breaker:
+                    request_stop("config" if tracker.config_problem else "breaker", breaker)
+                return bool(breaker)
+
+            raw_fh: Any = None
+            if translator is not None:
+                try:
+                    raw_fh = open(files.dir / _CODEX_EVENTS_FILE, "a", encoding="utf-8", newline="\n")
+                except OSError:
+                    raw_fh = None
+
+            def _translate(line_s: str) -> list[dict[str, Any]]:
+                """codex: raw line -> agy-shaped events (also appended to stream.ndjson); agy: the line itself."""
+                if translator is None:
+                    stream_fh.write(line_s + "\n")
+                    stream_fh.flush()
+                    try:
+                        one = json.loads(line_s)
+                    except json.JSONDecodeError:
+                        return []
+                    return [one] if isinstance(one, dict) else []
+                if raw_fh is not None:
+                    try:
+                        raw_fh.write(line_s + "\n")
+                        raw_fh.flush()
+                    except OSError:
+                        pass
+                try:
+                    raw_ev = json.loads(line_s)
+                except json.JSONDecodeError:
+                    return []
+                if not isinstance(raw_ev, dict):
+                    return []
+                evs = translator.feed(raw_ev)
+                for t_ev in evs:
+                    stream_fh.write(json.dumps(t_ev, ensure_ascii=False) + "\n")
+                stream_fh.flush()
+                return evs
+
+            def _absorb_usage(t_ev: dict[str, Any]) -> None:
+                if usage_sink is None or t_ev.get("event") != "wf_usage":
+                    return
+                turn_u = t_ev.get("turn") if isinstance(t_ev.get("turn"), dict) else {}
+                for uk in ("input", "cached_input", "output", "reasoning_output"):
+                    usage_sink[uk] = int(usage_sink.get(uk) or 0) + int(turn_u.get(uk) or 0)
+                usage_sink["turns"] = int(usage_sink.get("turns") or 0) + 1
+                usage_sink["last_turn"] = dict(turn_u)
+
             with open(files.stream, "a", encoding="utf-8", newline="\n") as stream_fh:
                 if need_leading_nl:
                     stream_fh.write("\n")
@@ -2236,8 +2554,7 @@ def _run_attempt(
                     line = raw.decode("utf-8", errors="replace").strip()
                     if not line:
                         continue
-                    stream_fh.write(line + "\n")
-                    stream_fh.flush()
+                    line_events = _translate(line)
                     now_mono = time.monotonic()
                     now_epoch = _now()
                     cleared_aid: Optional[Any] = None
@@ -2269,57 +2586,33 @@ def _run_attempt(
                         # Stopping: keep raw stream, stop counting tools (preserves breaker threshold);
                         # still salvage a late `result` event after a nudge/stall/cancel stop.
                         if cur_stop in ("nudge", "stall", "cancel") and tracker.result is None:
-                            try:
-                                late_ev = json.loads(line)
-                            except json.JSONDecodeError:
-                                late_ev = None
-                            if isinstance(late_ev, dict) and late_ev.get("event") == "result":
-                                tracker.feed(late_ev)
+                            for late_ev in line_events:
+                                if isinstance(late_ev, dict) and late_ev.get("event") == "result":
+                                    tracker.feed(late_ev)
                         continue
+                    if not line_events:
+                        sw.update(last_progress_at=now_epoch)
+                        continue
+                    for ev in line_events:
+                        _absorb_usage(ev)
+                        if _feed_one_event(ev, now_mono, now_epoch):
+                            break
+                if translator is not None:
+                    # codex ended without turn.completed / turn.failed: synthetic ERROR result (never SUCCESS).
+                    for fin_ev in translator.finish():
+                        stream_fh.write(json.dumps(fin_ev, ensure_ascii=False) + "\n")
+                        stream_fh.flush()
+                        tracker.feed(fin_ev)
+                if usage_sink is not None and usage_sink.get("turns"):
                     try:
-                        ev = json.loads(line)
-                    except json.JSONDecodeError:
-                        sw.update(last_progress_at=now_epoch)
-                        continue
-                    if not isinstance(ev, dict):
-                        sw.update(last_progress_at=now_epoch)
-                        continue
-                    breaker = tracker.feed(ev)
-                    active_mcp_now = tracker.active_mcp
-                    new_timeouts: dict[Any, tuple[str, float]] = {}
-                    for akey, srv in active_mcp_now.items():
-                        prev_srv = known_mcp_keys.get(akey)
-                        if prev_srv is None or (prev_srv == "__default__" and srv != "__default__"):
-                            srv_timeout = (
-                                mcp_timeout_from_servers(mcp_servers, srv) if srv != "__default__" else None
-                            )
-                            allowance = float(
-                                srv_timeout if srv_timeout is not None else AGY_DEFAULT_MCP_TIMEOUT_S
-                            ) + MCP_STALL_GRACE_S
-                            new_timeouts[akey] = (srv, allowance)
-                            known_mcp_keys[akey] = srv
-                    for akey in list(known_mcp_keys):
-                        if akey not in active_mcp_now:
-                            del known_mcp_keys[akey]
-                    has_tt = bool(tracker.active_tool or tracker.trace)
-                    tool_meta_now = tracker.active_tool_details(now_mono=now_mono)
-                    with state_lock:
-                        for akey in list(mcp_starts):
-                            if akey not in active_mcp_now:
-                                del mcp_starts[akey]
-                        for akey, (srv, allowance) in new_timeouts.items():
-                            old = mcp_starts.get(akey)
-                            call_start = old[1] if old is not None else now_mono
-                            mcp_starts[akey] = (srv, call_start, call_start + allowance)
-                        prog["has_tool_or_trace"] = has_tt
-                        prog["activity"] = tracker.last_activity(saw_log_progress=prog["saw_log"])
-                        prog["active_tool_meta"] = tool_meta_now
-                    sw.update(conversation_id=tracker.conversation_id, tool_calls=tracker.tool_calls,
-                              tool_errors=tracker.tool_errors, active_tool=tracker.active_tool,
-                              recent_trace=list(tracker.trace), launch_commands=tracker.launches[-10:],
-                              tokens=tracker.tokens, last_progress_at=now_epoch)
-                    if breaker:
-                        request_stop("config" if tracker.config_problem else "breaker", breaker)
+                        sw.update(force=True, token_usage=dict(usage_sink))
+                    except OSError:
+                        pass
+            if raw_fh is not None:
+                try:
+                    raw_fh.close()
+                except OSError:
+                    pass
             if proc.poll() is None:
                 proc.wait()
             with state_lock:
@@ -2451,7 +2744,10 @@ def _valid_park_state_snapshot(
                 return False
         if float(data["poll_seconds"]) <= 0 or float(data["quota_max_hours"]) <= 0 or float(data["quota_max_hours"]) > MAX_QUOTA_MAX_HOURS:
             return False
-        if float(data["quota_deadline"]) > float(data["quota_started_at"]) + float(data["quota_max_hours"]) * 3600.0 + 120.0:
+        cap_h = float(data["quota_max_hours"])
+        if str(data.get("quota_group") or "") == "codex":
+            cap_h = float(MAX_QUOTA_MAX_HOURS)  # deadline extended to a reset time parsed from the codex error
+        if float(data["quota_deadline"]) > float(data["quota_started_at"]) + cap_h * 3600.0 + 120.0:
             return False
         orig_pf = data.get("orig_prompt_file")
         if orig_pf is not None:
@@ -2946,6 +3242,12 @@ def _poll_while_quota_parked(
         else None
     )
     group = str(pstate.get("quota_group") or "gemini")
+    # codex has no usage command: wake at the parsed (or shared) reset time, else when the backoff elapses.
+    is_codex = group == "codex"
+    if is_codex and not (isinstance(pstate.get("quota"), dict) and pstate["quota"]):
+        pstate["quota"] = {"group": "codex"}
+    last_shared_read = 0.0
+    shared_reset: Optional[float] = None
     agy_argv = list(rt["agy_argv"])
     state_dir = Path(rt["state_dir"]) if rt.get("state_dir") else Path(rt["sessions_file"]).parent
     locks_dir = Path(rt["locks_dir"])
@@ -2965,7 +3267,11 @@ def _poll_while_quota_parked(
         except OSError as exc:
             _append_runner_log(files, f"quota park_state.json write error (will retry): {exc}")
         parked_view = _build_status_parked(pstate)
-        q_desc = format_quota_summary(pstate.get("quota"), reset_at=reset_at)
+        q_desc = format_quota_summary(
+            pstate.get("quota"),
+            reset_at=(max(x for x in (reset_at, shared_reset) if x is not None)
+                      if (reset_at is not None or shared_reset is not None) else backoff_until),
+        )
         fields: dict[str, Any] = {
             "status": JobStatus.PARKED.value,
             "active_tool": None,
@@ -3036,6 +3342,9 @@ def _poll_while_quota_parked(
             "available": bool(res.get("available")),
             "probed_at": res.get("probed_at"),
         }
+        for dis_k in ("five_hour_disabled", "weekly_disabled"):
+            if res.get(dis_k) is True:
+                sanitized[dis_k] = True
         if res.get("error"):
             sanitized["error"] = redact_emails(res.get("error"))[:200]
         pstate["quota"] = sanitized
@@ -3059,7 +3368,7 @@ def _poll_while_quota_parked(
     # then wait one poll interval (or until parsed reset_at) before waking so stale usage caches
     # cannot cause an immediate 429 tight loop. On crash recovery (`just_entered=False`), probe and
     # wake immediately if quota is already available.
-    if just_entered:
+    if just_entered and not is_codex:
         try:
             _run_one_quota_probe(force=False)
         except Exception as exc:  # noqa: BLE001
@@ -3082,6 +3391,49 @@ def _poll_while_quota_parked(
                 stamp_cleared = True
 
             in_backoff = backoff_until is not None and now_ep < backoff_until
+
+            if is_codex:
+                if now_m - last_shared_read >= 30.0 or last_shared_read == 0.0:
+                    last_shared_read = now_m
+                    sh = read_codex_quota_state(state_dir).get("reset_at")
+                    shared_reset = float(sh) if isinstance(sh, (int, float)) and not isinstance(sh, bool) and sh > now_ep else None
+                    if not stamp_cleared:
+                        _clear_recover_stamp(files)
+                        stamp_cleared = True
+                eff_reset = max(x for x in (reset_at, shared_reset) if x is not None) if (
+                    reset_at is not None or shared_reset is not None) else None
+                c_wake: Optional[str] = None
+                if eff_reset is not None:
+                    if now_ep >= eff_reset:
+                        c_wake = "reset_time"
+                elif backoff_until is None or now_ep >= backoff_until:
+                    c_wake = "backoff_elapsed"
+                if c_wake is not None:
+                    pstate["wake_reason"] = c_wake
+                    pstate["last_check"] = _now()
+                    _persist_quota(force_status=True)
+                    _append_runner_log(files, f"codex quota-wait waking ({c_wake})")
+                    return "wake", c_wake
+                if now_ep >= deadline_ep:
+                    waited_h = round(max(0.0, now_ep - float(pstate["quota_started_at"])) / 3600.0, 2)
+                    msg = (f"codex/ChatGPT usage limit still in force after waiting {waited_h}h "
+                           f"(reset {eff_reset or 'unknown'}).")
+                    _append_runner_log(files, f"quota-wait expired: {msg}")
+                    return "quota_timeout", msg
+                if now_m - last_hb >= 10.0:
+                    last_hb = now_m
+                    if not _safe_sw_update(sw, force=True) and sw.externally_terminated:
+                        return "external", None
+                if now_m - last_title >= _TITLE_REFRESH_S:
+                    last_title = now_m
+                    sup_state["last_title_refresh_mono"] = now_m
+                    updated_cs = _refresh_claude_session_title(sw, spec, jobs_index_dir)
+                    if updated_cs is not None:
+                        _safe_sw_update(sw, force=True, claude_session=updated_cs)
+                consec_errors = 0
+                first_error_mono = None
+                time.sleep(_PARK_TICK_SLICE_S)
+                continue
 
             if reset_at is not None and now_ep >= reset_at and not in_backoff:
                 pstate["wake_reason"] = "reset_time"
@@ -3226,12 +3578,10 @@ def _execute(
     raw_policy = spec.get("park_policy")
     park_policy = str(raw_policy).strip().lower() if isinstance(raw_policy, str) and raw_policy.strip() else "off"
 
-    raw_allowed = rt.get("allowed_models")
-    allowed_model_set = (
-        {str(m).strip() for m in raw_allowed if isinstance(m, str) and m.strip()}
-        if isinstance(raw_allowed, list) and raw_allowed
-        else set(ALLOWED_MODELS)
-    )
+    allowed_model_set = _rt_engine_models(rt)
+    spec_engine = engine_for_runtime(spec["model"], rt)
+    codex_argv = [str(x) for x in (rt.get("codex_argv") or []) if isinstance(x, str)]
+    codex_version: Optional[str] = None
     raw_prm = spec.get("park_resume_model")
     configured_park_resume_model: Optional[str] = None
     if isinstance(raw_prm, str) and raw_prm.strip():
@@ -3283,6 +3633,32 @@ def _execute(
     quota_terminal_error: Optional[str] = None
     prompt_override: Optional[str] = None
     pending_nudge_prompt: Optional[str] = None
+
+    # Engine state (v1.6): `engine_now` = engine of the conversation in `tracker.conversation_id`;
+    # `conversations` = {engine: conversation id} of this job (an engine switch keeps the other engine's id).
+    engine_now: str = spec_engine
+    conversations: dict[str, str] = {}
+    raw_esw = sw_init.get("engine_switches")
+    engine_switches: list[dict[str, Any]] = (
+        [dict(x) for x in raw_esw if isinstance(x, dict)][-_MAX_ENGINE_SWITCH_LOG:] if isinstance(raw_esw, list) else []
+    )
+    handover_count = int(sw_init.get("handovers") or 0)
+    pending_handover: Optional[dict[str, Any]] = None
+    switch_restore: Optional[dict[str, Any]] = None
+    raw_tu = sw_init.get("token_usage")
+    token_usage: dict[str, Any] = dict(raw_tu) if isinstance(raw_tu, dict) else {}
+    # Per-thread cumulative-usage baselines (only used if codex reports cumulative usage; see CODEX_USAGE_PER_TURN).
+    codex_usage_baselines: dict[str, dict[str, int]] = {}
+    codex_backoff_level = 0
+    codex_repair_done = False
+    codex_auth_retried = False
+    raw_ae = sw_init.get("attempt_engines")
+    attempt_engines: list[str] = (
+        [str(x) for x in raw_ae if isinstance(x, str)]
+        if isinstance(raw_ae, list) and int(sw_init.get("attempt_engines_of") or 0) == job_attempt else []
+    )
+    forced_quota: Optional[tuple[JobStatus, str]] = None
+    forced_reset_at: Optional[float] = None
 
     if recovered_park_state is not None:
         pending_park = dict(recovered_park_state)
@@ -3339,11 +3715,37 @@ def _execute(
         if isinstance(pending_park.get("orig_prompt_file"), str) and pending_park["orig_prompt_file"].strip():
             active_prompt_file = pending_park["orig_prompt_file"].strip()
         wrote_attempt_marker = True
+        # park_state.json written before v1.6 has no engine: it belongs to an agy conversation.
+        engine_now = str(pending_park.get("engine") or ENGINE_AGY)
+        conversations = _clean_conversations(pending_park.get("conversations"))
+        if tracker.conversation_id:
+            conversations[engine_now] = tracker.conversation_id
+        codex_backoff_level = int(pending_park.get("codex_backoff_level") or 0)
+        if isinstance(pending_park.get("engine_switches"), list):
+            engine_switches = [dict(x) for x in pending_park["engine_switches"] if isinstance(x, dict)][-_MAX_ENGINE_SWITCH_LOG:]
+        handover_count = max(handover_count, int(pending_park.get("handovers") or 0))
+        if isinstance(pending_park.get("attempt_engines"), list):
+            attempt_engines = [str(x) for x in pending_park["attempt_engines"] if isinstance(x, str)]
+        if isinstance(pending_park.get("switch_restore"), dict):
+            switch_restore = dict(pending_park["switch_restore"])
     elif continue_state is not None:
-        base_conversation_id = str(continue_state["conversation_id"]).strip()
+        base_conversation_id = str(continue_state.get("conversation_id") or "").strip() or None
         initial_resume_id = base_conversation_id
-        expected_conv = base_conversation_id
+        expected_conv = (
+            str(continue_state["expected_conv"]).strip() or None
+            if isinstance(continue_state.get("expected_conv"), str) else base_conversation_id
+        )
         tracker.conversation_id = base_conversation_id
+        # continue_state.json written before v1.6 has no engine: it continues an agy conversation.
+        engine_now = str(continue_state.get("engine") or sw_init.get("engine") or ENGINE_AGY)
+        conversations = _clean_conversations(continue_state.get("conversations"))
+        if base_conversation_id:
+            conversations[engine_now] = base_conversation_id
+        raw_ho = continue_state.get("handover")
+        if isinstance(raw_ho, dict):
+            pending_handover = dict(raw_ho)
+            if isinstance(raw_ho.get("restore"), dict):
+                switch_restore = dict(raw_ho["restore"])
         session_upserted = bool(continue_state.get("session_upserted"))
         skip_session_upsert = bool(continue_state.get("session_advanced_by_other"))
         sup_state = _restore_sup_state(continue_state.get("sup_state"), stall_seconds)
@@ -3404,8 +3806,22 @@ def _execute(
                 )
         wrote_attempt_marker = False
     else:
-        initial_resume_id = sessions.get_conversation_id(spec.get("session_key"))
-        expected_conv = initial_resume_id
+        # `expected_conv` (CAS anchor) = the session's last executed conversation; the conversation resumed is
+        # the one of THIS job's engine (a session can hold one agy and one codex conversation).
+        sess_entry = sessions.get(spec.get("session_key"))
+        expected_conv = sessions.get_conversation_id(spec.get("session_key"))
+        conversations = session_conversations(sess_entry)
+        initial_resume_id = conversations.get(spec_engine)
+        if spec_engine == ENGINE_CODEX and initial_resume_id and not is_codex_thread_id(initial_resume_id):
+            initial_resume_id = None
+        s_eng = session_engine(sess_entry)
+        if s_eng is not None and s_eng != spec_engine and isinstance(sess_entry, dict):
+            pending_handover = {
+                "reason": (f"session '{spec.get('session_key')}' last ran on engine {s_eng} "
+                           f"(job {sess_entry.get('last_job_id')}); this job runs on {spec_engine}"),
+                "catch_up_job": sess_entry.get("last_job_id"),
+                "from_engine": s_eng,
+            }
         session_upserted = False
         sup_state = _restore_sup_state(None, stall_seconds)
         _apply_queued_set_stall(files, sup_state)
@@ -3466,14 +3882,19 @@ def _execute(
         cap = max(1, min(int(rt.get("max_concurrent_jobs") or MAX_CONCURRENT_CAP), MAX_CONCURRENT_CAP))
         reserved = effective_reserved_slots(rt.get("reserved_slots", 0))
         priority = normalize_priority_safe(spec.get("priority"))
-        wait_msg = _slot_wait_message(cap, reserved, priority, suffix=f"to resume from park ({wake_reason})")
+        wake_engine = engine_for_runtime(_select_attempt_model(), rt)
+        wait_msg = (
+            f"a free codex slot (max {_codex_cap(rt)} concurrent codex jobs) to resume from park ({wake_reason})"
+            if wake_engine == ENGINE_CODEX
+            else _slot_wait_message(cap, reserved, priority, suffix=f"to resume from park ({wake_reason})")
+        )
         _safe_sw_update(
             sw, force=True, status=JobStatus.PARKED.value,
             parked=_build_status_parked(pstate), waiting_for=wait_msg,
         )
 
         slot_lock, s_cancel, s_ext, s_cnote = _acquire_slot_lock(
-            spec, files, sw, wait_label=wait_msg, sup_state=sup_state, park_state=pstate,
+            spec, files, sw, wait_label=wait_msg, sup_state=sup_state, park_state=pstate, engine=wake_engine,
         )
         if s_ext:
             externally_terminated = True
@@ -3567,11 +3988,8 @@ def _execute(
         }
         pending_park_resume_record = True
         last_fallback_reason = None
-        next_resume_model = (
-            configured_park_resume_model
-            if (configured_park_resume_model and not model_switch_disabled)
-            else spec["model"]
-        )
+        next_resume_model = _select_attempt_model()
+        _touch_colab_quiet(spec, rt, files, f"park #{park_count} wake")
         _append_runner_log(
             files,
             f"resuming conversation={tracker.conversation_id} from park #{park_count} "
@@ -3596,7 +4014,7 @@ def _execute(
             parked_seconds_total=parked_seconds_total,
             current_model=next_resume_model,
             active_tool=None,
-            waiting_for=f"starting resumed agy after park #{park_count} ({wake_reason})",
+            waiting_for=f"starting resumed {engine_now} after park #{park_count} ({wake_reason})",
             supervisor_log=list(sup_state["supervisor_log"]) if sup_state["supervisor_log"] else [],
         )
         if not upd_ok and sw.externally_terminated:
@@ -3685,13 +4103,18 @@ def _execute(
                     )
                 time.sleep(min(_PARK_TICK_SLICE_S, max(0.05, rem_gate)))
 
-            wait_msg = _slot_wait_message(cap, reserved, priority, suffix=f"to resume after quota wait ({wake_reason})")
+            q_engine = engine_for_runtime(_select_attempt_model(), rt)
+            wait_msg = (
+                f"a free codex slot (max {_codex_cap(rt)} concurrent codex jobs) to resume after quota wait ({wake_reason})"
+                if q_engine == ENGINE_CODEX
+                else _slot_wait_message(cap, reserved, priority, suffix=f"to resume after quota wait ({wake_reason})")
+            )
             _safe_sw_update(
                 sw, force=True, status=JobStatus.PARKED.value,
                 parked=_build_status_parked(pstate), waiting_for=wait_msg,
             )
             slot_lock, s_cancel, s_ext, s_cnote = _acquire_slot_lock(
-                spec, files, sw, wait_label=wait_msg, sup_state=sup_state, park_state=pstate,
+                spec, files, sw, wait_label=wait_msg, sup_state=sup_state, park_state=pstate, engine=q_engine,
             )
             if s_ext:
                 externally_terminated = True
@@ -3804,6 +4227,7 @@ def _execute(
             else:
                 prompt_override = build_quota_resume_pointer_prompt(files.dir / orig_pf)
 
+        _touch_colab_quiet(spec, rt, files, f"quota wait wake #{quota_resumes}")
         _append_runner_log(
             files,
             f"resuming conversation={eff_conv or 'none'} "
@@ -3826,7 +4250,7 @@ def _execute(
             quota_resumes=quota_resumes,
             quota_seconds_total=quota_seconds_total,
             active_tool=None,
-            waiting_for=f"starting resumed agy after quota wait ({wake_reason})",
+            waiting_for=f"starting resumed {engine_now} after quota wait ({wake_reason})",
             supervisor_log=list(sup_state["supervisor_log"]) if sup_state["supervisor_log"] else [],
         )
         if not upd_ok and sw.externally_terminated:
@@ -3834,6 +4258,526 @@ def _execute(
             return False
         _refresh_workstream_quiet(spec, rt, files)
         return True
+
+    def _select_attempt_model() -> str:
+        """Model of the next turn. A cross-engine continue/handover model sticks for the whole attempt; the
+        spec's park_resume_model only applies when it runs on the same engine as that model."""
+        cross = bool(continue_requested_model) and engine_for_runtime(continue_requested_model, rt) != spec_engine
+        if continue_requested_model and (cross or not model_switch_disabled):
+            base_m = continue_requested_model
+        else:
+            base_m = spec["model"]
+        if (park_resumes > 0 and configured_park_resume_model and not model_switch_disabled
+                and engine_for_runtime(configured_park_resume_model, rt) == engine_for_runtime(base_m, rt)):
+            return configured_park_resume_model
+        return base_m
+
+    def _engine_status_fields(model_now: Optional[str]) -> dict[str, Any]:
+        convs = dict(conversations)
+        if tracker.conversation_id:
+            convs[engine_now] = tracker.conversation_id
+        out: dict[str, Any] = {
+            "engine": engine_now,
+            "engine_model": (model_now if model_now and engine_for_runtime(model_now, rt) != spec_engine else None),
+            "conversations": convs,
+            "attempt_engines": list(attempt_engines),
+            "attempt_engines_of": job_attempt,
+        }
+        if engine_switches:
+            out["engine_switches"] = list(engine_switches)
+        if handover_count:
+            out["handovers"] = handover_count
+        if token_usage.get("turns"):
+            out["token_usage"] = dict(token_usage)
+        if engine_now == ENGINE_CODEX and codex_version:
+            out["engine_version"] = codex_version
+        return out
+
+    def _engine_park_fields() -> dict[str, Any]:
+        convs = dict(conversations)
+        if tracker.conversation_id:
+            convs[engine_now] = tracker.conversation_id
+        return {
+            "engine": engine_now,
+            "conversations": convs,
+            "codex_backoff_level": codex_backoff_level,
+            "engine_switches": list(engine_switches),
+            "handovers": handover_count,
+            "attempt_engines": list(attempt_engines),
+            "switch_restore": dict(switch_restore) if isinstance(switch_restore, dict) else None,
+        }
+
+    def _codex_turn_input(head: Optional[str], *, fresh: bool) -> str:
+        """stdin of a codex turn: the pointer prompt plus every job-dir document it names, inlined; the full
+        brief when the conversation is new; the brief's hard rules again on every resumed turn."""
+        brief_text = _read_text_quiet(files.prompt)
+        if head is None:
+            head_txt = (f"Carry out the task brief below (also saved at `{files.prompt.as_posix()}`). Follow its hard "
+                        "rules and the project rules in GEMINI.md.")
+        else:
+            head_txt = head
+        docs: list[tuple[str, Path]] = []
+        seen: set[str] = set()
+        for ref in re.findall(r"`([^`]+?\.md)`", head_txt):
+            try:
+                rp = Path(ref)
+                if rp.parent.resolve() != files.dir.resolve() or not rp.is_file() or rp.name == files.prompt.name:
+                    continue
+            except OSError:
+                continue
+            if rp.name not in seen:
+                seen.add(rp.name)
+                docs.append((rp.stem.upper().replace("_", " "), rp))
+        if fresh:
+            docs.append(("TASK BRIEF", files.prompt))
+        return compose_codex_input(
+            head_txt, docs,
+            schema_path=Path(rt["schema_path"]) if rt.get("schema_path") else None,
+            hard_rules="" if fresh else extract_hard_rules(brief_text),
+        )
+
+    def _sess_kw() -> dict[str, Any]:
+        convs = dict(conversations)
+        if tracker.conversation_id:
+            convs[engine_now] = tracker.conversation_id
+        return {"engine": engine_now, "conversations": convs}
+
+    def _codex_quota_ok() -> None:
+        """A codex turn completed: clear the shared codex limit record if one is set."""
+        try:
+            cur_q = read_codex_quota_state(state_dir)
+            if cur_q.get("reset_at") or int(cur_q.get("backoff_level") or 0) > 0:
+                record_codex_quota_event(state_dir, Path(rt["locks_dir"]), kind="ok")
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _engine_handover(to_engine: str, to_model: str) -> bool:
+        """Switch this job to `to_engine` before the next turn (same job id/dir, locks, Colab runtimes): keep the
+        old engine's conversation id, resume `to_engine`'s own conversation when this job has one, else start a
+        fresh session; both get a bounded handover document. Returns False on a write error (job aborts)."""
+        nonlocal engine_now, initial_resume_id, base_conversation_id, prompt_override, active_prompt_file
+        nonlocal pending_handover, handover_count, quota_started_at, quota_deadline, quota_contradictions
+        nonlocal quota_last_resume_at, park_abort_error, codex_backoff_level, codex_repair_done, codex_auth_retried
+        from_engine = engine_now
+        ho = dict(pending_handover or {})
+        if tracker.conversation_id:
+            conversations[from_engine] = tracker.conversation_id
+        if to_engine != from_engine:
+            new_conv = conversations.get(to_engine)
+        else:  # catch-up note after the session ran on the other engine: resume this engine's own conversation
+            new_conv = tracker.conversation_id or initial_resume_id or conversations.get(to_engine)
+        if to_engine == ENGINE_CODEX and new_conv and not is_codex_thread_id(new_conv):
+            new_conv = None
+        handover_count += 1
+        coord_msg: Optional[str] = None
+        cont_ref: Optional[str] = None
+        if continue_file_name and not executed_agy and active_prompt_file == continue_file_name:
+            cont_ref = continue_file_name
+            coord_msg = _extract_coordinator_message(_read_text_quiet(files.dir / continue_file_name, 40000))
+        if isinstance(ho.get("message"), str) and ho["message"].strip():
+            coord_msg = (coord_msg + "\n\n" if coord_msg else "") + ho["message"].strip()
+        park_info = ho.get("park") if isinstance(ho.get("park"), dict) else None
+        undelivered = ho.get("undelivered_file") if isinstance(ho.get("undelivered_file"), str) else None
+        if undelivered and not _SAFE_PROMPT_FILENAME_RE.match(undelivered):
+            undelivered = None
+        if pending_nudge_prompt and not tracker.turn_init_seen and prompt_override == pending_nudge_prompt:
+            coord_msg = (coord_msg + "\n\n" if coord_msg else "") + f"(Undelivered supervisor prompt) {pending_nudge_prompt}"
+        facts = _collect_handover_facts(
+            files=files, spec=spec, rt=rt, tracker=tracker, attempts=attempts_list,
+            park_info=park_info, catch_up_job=ho.get("catch_up_job") if isinstance(ho.get("catch_up_job"), str) else None,
+            undelivered_file=undelivered,
+        )
+        reason = str(ho.get("reason") or f"coordinator switched the job to model '{to_model}'")
+        ho_file = files.dir / f"handover_{handover_count}.md"
+        doc_from = str(ho.get("from_engine") or from_engine)
+        doc = build_handover_document(
+            job_id=str(spec["job_id"]), handover_num=handover_count, from_engine=doc_from, to_engine=to_engine,
+            to_model=to_model, prompt_file=files.prompt, resumed=bool(new_conv), reason=reason,
+            coordinator_message=coord_msg, facts=facts,
+        )
+        try:
+            ho_file.write_text(redact_emails(doc), encoding="utf-8", newline="\n")
+        except OSError as exc:
+            tracker.result = None
+            park_abort_error = f"Could not write {ho_file.name} for the engine handover: {exc}"
+            return False
+        if to_engine == ENGINE_CODEX:
+            prompt_override = (f"Engine handover #{handover_count}: read the handover note `{ho_file.as_posix()}` "
+                               "(included below) and continue this job.")
+        else:
+            reads = [f"`{ho_file.as_posix()}`"]
+            if not new_conv:
+                reads.append(f"the complete task brief in `{files.prompt.as_posix()}`")
+            prompt_override = (
+                f"Engine handover #{handover_count}: another engine worked on this job. Read the local UTF-8 file(s) "
+                f"{' and '.join(reads)}, follow the brief's hard rules and GEMINI.md, and continue the job. "
+                "Your final answer must match the enforced JSON schema."
+            )
+        active_prompt_file = ho_file.name
+        tracker.conversation_id = new_conv
+        initial_resume_id = new_conv
+        base_conversation_id = new_conv
+        engine_now = to_engine
+        pending_handover = None
+        quota_started_at = None
+        quota_deadline = None
+        quota_contradictions = 0
+        quota_last_resume_at = None
+        codex_backoff_level = 0
+        codex_repair_done = False
+        codex_auth_retried = False
+        engine_switches.append({
+            "n": handover_count, "at": _now(), "attempt": job_attempt, "from": doc_from, "to": to_engine,
+            "model": to_model, "resumed_conversation": new_conv, "file": ho_file.name, "reason": reason[:200],
+        })
+        del engine_switches[:-_MAX_ENGINE_SWITCH_LOG]
+        _append_runner_log(
+            files,
+            f"engine handover #{handover_count}: {doc_from} -> {to_engine} (model={to_model}, "
+            f"resume={'conversation ' + new_conv if new_conv else 'new session'}, doc={ho_file.name})",
+        )
+        _touch_colab_quiet(spec, rt, files, f"engine handover #{handover_count}")
+        _safe_sw_update(sw, force=True, waiting_for=f"starting {to_engine} after engine handover #{handover_count}",
+                        **_engine_status_fields(to_model))
+        return True
+
+    def _restore_failed_switch(err_text: str) -> bool:
+        """The first turn after a quota-park handover failed before doing any work: go back to the quota wait of
+        the previous engine (the job stays PARKED and keeps its Colab runtimes) instead of ending the job."""
+        nonlocal switch_restore, engine_now, continue_requested_model, base_conversation_id, initial_resume_id
+        nonlocal forced_quota, forced_reset_at, active_prompt_file, quota_started_at, quota_deadline
+        nonlocal codex_backoff_level
+        rs = switch_restore
+        switch_restore = None
+        if not isinstance(rs, dict) or park_policy == "off":
+            return False
+        failed_model = continue_requested_model or spec["model"]
+        old_engine = str(rs.get("engine") or ENGINE_AGY)
+        old_model = rs.get("model") if isinstance(rs.get("model"), str) and rs.get("model") in allowed_model_set else spec["model"]
+        if tracker.conversation_id:
+            conversations[engine_now] = tracker.conversation_id
+        engine_now = old_engine
+        continue_requested_model = old_model if old_model != spec["model"] else None
+        old_conv = rs.get("conversation_id") if isinstance(rs.get("conversation_id"), str) else conversations.get(old_engine)
+        tracker.conversation_id = old_conv or None
+        base_conversation_id = old_conv or None
+        initial_resume_id = old_conv or None
+        tracker.turn_init_seen = bool(rs.get("had_turn_init", bool(old_conv)))
+        if isinstance(rs.get("orig_prompt_file"), str) and _SAFE_PROMPT_FILENAME_RE.match(rs["orig_prompt_file"]):
+            active_prompt_file = rs["orig_prompt_file"]
+        rst = rs.get("reset_at")
+        forced_reset_at = float(rst) if isinstance(rst, (int, float)) and not isinstance(rst, bool) else None
+
+        def _num(key: str) -> Optional[float]:
+            v = rs.get(key)
+            return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) else None
+
+        # The restored wait keeps the old wait's clock (deadline) and codex backoff step.
+        r_started, r_deadline = _num("quota_started_at"), _num("quota_deadline")
+        if r_started is not None and r_deadline is not None and r_deadline >= r_started:
+            quota_started_at, quota_deadline = r_started, r_deadline
+        r_level = rs.get("codex_backoff_level")
+        if isinstance(r_level, int) and not isinstance(r_level, bool) and r_level >= 0:
+            codex_backoff_level = r_level
+        r_bo = _num("quota_backoff_until")
+        msg = redact_emails(" ".join(str(err_text or "").split()))[:300]
+        fail_rec = {"at": _now(), "model": failed_model, "error": msg, "back_to": old_engine}
+        _safe_sw_update(sw, force=True, engine_switch_failed=fail_rec)
+        _append_runner_log(files, f"engine switch failed before any work ({msg}); back to the {old_engine} quota wait")
+        res = _enter_quota_park(
+            (JobStatus.QUOTA_EXCEEDED, f"engine switch failed ({msg}); waiting for {old_engine} quota again"),
+            "", old_model, time.monotonic() - QUOTA_PROGRESS_RESET_S,
+            restoring=True, restore_backoff_until=r_bo,
+        )
+        return res == "parked"
+
+    def _enter_quota_park(classified_q: tuple[JobStatus, str], err_blob: str, attempt_model: str,
+                          turn_started_mono: float, *, restoring: bool = False,
+                          restore_backoff_until: Optional[float] = None) -> str:
+        """Enter a PARKED quota-wait after a QUOTA_EXCEEDED turn (agy: `agy usage` polling; codex: reset time
+        parsed from the error, else capped backoff). Returns "parked", "break" (terminal), or "none"."""
+        nonlocal quota_contradictions, quota_started_at, quota_deadline, quota_terminal_error, stop
+        nonlocal session_upserted, expected_conv, externally_terminated, pending_park, pending_park_just_entered
+        nonlocal codex_backoff_level, forced_reset_at
+        raw_qmax = rt.get("quota_max_hours")
+        try:
+            q_max_h = float(raw_qmax) if raw_qmax is not None and not isinstance(raw_qmax, bool) else float(DEFAULT_QUOTA_MAX_HOURS)
+        except (TypeError, ValueError):
+            q_max_h = float(DEFAULT_QUOTA_MAX_HOURS)
+        if not math.isfinite(q_max_h) or q_max_h < 0:
+            q_max_h = float(DEFAULT_QUOTA_MAX_HOURS)
+        raw_qpoll = rt.get("quota_poll_seconds")
+        try:
+            q_poll_s = float(raw_qpoll) if raw_qpoll is not None and not isinstance(raw_qpoll, bool) else float(DEFAULT_QUOTA_POLL_SEC)
+        except (TypeError, ValueError):
+            q_poll_s = float(DEFAULT_QUOTA_POLL_SEC)
+        if not math.isfinite(q_poll_s) or q_poll_s <= 0:
+            q_poll_s = float(DEFAULT_QUOTA_POLL_SEC)
+
+        if park_policy != "off" and q_max_h > 0:
+            drained_note = _drain_cancel_decisions(files, sup_state)
+            if files.cancel.exists() or drained_note is not None:
+                tracker.result = None
+                stop = {
+                    "kind": "cancel",
+                    "reason": _cancel_reason(files) or (f"Cancelled: {drained_note}" if drained_note else "Cancelled."),
+                    "nudge": None,
+                }
+                return "break"
+
+            now_ep = _now()
+            turn_dur = time.monotonic() - turn_started_mono
+            is_codex_q = engine_now == ENGINE_CODEX
+            if is_codex_q:
+                quota_contradictions = 0  # codex has no usage probe that could contradict the error
+            elif turn_dur >= QUOTA_PROGRESS_RESET_S:
+                quota_contradictions = 0
+            elif quota_last_resume_at is not None and (now_ep - quota_last_resume_at) <= QUOTA_CONTRADICTION_WINDOW_S:
+                quota_contradictions += 1
+            else:
+                quota_contradictions = 0
+
+            if quota_started_at is None or quota_deadline is None:
+                quota_started_at = now_ep
+                quota_deadline = round(quota_started_at + q_max_h * 3600.0, 2)
+                if spec.get("colab") is True:
+                    rem_h = remaining_budget_hours_for_job(
+                        state_dir, str(spec["job_id"]), float(spec.get("colab_budget_cu") or 20.0)
+                    )
+                    if rem_h is not None:
+                        b_until = round(now_ep + max(0.0, rem_h) * 3600.0, 2)
+                        if b_until < quota_deadline:
+                            quota_deadline = b_until
+
+            if quota_contradictions >= MAX_QUOTA_CONTRADICTIONS:
+                quota_terminal_error = redact_emails(
+                    f"Quota exhausted: agy returned QUOTA_EXCEEDED {quota_contradictions} times "
+                    f"shortly after quota-wait resume; stopping automatic retries. {classified_q[1]}"
+                )
+                return "break"
+            if quota_resumes >= MAX_QUOTA_RESUMES_PER_ATTEMPT:
+                quota_terminal_error = redact_emails(
+                    f"Quota exhausted: reached max {MAX_QUOTA_RESUMES_PER_ATTEMPT} automatic "
+                    f"quota resumes in this attempt. {classified_q[1]}"
+                )
+                return "break"
+            if now_ep >= quota_deadline:
+                quota_terminal_error = redact_emails(
+                    f"Quota exhausted: cumulative quota wait cap ({q_max_h:g}h) reached. {classified_q[1]}"
+                )
+                return "break"
+
+            # Clear any open/acked stall alert before entering quota-wait PARKED.
+            if (isinstance(sup_state["stall_alert"], dict)
+                    and sup_state["stall_alert"].get("state") in ("open", "acked")):
+                cl_al = dict(sup_state["stall_alert"])
+                cl_al["state"] = "cleared"
+                cl_al["cleared_at"] = now_ep
+                sup_state["stall_alert"] = cl_al
+                sup_state["last_stall"] = _compact_last_stall(cl_al)
+            sup_state["backstop_nudges"] = 0
+            sup_state["wait_until_mono"] = None
+            sup_state["alert_opened_mono"] = None
+            _apply_queued_set_stall(files, sup_state)
+            _drain_pending_decisions(
+                files, sup_state, include_non_cancel=True, ignore_tag="quota cutoff (entering PARKED)",
+            )
+
+            backoff_until: Optional[float] = None
+            reset_beyond_cap = False
+            if is_codex_q:
+                error_reset_at = parse_codex_reset_epoch(err_blob, now_epoch=now_ep)
+                if forced_reset_at is not None:
+                    error_reset_at = forced_reset_at if forced_reset_at > now_ep else None
+                    forced_reset_at = None
+                try:
+                    if restoring:  # back to an existing wait: no new limit event for the shared account state
+                        shared_q = read_codex_quota_state(state_dir)
+                    else:
+                        shared_q = record_codex_quota_event(state_dir, Path(rt["locks_dir"]), kind="limit",
+                                                            reset_at=error_reset_at, now_epoch=now_ep)
+                except Exception:  # noqa: BLE001
+                    shared_q = {}
+                sh_reset = shared_q.get("reset_at") if isinstance(shared_q, dict) else None
+                if isinstance(sh_reset, (int, float)) and sh_reset > now_ep and (error_reset_at is None or sh_reset > error_reset_at):
+                    error_reset_at = float(sh_reset)
+                if error_reset_at is None and restoring and restore_backoff_until is not None and restore_backoff_until > now_ep:
+                    backoff_until = round(restore_backoff_until, 2)
+                elif error_reset_at is None:
+                    codex_backoff_level += 1
+                    backoff_until = round(now_ep + codex_backoff_seconds(codex_backoff_level), 2)
+                else:
+                    cap_until = round(float(quota_started_at) + MAX_QUOTA_MAX_HOURS * 3600.0, 2)
+                    if error_reset_at + 600.0 > quota_deadline:
+                        quota_deadline = round(min(cap_until, error_reset_at + 600.0), 2)
+                        reset_beyond_cap = error_reset_at + 600.0 > cap_until
+            else:
+                error_reset_at = parse_quota_reset_epoch(err_blob, now_epoch=now_ep)
+                if quota_contradictions > 0:
+                    base_bo = 60.0 if q_poll_s >= 5.0 else max(0.1, q_poll_s)
+                    bo_s = min(MAX_QUOTA_BACKOFF_S, max(q_poll_s, base_bo * (2 ** (quota_contradictions - 1))))
+                    backoff_until = round(now_ep + bo_s, 2)
+            if forced_reset_at is not None:
+                error_reset_at = forced_reset_at
+                forced_reset_at = None
+
+            q_group = "codex" if is_codex_q else (model_usage_group(attempt_model) or "gemini")
+            q_conv = tracker.conversation_id if conv_lost_retried else (tracker.conversation_id or base_conversation_id)
+            q_got_init = bool(tracker.turn_init_seen)
+            q_wait_for = [{"quota": {"group": q_group, "model": attempt_model}}]
+            q_summary = redact_emails(classified_q[1])[:240]
+            q_pstate: dict[str, Any] = {
+                "version": 1,
+                "active": True,
+                "kind": "quota",
+                "reason": "quota",
+                "attempt": job_attempt,
+                "continues": continues,
+                "attempts": list(attempts_list),
+                "conversation_id": q_conv,
+                "base_conversation_id": None if conv_lost_retried else (base_conversation_id or q_conv),
+                "had_conversation": bool(q_conv and q_got_init),
+                "had_turn_init": q_got_init,
+                "orig_prompt_file": active_prompt_file,
+                "orig_prompt_override": (pending_nudge_prompt if (not q_got_init and pending_nudge_prompt) else None),
+                "initial_resume_id": initial_resume_id,
+                "expected_conv": expected_conv,
+                "session_upserted": session_upserted,
+                "skip_session_upsert": skip_session_upsert,
+                "since": now_ep,
+                "until": quota_deadline,
+                "poll_seconds": q_poll_s,
+                "wait_for": q_wait_for,
+                "summary": q_summary,
+                "quota_started_at": quota_started_at,
+                "quota_deadline": quota_deadline,
+                "quota_max_hours": q_max_h,
+                "quota_error_reset_at": error_reset_at,
+                "quota_backoff_until": backoff_until,
+                "quota_group": q_group,
+                "quota_model": attempt_model,
+                "quota_reset_beyond_cap": reset_beyond_cap,
+                "quota": {},
+                "quota_resumes": quota_resumes,
+                "quota_seconds_total": quota_seconds_total,
+                "quota_contradictions": quota_contradictions,
+                "quota_last_resume_at": quota_last_resume_at,
+                "park_count": park_count,
+                "park_resumes": park_resumes,
+                "parked_seconds_total": parked_seconds_total,
+                "park_resume_models": list(park_resume_models),
+                "model_switch_disabled": bool(model_switch_disabled),
+                "resumes": resumes,
+                "continue_requested_model": continue_requested_model,
+                "continue_file": continue_file_name,
+                "continue_model_recorded": continue_model_recorded,
+                "continue_model_fallback": continue_model_fallback,
+                "continue_actual_model": continue_actual_model,
+                "executed_agy": executed_agy,
+                "conv_lost_retried": conv_lost_retried,
+                "conv_lost_occurred": conv_lost_occurred,
+                "conv_forked_occurred": conv_forked_occurred,
+                "last_check": None,
+                "states": {"quota": "exhausted"},
+                "poll_errors": 0,
+                "wake_reason": None,
+                "wake_by": None,
+                "wake_note": None,
+                "wake_message": None,
+                "tracker": tracker.to_snapshot(),
+                "sup_state": _serialize_sup_state(sup_state),
+            }
+            q_pstate.update(_engine_park_fields())
+            try:
+                atomic_write_json(files.park_state, q_pstate)
+            except OSError as exc:
+                _append_runner_log(files, f"quota park aborted on park_state write error: {exc}")
+                return "break"
+
+            if spec.get("session_key") and q_conv and not skip_session_upsert:
+                try:
+                    if not session_upserted:
+                        srec = sessions.upsert(
+                            spec["session_key"], q_conv, spec["model"],
+                            spec["workspace_dir"], spec["job_id"], JobStatus.PARKED.value,
+                            expected_conversation_id=expected_conv, increment_turn=True,
+                            **_sess_kw(),
+                        )
+                        if srec is not None:
+                            session_upserted = True
+                            expected_conv = q_conv
+                    else:
+                        srec = sessions.upsert(
+                            spec["session_key"], q_conv, spec["model"],
+                            spec["workspace_dir"], spec["job_id"], JobStatus.PARKED.value,
+                            expected_conversation_id=expected_conv, increment_turn=False,
+                            expected_last_job_id=spec["job_id"],
+                            **_sess_kw(),
+                        )
+                        if srec is not None:
+                            expected_conv = q_conv  # the conversation may change inside a job (engine handover)
+                    q_pstate["session_upserted"] = session_upserted
+                    q_pstate["expected_conv"] = expected_conv
+                    atomic_write_json(files.park_state, q_pstate)
+                except (OSError, TimeoutError) as exc:
+                    _append_runner_log(files, f"sessions.json upsert at quota-park entry skipped: {exc}")
+
+            tracker.begin_attempt()
+            q_status_fields: dict[str, Any] = {
+                "status": JobStatus.PARKED.value,
+                "waiting_for": (
+                    f"parked: waiting on "
+                    f"{format_quota_summary({'group': q_group} if is_codex_q else None, reset_at=error_reset_at or backoff_until)}"
+                ),
+                "active_tool": None,
+                "current_model": None,
+                "agy_pid": None,
+                "agy_identity": None,
+                "conversation_id": q_conv,
+                "session_upserted": session_upserted,
+                "expected_conv": expected_conv,
+                "tool_calls": tracker.tool_calls,
+                "tool_errors": tracker.tool_errors,
+                "recent_trace": list(tracker.trace),
+                "launch_commands": tracker.launches[-10:],
+                "tokens": tracker.tokens,
+                "resumes": resumes,
+                "quota_resumes": quota_resumes,
+                "quota_seconds_total": round(quota_seconds_total, 1),
+                "parked": _build_status_parked(q_pstate),
+                "stall_minutes": sup_state["stall_minutes"],
+            }
+            if park_count > 0:
+                q_status_fields["park_count"] = park_count
+            if park_resumes > 0:
+                q_status_fields["park_resumes"] = park_resumes
+            if parked_seconds_total > 0:
+                q_status_fields["parked_seconds_total"] = round(parked_seconds_total, 1)
+            if sup_state["stall_alert"] is not None:
+                q_status_fields["stall_alert"] = dict(sup_state["stall_alert"])
+            if sup_state["last_stall"] is not None:
+                q_status_fields["last_stall"] = dict(sup_state["last_stall"])
+            if sup_state["supervisor_log"]:
+                q_status_fields["supervisor_log"] = list(sup_state["supervisor_log"])
+            q_status_fields.update(_engine_status_fields(attempt_model))
+            _safe_sw_update(sw, force=True, **q_status_fields)
+            if sw.externally_terminated:
+                externally_terminated = True
+                _remove_park_state(files)
+                return "break"
+
+            # Release ONLY the concurrency slot; KEEP session_lock, queue_entry, and runner.lock.
+            locks.release_slot()
+            _refresh_workstream_quiet(spec, rt, files)
+            _append_runner_log(
+                files,
+                f"entered PARKED (quota-wait, group={q_group}, poll={q_poll_s}s, "
+                f"deadline={quota_deadline}, reset_at={error_reset_at}, slot released, session lock kept)",
+            )
+            pending_park = q_pstate
+            pending_park_just_entered = True
+            return "parked"
+        return "none"
 
     while True:
         if pending_park is not None:
@@ -3848,13 +4792,17 @@ def _execute(
                 if not _handle_park_cycle(cur_park):
                     break
 
+        attempt_model = _select_attempt_model()
+        turn_engine = engine_for_runtime(attempt_model, rt)
+        if turn_engine != engine_now or pending_handover is not None:
+            if not _engine_handover(turn_engine, attempt_model):
+                break
         conv_to_resume = tracker.conversation_id or initial_resume_id
-        if park_resumes > 0 and configured_park_resume_model and not model_switch_disabled:
-            attempt_model = configured_park_resume_model
-        elif continue_requested_model and not model_switch_disabled:
-            attempt_model = continue_requested_model
-        else:
-            attempt_model = spec["model"]
+        if engine_now == ENGINE_CODEX and conv_to_resume and not is_codex_thread_id(conv_to_resume):
+            _append_runner_log(files, f"ignoring non-codex conversation id {conv_to_resume!r} for a codex turn")
+            conv_to_resume = None
+            tracker.conversation_id = None
+            initial_resume_id = None
 
         if continue_state is not None and not executed_agy:
             if not _remove_continue_state(files):
@@ -3864,19 +4812,62 @@ def _execute(
         pre_attempt_step_err_n = len(tracker.step_errors)
         turn_started_mono = time.monotonic()
         should_write_marker = (job_attempt > 1 and not wrote_attempt_marker)
-        cmd = build_agy_command(
-            agy_argv=agy_argv,
-            prompt_file=files.prompt,
-            model=attempt_model,
-            workspace_dir=workspace,
-            job_dir=files.dir,
-            schema_path=Path(rt["schema_path"]) if rt.get("schema_path") else None,
-            settings_path=Path(rt["settings_path"]) if rt.get("settings_path") else None,
-            disable_slash_commands=bool(rt["disable_slash_commands"]),
-            skip_permissions=bool(rt["skip_permissions"]),
-            resume_conversation_id=conv_to_resume,
-            prompt_text=prompt_override,
-        )
+        translator: Optional[CodexEventTranslator] = None
+        stdin_path: Optional[Path] = None
+        if engine_now == ENGINE_CODEX:
+            if not codex_argv:
+                spawn_error = ("codex CLI not found (install the OpenAI Codex CLI or set ZTC_WF_CODEX); "
+                               "cannot run a GPT model turn")
+                if _restore_failed_switch(spawn_error):
+                    spawn_error = None
+                    continue
+                break
+            if codex_version is None:
+                codex_version = _cached_codex_version(codex_argv)
+            stdin_path = files.dir / _CODEX_INPUT_FILE
+            try:
+                stdin_path.write_text(
+                    _codex_turn_input(prompt_override, fresh=not conv_to_resume), encoding="utf-8", newline="\n",
+                )
+            except OSError as exc:
+                spawn_error = f"Could not write {stdin_path.name}: {exc}"
+                break
+            fuse_ovr = (
+                build_fuse_overrides(agy_mcp_config, str(rt.get("fuse_mcp_name") or "ztc-fuse"))
+                if str(spec.get("fuse_review") or "auto").lower() != "off" else []
+            )
+            try:
+                cmd = build_codex_command(
+                    codex_argv=codex_argv, model=attempt_model, workspace_dir=workspace,
+                    resume_thread_id=conv_to_resume, fuse_overrides=fuse_ovr,
+                )
+            except ValueError as exc:
+                spawn_error = str(exc)
+                break
+            translator = CodexEventTranslator(
+                requested_model=attempt_model, workspace_dir=workspace, resume_thread_id=conv_to_resume,
+                usage_baselines=codex_usage_baselines,
+            )
+        else:
+            cmd = build_agy_command(
+                agy_argv=agy_argv,
+                prompt_file=files.prompt,
+                model=attempt_model,
+                workspace_dir=workspace,
+                job_dir=files.dir,
+                schema_path=Path(rt["schema_path"]) if rt.get("schema_path") else None,
+                settings_path=Path(rt["settings_path"]) if rt.get("settings_path") else None,
+                disable_slash_commands=bool(rt["disable_slash_commands"]),
+                skip_permissions=bool(rt["skip_permissions"]),
+                resume_conversation_id=conv_to_resume,
+                prompt_text=prompt_override,
+            )
+        if engine_now not in attempt_engines:
+            attempt_engines.append(engine_now)
+            for a_ent in reversed(attempts_list):
+                if a_ent.get("attempt") == job_attempt:
+                    a_ent["engines"] = list(attempt_engines)
+                    break
         stderr_offset = files.stderr.stat().st_size if files.stderr.exists() else 0
         stop, returncode, spawn_error = _run_attempt(
             cmd=cmd,
@@ -3899,11 +4890,19 @@ def _execute(
             active_model=attempt_model,
             job_attempt=job_attempt,
             write_attempt_marker=should_write_marker,
+            engine=engine_now,
+            translator=translator,
+            stdin_path=stdin_path,
+            usage_sink=token_usage if engine_now == ENGINE_CODEX else None,
+            extra_status=_engine_status_fields(attempt_model),
         )
         if sw.externally_terminated:
             externally_terminated = True
             break
         if spawn_error is not None:
+            if _restore_failed_switch(spawn_error):
+                spawn_error = None
+                continue
             break
         wrote_attempt_marker = True
         if tracker.turn_init_seen:
@@ -3934,18 +4933,58 @@ def _execute(
             str(x) for x in ((tracker.result or {}).get("error"), part_err, new_step_errs) if x
         )
 
+        if engine_now == ENGINE_CODEX and res_status == "SUCCESS":
+            codex_backoff_level = 0
+            _codex_quota_ok()
+        if engine_now == ENGINE_CODEX and res_status != "SUCCESS" and stop_kind is None and not codex_auth_retried:
+            cls_auth = classify_failure(err_blob, ENGINE_CODEX)
+            if cls_auth is not None and cls_auth[0] == JobStatus.AUTH_REQUIRED:
+                codex_auth_retried = True
+                delay_s = random.uniform(*_codex_auth_retry_range())
+                _append_runner_log(files, f"codex sign-in error; retrying once in {delay_s:.0f}s")
+                _safe_sw_update(sw, force=True, waiting_for=f"codex sign-in error; retrying once in {delay_s:.0f}s")
+                wait_end = time.monotonic() + delay_s
+                cancelled_wait = False
+                while time.monotonic() < wait_end:
+                    if files.cancel.exists() or sw.externally_terminated:
+                        cancelled_wait = True
+                        break
+                    time.sleep(min(0.5, max(0.01, wait_end - time.monotonic())))
+                if sw.externally_terminated:
+                    externally_terminated = True
+                    break
+                if not cancelled_wait:
+                    del tracker.step_errors[pre_attempt_step_err_n:]
+                    if tracker.turn_init_seen and tracker.conversation_id:
+                        prompt_override = (
+                            "The previous turn stopped on a sign-in error that has since been retried. Check the "
+                            "current state of files and processes, then continue the task where you stopped "
+                            f"(brief at `{files.prompt.as_posix()}`) and finish with the required JSON report."
+                        )
+                    continue
+        if switch_restore is not None:
+            if res_status == "SUCCESS" or stop_kind is not None or tracker.tool_calls > pre_attempt_tool_calls:
+                switch_restore = None  # the new engine got to work: no way back
+            else:
+                cls_sw = classify_failure(err_blob, engine_now)
+                if cls_sw is not None and cls_sw[0] == JobStatus.QUOTA_EXCEEDED:
+                    switch_restore = None  # the new engine is out of quota too: its own quota wait follows
+                elif _restore_failed_switch(err_blob or f"exit={returncode}"):
+                    continue
+
         # If a switched-model park/continue resume fails without SUCCESS and without running any tools (excluding
         # auth/quota/conversation-lost errors where retrying on the original model cannot help), fall back
         # once to the job's original model regardless of exact refusal wording and disable further switches.
         if (
             (park_resumes > 0 or continue_requested_model is not None)
             and attempt_model != spec["model"]
+            and engine_for_runtime(attempt_model, rt) == spec_engine
             and res_status != "SUCCESS"
             and stop_kind is None
             and tracker.tool_calls == pre_attempt_tool_calls
         ):
             is_known_non_switch = bool(
-                classify_failure(err_blob) is not None or _CONV_LOST_RE.search(err_blob)
+                classify_failure(err_blob, engine_now) is not None or _CONV_LOST_RE.search(err_blob)
             )
             if not is_known_non_switch:
                 model_switch_disabled = True
@@ -4105,6 +5144,18 @@ def _execute(
                 current_model=observed_m or attempt_model,
             )
 
+        # codex has no enforced output schema: one repair turn when its final message is not the JSON report.
+        if (engine_now == ENGINE_CODEX and res_status == "SUCCESS" and stop_kind is None and not codex_repair_done
+                and tracker.conversation_id
+                and not isinstance((tracker.result or {}).get("structured_output"), dict)):
+            codex_repair_done = True
+            prompt_override = (
+                "Your last message was not the required final JSON report. Reply now with ONLY that JSON object "
+                "(no prose, no code fences), describing the work already done in this job."
+            )
+            _append_runner_log(files, "codex final message had no JSON report; asking once for the report")
+            continue
+
         # Check for `outcome: "parked"` on any SUCCESS turn (before treating as terminal or nudge).
         if res_status == "SUCCESS" and stop_kind not in ("breaker", "config"):
             cand_report = extract_report(tracker.result or {})
@@ -4263,6 +5314,7 @@ def _execute(
                     "tracker": tracker_snap,
                     "sup_state": _serialize_sup_state(sup_state),
                 }
+                pstate_obj.update(_engine_park_fields())
                 try:
                     atomic_write_json(files.park_state, pstate_obj)
                 except OSError as exc:
@@ -4286,17 +5338,21 @@ def _execute(
                                 spec["session_key"], tracker.conversation_id, spec["model"],
                                 spec["workspace_dir"], spec["job_id"], JobStatus.PARKED.value,
                                 expected_conversation_id=expected_conv, increment_turn=True,
+                                **_sess_kw(),
                             )
                             if srec is not None:
                                 session_upserted = True
                                 expected_conv = tracker.conversation_id
                         else:
-                            sessions.upsert(
+                            srec = sessions.upsert(
                                 spec["session_key"], tracker.conversation_id, spec["model"],
                                 spec["workspace_dir"], spec["job_id"], JobStatus.PARKED.value,
                                 expected_conversation_id=expected_conv, increment_turn=False,
                                 expected_last_job_id=spec["job_id"],
+                                **_sess_kw(),
                             )
+                            if srec is not None:
+                                expected_conv = tracker.conversation_id
                         pstate_obj["session_upserted"] = session_upserted
                         pstate_obj["expected_conv"] = expected_conv
                         atomic_write_json(files.park_state, pstate_obj)
@@ -4335,6 +5391,7 @@ def _execute(
                 }
                 if park_resume_models:
                     park_status_fields["park_resume_models"] = list(park_resume_models)
+                park_status_fields.update(_engine_status_fields(attempt_model))
                 if sup_state["stall_alert"] is not None:
                     park_status_fields["stall_alert"] = dict(sup_state["stall_alert"])
                 if sup_state["last_stall"] is not None:
@@ -4353,6 +5410,7 @@ def _execute(
                                 spec["workspace_dir"], spec["job_id"], ext_st,
                                 expected_conversation_id=expected_conv, increment_turn=False,
                                 expected_last_job_id=spec["job_id"],
+                                **_sess_kw(),
                             )
                         except (OSError, TimeoutError):
                             pass
@@ -4383,241 +5441,13 @@ def _execute(
         # enter a PARKED quota-wait (slot released, session lock kept), poll `agy usage` read-only
         # every `quota_poll_seconds` (default 5 min), and resume when quota > 0 or at parsed reset time.
         if stop_kind is None and res_status != "SUCCESS":
-            classified_q = classify_failure(err_blob)
+            classified_q = forced_quota or classify_failure(err_blob, engine_now)
+            forced_quota = None
             if classified_q is not None and classified_q[0] == JobStatus.QUOTA_EXCEEDED:
-                raw_qmax = rt.get("quota_max_hours")
-                try:
-                    q_max_h = float(raw_qmax) if raw_qmax is not None and not isinstance(raw_qmax, bool) else float(DEFAULT_QUOTA_MAX_HOURS)
-                except (TypeError, ValueError):
-                    q_max_h = float(DEFAULT_QUOTA_MAX_HOURS)
-                if not math.isfinite(q_max_h) or q_max_h < 0:
-                    q_max_h = float(DEFAULT_QUOTA_MAX_HOURS)
-                raw_qpoll = rt.get("quota_poll_seconds")
-                try:
-                    q_poll_s = float(raw_qpoll) if raw_qpoll is not None and not isinstance(raw_qpoll, bool) else float(DEFAULT_QUOTA_POLL_SEC)
-                except (TypeError, ValueError):
-                    q_poll_s = float(DEFAULT_QUOTA_POLL_SEC)
-                if not math.isfinite(q_poll_s) or q_poll_s <= 0:
-                    q_poll_s = float(DEFAULT_QUOTA_POLL_SEC)
-
-                if park_policy != "off" and q_max_h > 0:
-                    drained_note = _drain_cancel_decisions(files, sup_state)
-                    if files.cancel.exists() or drained_note is not None:
-                        tracker.result = None
-                        stop = {
-                            "kind": "cancel",
-                            "reason": _cancel_reason(files) or (f"Cancelled: {drained_note}" if drained_note else "Cancelled."),
-                            "nudge": None,
-                        }
-                        break
-
-                    now_ep = _now()
-                    turn_dur = time.monotonic() - turn_started_mono
-                    if turn_dur >= QUOTA_PROGRESS_RESET_S:
-                        quota_contradictions = 0
-                    elif quota_last_resume_at is not None and (now_ep - quota_last_resume_at) <= QUOTA_CONTRADICTION_WINDOW_S:
-                        quota_contradictions += 1
-                    else:
-                        quota_contradictions = 0
-
-                    if quota_started_at is None or quota_deadline is None:
-                        quota_started_at = now_ep
-                        quota_deadline = round(quota_started_at + q_max_h * 3600.0, 2)
-                        if spec.get("colab") is True:
-                            rem_h = remaining_budget_hours_for_job(
-                                state_dir, str(spec["job_id"]), float(spec.get("colab_budget_cu") or 20.0)
-                            )
-                            if rem_h is not None:
-                                b_until = round(now_ep + max(0.0, rem_h) * 3600.0, 2)
-                                if b_until < quota_deadline:
-                                    quota_deadline = b_until
-
-                    if quota_contradictions >= MAX_QUOTA_CONTRADICTIONS:
-                        quota_terminal_error = redact_emails(
-                            f"Quota exhausted: agy returned QUOTA_EXCEEDED {quota_contradictions} times "
-                            f"shortly after quota-wait resume; stopping automatic retries. {classified_q[1]}"
-                        )
-                        break
-                    if quota_resumes >= MAX_QUOTA_RESUMES_PER_ATTEMPT:
-                        quota_terminal_error = redact_emails(
-                            f"Quota exhausted: reached max {MAX_QUOTA_RESUMES_PER_ATTEMPT} automatic "
-                            f"quota resumes in this attempt. {classified_q[1]}"
-                        )
-                        break
-                    if now_ep >= quota_deadline:
-                        quota_terminal_error = redact_emails(
-                            f"Quota exhausted: cumulative quota wait cap ({q_max_h:g}h) reached. {classified_q[1]}"
-                        )
-                        break
-
-                    # Clear any open/acked stall alert before entering quota-wait PARKED.
-                    if (isinstance(sup_state["stall_alert"], dict)
-                            and sup_state["stall_alert"].get("state") in ("open", "acked")):
-                        cl_al = dict(sup_state["stall_alert"])
-                        cl_al["state"] = "cleared"
-                        cl_al["cleared_at"] = now_ep
-                        sup_state["stall_alert"] = cl_al
-                        sup_state["last_stall"] = _compact_last_stall(cl_al)
-                    sup_state["backstop_nudges"] = 0
-                    sup_state["wait_until_mono"] = None
-                    sup_state["alert_opened_mono"] = None
-                    _apply_queued_set_stall(files, sup_state)
-                    _drain_pending_decisions(
-                        files, sup_state, include_non_cancel=True, ignore_tag="quota cutoff (entering PARKED)",
-                    )
-
-                    error_reset_at = parse_quota_reset_epoch(err_blob, now_epoch=now_ep)
-                    backoff_until: Optional[float] = None
-                    if quota_contradictions > 0:
-                        base_bo = 60.0 if q_poll_s >= 5.0 else max(0.1, q_poll_s)
-                        bo_s = min(MAX_QUOTA_BACKOFF_S, max(q_poll_s, base_bo * (2 ** (quota_contradictions - 1))))
-                        backoff_until = round(now_ep + bo_s, 2)
-
-                    q_group = model_usage_group(attempt_model) or "gemini"
-                    q_conv = tracker.conversation_id if conv_lost_retried else (tracker.conversation_id or base_conversation_id)
-                    q_got_init = bool(tracker.turn_init_seen)
-                    q_wait_for = [{"quota": {"group": q_group, "model": attempt_model}}]
-                    q_summary = redact_emails(classified_q[1])[:240]
-                    q_pstate: dict[str, Any] = {
-                        "version": 1,
-                        "active": True,
-                        "kind": "quota",
-                        "reason": "quota",
-                        "attempt": job_attempt,
-                        "continues": continues,
-                        "attempts": list(attempts_list),
-                        "conversation_id": q_conv,
-                        "base_conversation_id": None if conv_lost_retried else (base_conversation_id or q_conv),
-                        "had_conversation": bool(q_conv and q_got_init),
-                        "had_turn_init": q_got_init,
-                        "orig_prompt_file": active_prompt_file,
-                        "orig_prompt_override": (pending_nudge_prompt if (not q_got_init and pending_nudge_prompt) else None),
-                        "initial_resume_id": initial_resume_id,
-                        "expected_conv": expected_conv,
-                        "session_upserted": session_upserted,
-                        "skip_session_upsert": skip_session_upsert,
-                        "since": now_ep,
-                        "until": quota_deadline,
-                        "poll_seconds": q_poll_s,
-                        "wait_for": q_wait_for,
-                        "summary": q_summary,
-                        "quota_started_at": quota_started_at,
-                        "quota_deadline": quota_deadline,
-                        "quota_max_hours": q_max_h,
-                        "quota_error_reset_at": error_reset_at,
-                        "quota_backoff_until": backoff_until,
-                        "quota_group": q_group,
-                        "quota_model": attempt_model,
-                        "quota": {},
-                        "quota_resumes": quota_resumes,
-                        "quota_seconds_total": quota_seconds_total,
-                        "quota_contradictions": quota_contradictions,
-                        "quota_last_resume_at": quota_last_resume_at,
-                        "park_count": park_count,
-                        "park_resumes": park_resumes,
-                        "parked_seconds_total": parked_seconds_total,
-                        "park_resume_models": list(park_resume_models),
-                        "model_switch_disabled": bool(model_switch_disabled),
-                        "resumes": resumes,
-                        "continue_requested_model": continue_requested_model,
-                        "continue_file": continue_file_name,
-                        "continue_model_recorded": continue_model_recorded,
-                        "continue_model_fallback": continue_model_fallback,
-                        "continue_actual_model": continue_actual_model,
-                        "executed_agy": executed_agy,
-                        "conv_lost_retried": conv_lost_retried,
-                        "conv_lost_occurred": conv_lost_occurred,
-                        "conv_forked_occurred": conv_forked_occurred,
-                        "last_check": None,
-                        "states": {"quota": "exhausted"},
-                        "poll_errors": 0,
-                        "wake_reason": None,
-                        "wake_by": None,
-                        "wake_note": None,
-                        "wake_message": None,
-                        "tracker": tracker.to_snapshot(),
-                        "sup_state": _serialize_sup_state(sup_state),
-                    }
-                    try:
-                        atomic_write_json(files.park_state, q_pstate)
-                    except OSError as exc:
-                        _append_runner_log(files, f"quota park aborted on park_state write error: {exc}")
-                        break
-
-                    if spec.get("session_key") and q_conv and not skip_session_upsert:
-                        try:
-                            if not session_upserted:
-                                srec = sessions.upsert(
-                                    spec["session_key"], q_conv, spec["model"],
-                                    spec["workspace_dir"], spec["job_id"], JobStatus.PARKED.value,
-                                    expected_conversation_id=expected_conv, increment_turn=True,
-                                )
-                                if srec is not None:
-                                    session_upserted = True
-                                    expected_conv = q_conv
-                            else:
-                                sessions.upsert(
-                                    spec["session_key"], q_conv, spec["model"],
-                                    spec["workspace_dir"], spec["job_id"], JobStatus.PARKED.value,
-                                    expected_conversation_id=expected_conv, increment_turn=False,
-                                    expected_last_job_id=spec["job_id"],
-                                )
-                            q_pstate["session_upserted"] = session_upserted
-                            q_pstate["expected_conv"] = expected_conv
-                            atomic_write_json(files.park_state, q_pstate)
-                        except (OSError, TimeoutError) as exc:
-                            _append_runner_log(files, f"sessions.json upsert at quota-park entry skipped: {exc}")
-
-                    tracker.begin_attempt()
-                    q_status_fields: dict[str, Any] = {
-                        "status": JobStatus.PARKED.value,
-                        "waiting_for": f"parked: waiting on {format_quota_summary(None, reset_at=error_reset_at)}",
-                        "active_tool": None,
-                        "current_model": None,
-                        "agy_pid": None,
-                        "agy_identity": None,
-                        "conversation_id": q_conv,
-                        "session_upserted": session_upserted,
-                        "expected_conv": expected_conv,
-                        "tool_calls": tracker.tool_calls,
-                        "tool_errors": tracker.tool_errors,
-                        "recent_trace": list(tracker.trace),
-                        "launch_commands": tracker.launches[-10:],
-                        "tokens": tracker.tokens,
-                        "resumes": resumes,
-                        "quota_resumes": quota_resumes,
-                        "quota_seconds_total": round(quota_seconds_total, 1),
-                        "parked": _build_status_parked(q_pstate),
-                        "stall_minutes": sup_state["stall_minutes"],
-                    }
-                    if park_count > 0:
-                        q_status_fields["park_count"] = park_count
-                    if park_resumes > 0:
-                        q_status_fields["park_resumes"] = park_resumes
-                    if parked_seconds_total > 0:
-                        q_status_fields["parked_seconds_total"] = round(parked_seconds_total, 1)
-                    if sup_state["stall_alert"] is not None:
-                        q_status_fields["stall_alert"] = dict(sup_state["stall_alert"])
-                    if sup_state["last_stall"] is not None:
-                        q_status_fields["last_stall"] = dict(sup_state["last_stall"])
-                    if sup_state["supervisor_log"]:
-                        q_status_fields["supervisor_log"] = list(sup_state["supervisor_log"])
-                    _safe_sw_update(sw, force=True, **q_status_fields)
-                    if sw.externally_terminated:
-                        externally_terminated = True
-                        _remove_park_state(files)
-                        break
-
-                    # Release ONLY the concurrency slot; KEEP session_lock, queue_entry, and runner.lock.
-                    locks.release_slot()
-                    _refresh_workstream_quiet(spec, rt, files)
-                    _append_runner_log(
-                        files,
-                        f"entered PARKED (quota-wait, group={q_group}, poll={q_poll_s}s, "
-                        f"deadline={quota_deadline}, reset_at={error_reset_at}, slot released, session lock kept)",
-                    )
-                    pending_park = q_pstate
-                    pending_park_just_entered = True
+                q_res = _enter_quota_park(classified_q, err_blob, attempt_model, turn_started_mono)
+                if q_res == "break":
+                    break
+                if q_res == "parked":
                     continue
 
         if stop_kind != "nudge":
@@ -4694,7 +5524,7 @@ def _execute(
         prefix = f"Resume #{resumes}: " if resumes else (f"Park resume #{park_resumes}: " if park_resumes else "")
         status, error = JobStatus.FAILED, redact_emails(f"{prefix}{spawn_error}")
     else:
-        status, error = _final_status(stop, tracker, attempt_stderr, returncode, files)
+        status, error = _final_status(stop, tracker, attempt_stderr, returncode, files, engine_now)
         if error:
             error = redact_emails(error)
     if status == JobStatus.FAILED and last_park_context is not None and error and _CONV_LOST_RE.search(error):
@@ -4717,6 +5547,7 @@ def _execute(
             and status == JobStatus.SUCCESS
             and isinstance(verification, dict)
             and verification.get("ok") is True
+            and engine_now == ENGINE_AGY
             and agy_version):
         try:
             atomic_write_json(known_good_file, {
@@ -4819,6 +5650,7 @@ def _execute(
         "current_model": None,
         "parked": None,
     }
+    commit_fields.update(_engine_status_fields(_select_attempt_model()))
     if attempts_final:
         commit_fields["attempts"] = attempts_final
     if quota_resumes > 0:
@@ -4882,6 +5714,7 @@ def _execute(
                     spec["session_key"], final_conv_id, spec["model"], spec["workspace_dir"],
                     spec["job_id"], status.value, expected_conversation_id=expected_conv,
                     increment_turn=False, expected_last_job_id=spec["job_id"],
+                    **_sess_kw(),
                 )
             else:
                 cur_s = sessions.get(spec["session_key"])
@@ -4896,6 +5729,7 @@ def _execute(
                         spec["session_key"], final_conv_id, spec["model"], spec["workspace_dir"],
                         spec["job_id"], status.value, expected_conversation_id=expected_conv,
                         increment_turn=(job_attempt == 1),
+                        **_sess_kw(),
                     )
         except (OSError, TimeoutError) as exc:
             _append_runner_log(files, f"sessions.json upsert after commit failed: {exc}")
@@ -5038,7 +5872,8 @@ _STOP_STATUS = {
 
 
 def _final_status(stop: dict[str, Any], tracker: StreamTracker, stderr_text: str,
-                  returncode: Optional[int], files: JobFiles) -> tuple[JobStatus, Optional[str]]:
+                  returncode: Optional[int], files: JobFiles, engine: str = ENGINE_AGY
+                  ) -> tuple[JobStatus, Optional[str]]:
     kind, reason = stop.get("kind"), stop.get("reason")
     result = tracker.result or {}
     result_status = str(result.get("status", "")).upper()
@@ -5049,7 +5884,7 @@ def _final_status(stop: dict[str, Any], tracker: StreamTracker, stderr_text: str
     if kind == "config":
         return JobStatus.FAILED, f"Configuration problem: {reason}"
     if kind == "breaker":
-        return JobStatus.CIRCUIT_BROKEN, (f"Circuit breaker: {reason}. agy was stopped; see "
+        return JobStatus.CIRCUIT_BROKEN, (f"Circuit breaker: {reason}. {engine} was stopped; see "
                                           f"{files.stream.as_posix()}. Resume the session with a corrected "
                                           "brief or diagnose first.")
     if kind == "stall":
@@ -5058,14 +5893,14 @@ def _final_status(stop: dict[str, Any], tracker: StreamTracker, stderr_text: str
         return JobStatus.TIMEOUT, reason
     # classify on error channels only: the agent's own text may discuss quotas or OAuth
     err_text = " ".join(str(x) for x in (result.get("error"), stderr_text, " ".join(tracker.step_errors)) if x)
-    classified = classify_failure(err_text)
+    classified = classify_failure(err_text, engine)
     if classified:
         return classified
     if "TIMEOUT" in result_status or "DEADLINE" in result_status:
-        return JobStatus.TIMEOUT, f"agy reported timeout status ({result_status})."
+        return JobStatus.TIMEOUT, f"{engine} reported timeout status ({result_status})."
     detail = (str(result.get("error") or "").strip() or (tracker.step_errors[-1] if tracker.step_errors else "")
-              or stderr_text[-500:].strip() or f"agy exited with code {returncode} without a SUCCESS result.")
-    return JobStatus.FAILED, f"agy failed: {detail}"
+              or stderr_text[-500:].strip() or f"{engine} exited with code {returncode} without a SUCCESS result.")
+    return JobStatus.FAILED, f"{engine} failed: {detail}"
 
 
 def write_full_result(files: JobFiles, spec: dict[str, Any], status: dict[str, Any],
@@ -5084,7 +5919,16 @@ def write_full_result(files: JobFiles, spec: dict[str, Any], status: dict[str, A
         "priority": normalize_priority_safe(spec.get("priority") or status.get("priority")),
         "session_key": spec.get("session_key"),
         "conversation_id": status.get("conversation_id"),
+        "engine": status.get("engine") or spec.get("engine") or ENGINE_AGY,
     }
+    if status.get("engine_model"):
+        payload["engine_model"] = status["engine_model"]
+    if isinstance(status.get("conversations"), dict) and len(status["conversations"]) > 1:
+        payload["conversations"] = dict(status["conversations"])
+    if isinstance(status.get("engine_switches"), list) and status["engine_switches"]:
+        payload["engine_switches"] = [dict(x) for x in status["engine_switches"][-5:] if isinstance(x, dict)]
+    if isinstance(status.get("token_usage"), dict) and status["token_usage"]:
+        payload["token_usage"] = dict(status["token_usage"])
     if status.get("continues"):
         payload["continues"] = int(status["continues"])
     if isinstance(status.get("attempts"), list) and status["attempts"]:
@@ -5283,6 +6127,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                             str(spec.get("workspace_dir") or ""), str(spec["job_id"]), JobStatus.FAILED.value,
                             expected_conversation_id=st.get("expected_conv") or str(st["conversation_id"]),
                             increment_turn=False, expected_last_job_id=str(spec["job_id"]),
+                            engine=str(st.get("engine")) if st.get("engine") else None,
                         )
                     except Exception:
                         pass

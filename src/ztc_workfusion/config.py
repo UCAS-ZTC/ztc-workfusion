@@ -12,6 +12,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
+from .engines import (DEFAULT_CODEX_MAX_CONCURRENT, DEFAULT_CODEX_MODELS, MAX_CODEX_CONCURRENT_CAP,
+                      engine_for_model, parse_codex_models)
+
 # <repo>/src/ztc_workfusion/config.py -> parents[2] is <repo>
 PACKAGE_ROOT = Path(__file__).resolve().parents[2]
 
@@ -563,6 +566,61 @@ def _optional_path_from_env(name: str) -> Optional[Path]:
     return Path(raw).expanduser()
 
 
+def resolve_native_codex(candidate: Optional[str]) -> Optional[str]:
+    """Resolve a `codex` path to the native executable.
+
+    On Windows the npm install exposes shims (`codex`, `codex.cmd`, `codex.ps1`) that start node, which starts
+    `vendor/<triple>/bin/codex.exe`. Running the native binary directly keeps the worker pid = the agent process
+    and avoids cmd.exe re-parsing arguments. Returns None when nothing usable is found.
+    """
+    if not candidate:
+        return None
+    p = Path(candidate)
+    if p.suffix.lower() == ".exe" or (os.name != "nt" and p.suffix == "" and p.is_file()
+                                       and not _looks_like_node_shim(p)):
+        return str(p) if p.exists() else None
+    if p.suffix.lower() == ".py":
+        return str(p)
+    base = p.parent
+    arch = "arm64" if "arm" in (os.environ.get("PROCESSOR_ARCHITECTURE", "") or "").lower() else "x64"
+    triple = "aarch64-pc-windows-msvc" if arch == "arm64" else "x86_64-pc-windows-msvc"
+    if os.name != "nt":  # pragma: no cover - this tool runs on Windows; keep a simple POSIX fallback
+        return str(p) if p.exists() else None
+    pkg = base / "node_modules" / "@openai" / "codex"
+    for vendor in (pkg / "node_modules" / "@openai" / f"codex-win32-{arch}" / "vendor",
+                   pkg / "vendor"):
+        exe = vendor / triple / "bin" / "codex.exe"
+        if exe.is_file():
+            return str(exe)
+    return None
+
+
+def _looks_like_node_shim(p: Path) -> bool:
+    try:
+        head = p.read_bytes()[:256]
+    except OSError:
+        return False
+    return head.startswith(b"#!") and (b"node" in head or b"basedir" in head)
+
+
+def resolve_default_codex_bin() -> Optional[str]:
+    """`ZTC_WF_CODEX` (path to codex.exe or to an npm shim) -> `codex` on PATH; never hard-coded."""
+    env_bin = os.environ.get("ZTC_WF_CODEX", "").strip()
+    if env_bin.lower() in {"off", "none", "-"}:
+        return None
+    if env_bin:
+        # Never run an npm .cmd/.ps1 shim on Windows: cmd.exe would re-parse the argv (quotes, `&` in paths) and
+        # the job object would hold cmd.exe instead of codex. No native binary found = codex unavailable.
+        return resolve_native_codex(env_bin) or (env_bin if os.name != "nt" else None)
+    for name in ("codex.cmd", "codex.exe", "codex"):
+        found = shutil.which(name)
+        if found:
+            native = resolve_native_codex(found)
+            if native:
+                return native
+    return None
+
+
 def resolve_default_agy_bin() -> str:
     """Resolve the unmodified local Antigravity CLI executable."""
     env_bin = os.environ.get("ZTC_WF_AGY_BIN", "").strip()
@@ -578,6 +636,12 @@ class WorkfusionConfig:
     """Immutable server configuration. Runners receive the parts they need through spec.json."""
 
     agy_bin: str = field(default_factory=resolve_default_agy_bin)
+    # Second engine (v1.6.0+): OpenAI Codex CLI (ChatGPT sign-in). None = not installed / disabled.
+    codex_bin: Optional[str] = field(default_factory=resolve_default_codex_bin)
+    # argv prefix replacing codex_bin; used by the tests ([python, fake_codex.py]).
+    codex_command_prefix: Optional[tuple[str, ...]] = None
+    codex_models: tuple[str, ...] = DEFAULT_CODEX_MODELS
+    codex_max_concurrent: int = DEFAULT_CODEX_MAX_CONCURRENT
     # argv prefix replacing agy_bin; used by the tests ([python, fake_agy.py]).
     agy_command_prefix: Optional[tuple[str, ...]] = None
     # Interpreter for detached runners and the `wait` CLI (the venv python when launched by uv).
@@ -650,6 +714,11 @@ class WorkfusionConfig:
     def __post_init__(self) -> None:
         clamped = max(1, min(int(self.max_concurrent_jobs), MAX_CONCURRENT_CAP))
         object.__setattr__(self, "max_concurrent_jobs", clamped)
+        object.__setattr__(
+            self, "codex_max_concurrent", max(1, min(int(self.codex_max_concurrent), MAX_CODEX_CONCURRENT_CAP))
+        )
+        cdx = tuple(m for m in parse_codex_models(",".join(self.codex_models), default=()) if m not in self.allowed_models)
+        object.__setattr__(self, "codex_models", cdx)
         if isinstance(self.reserved_slots, bool):
             raise ValueError(f"reserved_slots must be a non-negative integer, got {self.reserved_slots!r}.")
         try:
@@ -898,13 +967,33 @@ class WorkfusionConfig:
     def agy_argv(self) -> list[str]:
         return list(self.agy_command_prefix) if self.agy_command_prefix else [self.agy_bin]
 
+    def codex_argv(self) -> Optional[list[str]]:
+        if self.codex_command_prefix:
+            return list(self.codex_command_prefix)
+        if not self.codex_bin:
+            return None
+        p = Path(self.codex_bin)
+        if p.suffix.lower() == ".py":
+            return [self.python_exe, str(p)]
+        return [str(p)]
+
+    @property
+    def all_models(self) -> tuple[str, ...]:
+        """Every accepted model id: Gemini (agy) whitelist first, then the codex whitelist."""
+        return tuple(self.allowed_models) + tuple(m for m in self.codex_models if m not in self.allowed_models)
+
+    def engine_for(self, model: Optional[str]) -> str:
+        return engine_for_model(model or self.default_model, agy_models=self.allowed_models,
+                                codex_models=self.codex_models)
+
     # ---- validation ----------------------------------------------------
     def validate_model(self, model: Optional[str]) -> str:
         chosen = (model or self.default_model).strip()
-        if chosen not in self.allowed_models:
+        if chosen not in self.all_models:
+            hint = "" if self.codex_models else " (GPT/codex models are enabled via ZTC_WF_CODEX_MODELS)"
             raise ValueError(
                 f"Unsupported model '{chosen}'. ztc-workfusion strictly allows only: "
-                f"{', '.join(self.allowed_models)}."
+                f"{', '.join(self.all_models)}{hint}."
             )
         return chosen
 
@@ -946,6 +1035,10 @@ class WorkfusionConfig:
         mcp_cfg_env = os.environ.get("ZTC_WF_AGY_MCP_CONFIG", "").strip()
         return cls(
             agy_bin=resolve_default_agy_bin(),
+            codex_bin=resolve_default_codex_bin(),
+            codex_models=parse_codex_models(os.environ.get("ZTC_WF_CODEX_MODELS")),
+            codex_max_concurrent=_env_int("ZTC_WF_CODEX_MAX_CONCURRENT", DEFAULT_CODEX_MAX_CONCURRENT, 1,
+                                          MAX_CODEX_CONCURRENT_CAP),
             default_model=default_model,
             allowed_ssh_hosts=allowed_hosts,
             default_ssh_hosts=default_hosts,

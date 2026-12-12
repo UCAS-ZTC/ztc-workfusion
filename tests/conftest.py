@@ -20,6 +20,11 @@ def _ignore_machine_local_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -
     # Isolate tests from any real ~/.config/colab-cli sessions.json or operator Colab/rclone env vars.
     monkeypatch.setenv("ZTC_WF_COLAB_CLI_CONFIG", str(tmp_path / "_no_colab_sessions.json"))
     monkeypatch.setenv("ZTC_WF_RCLONE", "off")
+    # Never reach a real OpenAI Codex CLI from the tests (codex tests pass a fake via codex_command_prefix).
+    monkeypatch.setenv("ZTC_WF_CODEX", "off")
+    for _ck in ("ZTC_WF_CODEX_MODELS", "ZTC_WF_CODEX_MAX_CONCURRENT", "ZTC_WF_CODEX_AUTH_RETRY_S",
+                "OPENAI_API_KEY", "CODEX_API_KEY"):
+        monkeypatch.delenv(_ck, raising=False)
     for _k in (
         "ZTC_WF_COLAB_CLI",
         "ZTC_WF_COLAB_PYTHON",

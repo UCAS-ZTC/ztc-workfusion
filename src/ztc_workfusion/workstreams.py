@@ -291,6 +291,7 @@ def _build_turn_record(
         "outcome": outcome,
         "priority": prio,
         "model": st.get("model") or (spec.get("model") if isinstance(spec, dict) else None),
+        "engine": st.get("engine") or (spec.get("engine") if isinstance(spec, dict) else None) or "agy",
         "brief_template": bt_out,
         "summary": summary,
         "numbers": numbers,

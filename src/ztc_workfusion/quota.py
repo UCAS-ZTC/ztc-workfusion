@@ -82,8 +82,11 @@ def _clean_text(text: Any, max_chars: int = 600) -> str:
     return s
 
 
-def model_usage_group(model: Optional[str]) -> Optional[str]:
-    """Map an active `agy` model id to its `agy usage` quota group (`'gemini'`, `'3p'`, or None)."""
+def model_usage_group(model: Optional[str], engine: Optional[str] = None) -> Optional[str]:
+    """Map an active model id to its quota group: `'codex'` for the codex engine (ChatGPT account limits),
+    else the `agy usage` group (`'gemini'`, `'3p'`, or None)."""
+    if engine == "codex":
+        return "codex"
     m = str(model or "").strip().lower()
     if not m:
         return None
@@ -137,6 +140,58 @@ def parse_quota_reset_epoch(err_text: str, *, now_epoch: Optional[float] = None)
     return None
 
 
+# Non-numeric "remaining" values that mean the window has no limit (agy 1.5.x prints `disabled` for the
+# Gemini 5-hour window on accounts that only have a weekly limit).
+_NO_LIMIT_VALUES = frozenset({"disabled", "unlimited", "none", "n/a", "na", "no limit", "off", "-", "--", "inf",
+                              "infinity", "not applicable"})
+_NO_LIMIT_WORD_RE = re.compile(r"\b(?:disabled|unlimited|no\s+limit|n/a)\b", re.IGNORECASE)
+
+
+def _is_no_limit_value(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    v = " ".join(value.strip().lower().split())
+    return v in _NO_LIMIT_VALUES
+
+
+def _usage_verdict(
+    *,
+    group: str,
+    five_pct: Optional[float],
+    week_pct: Optional[float],
+    five_reset: Optional[str],
+    week_reset: Optional[str],
+    five_disabled: bool,
+    week_disabled: bool,
+    error_text: str,
+) -> dict[str, Any]:
+    """Fail-closed verdict: each window must be a parsed percentage or explicitly limitless (`disabled`), and at
+    least one window must carry a number. `available` needs every limited window > 0."""
+    five_ok = five_pct is not None or five_disabled
+    week_ok = week_pct is not None or week_disabled
+    ok = five_ok and week_ok and (five_pct is not None or week_pct is not None)
+    avail = bool(
+        ok
+        and (five_pct is None or five_pct > 0.0)
+        and (week_pct is None or week_pct > 0.0)
+    )
+    out: dict[str, Any] = {
+        "ok": ok,
+        "available": avail,
+        "group": group,
+        "five_hour_pct": five_pct,
+        "weekly_pct": week_pct,
+        "five_hour_reset": five_reset,
+        "weekly_reset": week_reset,
+        "error": None if ok else error_text,
+    }
+    if five_disabled and five_pct is None:
+        out["five_hour_disabled"] = True
+    if week_disabled and week_pct is None:
+        out["weekly_disabled"] = True
+    return out
+
+
 def _group_matches(group_label: str, want_group: str) -> bool:
     gl = group_label.strip().lower()
     if want_group == "gemini":
@@ -181,6 +236,8 @@ def _parse_usage_json(raw: str, *, group: str) -> Optional[dict[str, Any]]:
     week_pct: Optional[float] = None
     five_reset: Optional[str] = None
     week_reset: Optional[str] = None
+    five_disabled = False
+    week_disabled = False
     for g in groups:
         if not isinstance(g, dict):
             continue
@@ -201,28 +258,28 @@ def _parse_usage_json(raw: str, *, group: str) -> Optional[dict[str, Any]]:
                 pct_val = round(max(0.0, min(100.0, float(frac) * 100.0)), 2)
             rst = b.get("reset_time")
             rst_s = rst.strip() if isinstance(rst, str) and _ISO_UTC_RE.fullmatch(rst.strip()) else None
+            no_limit = pct_val is None and (
+                b.get("disabled") is True or _is_no_limit_value(b.get("status")) or _is_no_limit_value(frac)
+            )
             if win in ("5h", "five_hour", "five-hour") or "five hour" in bname or "5-hour" in bname:
                 if pct_val is not None:
                     five_pct = pct_val
+                elif no_limit:
+                    five_disabled = True
                 if rst_s:
                     five_reset = rst_s
             elif win == "weekly" or "weekly" in bname:
                 if pct_val is not None:
                     week_pct = pct_val
+                elif no_limit:
+                    week_disabled = True
                 if rst_s:
                     week_reset = rst_s
-    ok = five_pct is not None and week_pct is not None
-    avail = bool(ok and (five_pct or 0.0) > 0.0 and (week_pct or 0.0) > 0.0)
-    return {
-        "ok": ok,
-        "available": avail,
-        "group": group,
-        "five_hour_pct": five_pct,
-        "weekly_pct": week_pct,
-        "five_hour_reset": five_reset,
-        "weekly_reset": week_reset,
-        "error": None if ok else f"missing {group} 5h/weekly quota percentages in usage JSON",
-    }
+    return _usage_verdict(
+        group=group, five_pct=five_pct, week_pct=week_pct, five_reset=five_reset, week_reset=week_reset,
+        five_disabled=five_disabled, week_disabled=week_disabled,
+        error_text=f"missing {group} 5h/weekly quota percentages in usage JSON",
+    )
 
 
 def parse_agy_usage(stdout: str, *, group: str = "gemini") -> dict[str, Any]:
@@ -259,6 +316,8 @@ def parse_agy_usage(stdout: str, *, group: str = "gemini") -> dict[str, Any]:
     week_pct: Optional[float] = None
     five_reset: Optional[str] = None
     week_reset: Optional[str] = None
+    five_disabled = False
+    week_disabled = False
     in_section = False
 
     for raw_ln in stripped.splitlines():
@@ -276,16 +335,23 @@ def parse_agy_usage(stdout: str, *, group: str = "gemini") -> dict[str, Any]:
             rst_src = parts[3] if len(parts) > 3 else rest
             m_pct = _PCT_RE.search(pct_src) or _PCT_RE.search(rest)
             m_rst = _ISO_UTC_RE.search(rst_src)
+            is_five = "five hour" in label or "5-hour" in label or "5 hour" in label or "5h" in label
+            is_week = (not is_five) and "weekly" in label
             if m_pct:
                 val = float(m_pct.group(1))
-                if "five hour" in label or "5-hour" in label or "5 hour" in label or "5h" in label:
+                if is_five:
                     five_pct = val
                     if m_rst:
                         five_reset = m_rst.group(0)
-                elif "weekly" in label:
+                elif is_week:
                     week_pct = val
                     if m_rst:
                         week_reset = m_rst.group(0)
+            elif _is_no_limit_value(pct_src):
+                if is_five:
+                    five_disabled = True
+                elif is_week:
+                    week_disabled = True
             continue
 
         # Whitespace-separated or sectioned fallback
@@ -303,6 +369,11 @@ def parse_agy_usage(stdout: str, *, group: str = "gemini") -> dict[str, Any]:
         ll = ln.lower()
         m_pct = _PCT_RE.search(ln)
         if not m_pct:
+            if _NO_LIMIT_WORD_RE.search(ll):
+                if "five hour" in ll or "5-hour" in ll or "5 hour" in ll or "5h" in ll:
+                    five_disabled = True
+                elif "weekly" in ll:
+                    week_disabled = True
             continue
         val = float(m_pct.group(1))
         m_rst = _ISO_UTC_RE.search(ln)
@@ -315,18 +386,11 @@ def parse_agy_usage(stdout: str, *, group: str = "gemini") -> dict[str, Any]:
             if m_rst:
                 week_reset = m_rst.group(0)
 
-    ok = five_pct is not None and week_pct is not None
-    avail = bool(ok and (five_pct or 0.0) > 0.0 and (week_pct or 0.0) > 0.0)
-    return {
-        "ok": ok,
-        "available": avail,
-        "group": group,
-        "five_hour_pct": five_pct,
-        "weekly_pct": week_pct,
-        "five_hour_reset": five_reset,
-        "weekly_reset": week_reset,
-        "error": None if ok else f"could not parse {group} 5h and weekly limits from agy usage",
-    }
+    return _usage_verdict(
+        group=group, five_pct=five_pct, week_pct=week_pct, five_reset=five_reset, week_reset=week_reset,
+        five_disabled=five_disabled, week_disabled=week_disabled,
+        error_text=f"could not parse {group} 5h and weekly limits from agy usage",
+    )
 
 
 def probe_agy_usage(
@@ -547,6 +611,8 @@ def format_quota_summary(quota: Optional[dict[str, Any]], *, reset_at: Optional[
         wp = quota.get("weekly_pct")
         if isinstance(fp, (int, float)) and not isinstance(fp, bool):
             bits.append(f"5h={fp:g}%")
+        elif quota.get("five_hour_disabled") is True:
+            bits.append("5h=no limit")
         if isinstance(wp, (int, float)) and not isinstance(wp, bool):
             bits.append(f"weekly={wp:g}%")
     if isinstance(reset_at, (int, float)) and not isinstance(reset_at, bool) and math.isfinite(float(reset_at)):
@@ -557,6 +623,9 @@ def format_quota_summary(quota: Optional[dict[str, Any]], *, reset_at: Optional[
                 bits.append(f"resets ~{mins // 60}h{mins % 60:02d}m")
             else:
                 bits.append(f"resets ~{max(1, mins)}m")
+    is_codex = isinstance(quota, dict) and quota.get("group") == "codex"
+    if is_codex:
+        bits.insert(0, "codex/ChatGPT usage limit")
     if bits:
         return f"quota ({', '.join(bits)})"
     return "quota (waiting for Gemini quota)"
@@ -707,3 +776,125 @@ def build_conv_lost_recovery_document(
         "",
     ])
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------- codex (ChatGPT account) usage limits
+
+# Codex has no scriptable usage command: a codex quota-wait wakes at the reset time parsed from the error text
+# ("... try again at 8:41 PM." / "... try again at Dec 16th, 2026 1:13 PM." / "try again in 2 hours"), else after
+# a capped backoff (30 min, 1 h, 2 h, 4 h, 4 h, ...). The latest reset and backoff level are shared by all codex
+# jobs through `<state_dir>/codex_quota.json` because the limit belongs to the ChatGPT account, not to a job.
+CODEX_BACKOFF_BASE_S: float = 1800.0
+CODEX_BACKOFF_MAX_S: float = 4 * 3600.0
+_TRY_AGAIN_IN_RE = re.compile(
+    r"try\s+again\s+in\s+"
+    r"(?:(?P<days>\d+)\s*d(?:ays?)?[\s,]*)?"
+    r"(?:(?P<hours>\d+)\s*h(?:ours?|rs?)?[\s,]*)?"
+    r"(?:(?P<mins>\d+)\s*m(?:in(?:utes?|s)?)?[\s,]*)?"
+    r"(?:(?P<secs>\d+(?:\.\d+)?)\s*s(?:ec(?:onds?|s)?)?)?",
+    re.IGNORECASE,
+)
+_TRY_AGAIN_AT_RE = re.compile(
+    r"try\s+again\s+at\s+"
+    r"(?:(?P<mon>[A-Za-z]{3,9})\.?\s+(?P<day>\d{1,2})(?:st|nd|rd|th)?,?\s+(?P<year>20\d{2}),?\s+)?"
+    r"(?P<hour>\d{1,2}):(?P<minute>\d{2})\s*(?P<ampm>[AaPp]\.?[Mm]\.?)?",
+)
+_MONTHS = {m: i for i, m in enumerate(
+    ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"), start=1)}
+
+
+def parse_codex_reset_epoch(err_text: str, *, now_epoch: Optional[float] = None) -> Optional[float]:
+    """Reset epoch from a codex usage-limit message (local wall-clock times), else the generic parser."""
+    from datetime import datetime, timedelta
+
+    if not isinstance(err_text, str) or not err_text.strip():
+        return None
+    now = time.time() if now_epoch is None else float(now_epoch)
+    cleaned = _ANSI_RE.sub(" ", err_text)
+    m_in = _TRY_AGAIN_IN_RE.search(cleaned)
+    if m_in and any(m_in.group(k) for k in ("days", "hours", "mins", "secs")):
+        total = (int(m_in.group("days") or 0) * 86400 + int(m_in.group("hours") or 0) * 3600
+                 + int(m_in.group("mins") or 0) * 60 + float(m_in.group("secs") or 0))
+        if 0 < total <= 30 * 86400:
+            return round(now + total, 2)
+    m_at = _TRY_AGAIN_AT_RE.search(cleaned)
+    if m_at:
+        hour = int(m_at.group("hour"))
+        minute = int(m_at.group("minute"))
+        ampm = (m_at.group("ampm") or "").replace(".", "").lower()
+        if ampm == "pm" and hour < 12:
+            hour += 12
+        elif ampm == "am" and hour == 12:
+            hour = 0
+        if 0 <= hour <= 23 and 0 <= minute <= 59:
+            base = datetime.fromtimestamp(now)  # codex prints the local time of the machine
+            try:
+                if m_at.group("year"):
+                    mon = _MONTHS.get(m_at.group("mon")[:3].lower())
+                    if mon is None:
+                        raise ValueError("month")
+                    cand = datetime(int(m_at.group("year")), mon, int(m_at.group("day")), hour, minute)
+                    ts = cand.timestamp()
+                else:
+                    cand = base.replace(hour=hour, minute=minute, second=0, microsecond=0)
+                    ts = cand.timestamp()
+                    if ts < now - 3600.0:
+                        ts = (cand + timedelta(days=1)).timestamp()  # an earlier clock time means tomorrow
+                    elif ts < now:
+                        ts = now + 60.0  # "8:41 PM" printed seconds ago: retry shortly
+                if now - 3600.0 <= ts <= now + 30 * 86400:
+                    return round(max(ts, now + 1.0), 2)
+            except (ValueError, OverflowError, OSError):
+                pass
+    return parse_quota_reset_epoch(cleaned, now_epoch=now)
+
+
+def codex_backoff_seconds(level: int) -> float:
+    """Capped exponential backoff for codex quota waits without a parsed reset time (level >= 1)."""
+    lv = max(1, int(level))
+    return float(min(CODEX_BACKOFF_MAX_S, CODEX_BACKOFF_BASE_S * (2 ** min(lv - 1, 10))))
+
+
+def read_codex_quota_state(state_dir: Path) -> dict[str, Any]:
+    data = read_json(Path(state_dir) / "codex_quota.json", default=None)
+    return dict(data) if isinstance(data, dict) else {}
+
+
+def record_codex_quota_event(
+    state_dir: Path,
+    locks_dir: Path,
+    *,
+    kind: str,
+    reset_at: Optional[float] = None,
+    now_epoch: Optional[float] = None,
+) -> dict[str, Any]:
+    """Update the shared codex quota record. `kind`: `limit` (a turn hit the usage limit) or `ok` (a codex
+    turn completed). Returns the new record: {reset_at, backoff_level, last_limit_at, last_ok_at}."""
+    now = time.time() if now_epoch is None else float(now_epoch)
+    path = Path(state_dir) / "codex_quota.json"
+    try:
+        with FileLock(Path(locks_dir) / "codex_quota.lock"):
+            cur = read_json(path, default=None)
+            rec = dict(cur) if isinstance(cur, dict) else {}
+            if kind == "ok":
+                rec["last_ok_at"] = round(now, 2)
+                rec["backoff_level"] = 0
+                rec["reset_at"] = None
+            else:
+                lvl = int(rec.get("backoff_level") or 0)
+                last_ok = rec.get("last_ok_at")
+                last_lim = rec.get("last_limit_at")
+                # A new limit hit after a success starts a fresh backoff ladder.
+                if isinstance(last_ok, (int, float)) and isinstance(last_lim, (int, float)) and last_ok > last_lim:
+                    lvl = 0
+                rec["backoff_level"] = lvl + 1
+                rec["last_limit_at"] = round(now, 2)
+                old_reset = rec.get("reset_at")
+                if isinstance(reset_at, (int, float)) and math.isfinite(float(reset_at)) and reset_at > now:
+                    rec["reset_at"] = round(float(reset_at), 2)
+                elif not (isinstance(old_reset, (int, float)) and old_reset > now):
+                    rec["reset_at"] = None
+            atomic_write_json(path, rec)
+            return rec
+    except (OSError, TimeoutError):
+        return read_codex_quota_state(state_dir)

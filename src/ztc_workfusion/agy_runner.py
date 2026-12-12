@@ -955,9 +955,14 @@ _QUOTA_PATTERNS = ("quota exceeded", "quota reached", "individual quota", "excee
                    "http 429", "status 429", "code 429", "too many requests")
 
 
-def classify_failure(text: str) -> Optional[tuple[JobStatus, str]]:
+def classify_failure(text: str, engine: Optional[str] = None) -> Optional[tuple[JobStatus, str]]:
+    """Classify an error-channel text (never the agent's own text). `engine='codex'` uses the codex patterns."""
     from .quota import redact_emails
 
+    if engine == "codex":
+        from .codex_runner import classify_codex_failure
+
+        return classify_codex_failure(text)
     scrubbed = redact_emails(text or "")
     lower = scrubbed.lower()
     if any(p in lower for p in _AUTH_PATTERNS):

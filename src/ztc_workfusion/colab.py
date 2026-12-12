@@ -3194,6 +3194,32 @@ def _record_activity(config: WorkfusionConfig, session_name: str, *, busy_only: 
         pass
 
 
+def touch_job_runtimes_activity(config: WorkfusionConfig, job_id: str) -> int:
+    """Restart the idle clock of every live runtime owned by `job_id` (park wake / engine handover).
+
+    A PARKED job's runtimes are exempt from idle reaping, but their `last_activity_at` stays at the moment the
+    job parked; without this touch the first reaper pass after the wake sees hours of "idle" and stops a runtime
+    whose results were never pulled. Returns the number of runtimes touched; never raises.
+    """
+    if not job_id:
+        return 0
+    now = round(time.time(), 2)
+    n = 0
+    try:
+        with _ordered_lock(config.colab_runtimes_lock, _LOCK_LEVEL_RUNTIMES, timeout=10.0):
+            reg = _load_registry_unlocked(config.colab_runtimes_file)
+            for rec in reg["runtimes"].values():
+                if (isinstance(rec, dict) and str(rec.get("job_id") or "") == str(job_id)
+                        and rec.get("state") in ("active", "creating")):
+                    rec["last_activity_at"] = now
+                    n += 1
+            if n:
+                _save_registry_unlocked(config.colab_runtimes_file, reg)
+    except (OSError, TimeoutError, KeyError, TypeError):
+        return 0
+    return n
+
+
 def _runtime_idle_minutes(rec: dict[str, Any], now_epoch: float) -> float:
     ref = max(
         float(rec.get("last_activity_at") or 0.0),
@@ -4337,7 +4363,8 @@ def reconcile_and_reap(
 
             # Non-parked QUEUED / RUNNING job: check if runner died unexpectedly.
             if not r_alive:
-                created_at = float(jst.get("created_at") or 0.0)
+                # A reopened job (continue / engine handover) gets the same start grace as a new one.
+                created_at = max(float(jst.get("created_at") or 0.0), float(jst.get("reopened_at") or 0.0))
                 if jst.get("runner_started_at") or (created_at > 0.0 and (now - created_at) > RUNNER_START_GRACE_S):
                     to_stop.append((rname, ep, "owner_runner_dead"))
                     continue

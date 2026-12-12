@@ -22,10 +22,12 @@ from typing import Any, Callable, Iterable, Optional
 import ztc_workfusion
 from . import claude_origin
 from .agy_runner import build_prompt_document, normalize_fuse_mode, probe_agy_version
+from .codex_runner import probe_codex_login, probe_codex_version
+from .engines import ENGINE_AGY, ENGINE_CODEX
 from .brief_templates import expand_brief_template
 from .colab import (colab_cli_available, colab_status_summary, freeze_policy_on_submit,
                     job_cu_spent, job_has_active_runtimes, policy_to_runtime_dict,
-                    reap_job_runtimes, reopen_job_colab_lease)
+                    reap_job_runtimes, reopen_job_colab_lease, touch_job_runtimes_activity)
 from .colab_rclone import check_data_drive_health
 from .config import (DEFAULT_COLAB_BUDGET_CU, DEFAULT_PRIORITY, FUSE_MIN_TIMEOUT_S, LOCAL_ENV_STATE,
                      MAX_STALL_MINUTES, MIN_STALL_MINUTES, PACKAGE_ROOT, WorkfusionConfig,
@@ -482,6 +484,8 @@ class JobManager:
             pstate.get("expected_conv") if isinstance(pstate, dict) and pstate.get("expected_conv")
             else st_data.get("expected_conv")
         ) or conv.strip()
+        eng_e = (pstate.get("engine") if isinstance(pstate, dict) and pstate.get("engine")
+                 else st_data.get("engine"))
         try:
             self.sessions.upsert(
                 str(sp["session_key"]),
@@ -493,6 +497,7 @@ class JobManager:
                 expected_conversation_id=exp_conv,
                 increment_turn=False,
                 expected_last_job_id=job_id,
+                engine=str(eng_e) if isinstance(eng_e, str) and eng_e else None,
             )
         except (OSError, TimeoutError):
             pass
@@ -789,7 +794,41 @@ class JobManager:
             "quota_poll_seconds": c.quota_poll_seconds,
             "quota_max_hours": c.quota_max_hours,
             "quota_resume_gap_seconds": c.quota_resume_gap_seconds,
+            # v1.6 second engine (OpenAI Codex CLI): frozen per job like the agy settings above.
+            "codex_argv": c.codex_argv() or [],
+            "codex_models": list(c.codex_models),
+            "codex_max_concurrent": c.codex_max_concurrent,
         }
+
+    def _handover_precheck(self, job_id: str, files: JobFiles, spec: dict[str, Any]) -> Optional[str]:
+        """Refusals of a quota-park engine handover that can be decided while the parked runner still runs
+        (the same checks run again under the locks after it is stopped). Returns the error text or None."""
+        st = read_status(files)
+        continues_used = int(st.get("continues") or 0)
+        max_cont = int(self.config.max_continues)
+        if continues_used >= max_cont:
+            return (f"Cannot continue job '{job_id}': reached max continues ({continues_used}/{max_cont}; raise "
+                    "ZTC_WF_MAX_CONTINUES or submit a new task). The quota wait goes on.")
+        skey = spec.get("session_key")
+        if isinstance(skey, str) and skey.strip():
+            active_sess = self._find_active_jobs_for_session(skey, exclude_job_id=job_id, cleanup_orphans=False)
+            if active_sess:
+                desc = ", ".join(f"{ajid} ({ast})" for ajid, ast, _ in active_sess[:4])
+                return (f"Cannot continue job '{job_id}': session_key '{skey}' is currently held by active job(s): "
+                        f"{desc}. The quota wait goes on.")
+        return None
+
+    async def _codex_preflight(self) -> Optional[str]:
+        """Problem text when a codex turn cannot start (CLI missing or signed out), else None. Never returns
+        the account e-mail (only the parsed yes/no)."""
+        argv = self.config.codex_argv()
+        if not argv:
+            return ("codex CLI not found (install the OpenAI Codex CLI or set ZTC_WF_CODEX); GPT models are "
+                    "unavailable")
+        login = await asyncio.to_thread(probe_codex_login, argv, 20.0)
+        if login.get("logged_in") is False:
+            return "codex is not signed in: the user must run `codex login` (ChatGPT account) in a terminal"
+        return None
 
     def _spawn_runner_for_attempt(self, job_dir: Path, attempt: int = 1) -> bool:
         """Call `_spawn_runner` with `--attempt` when > 1 while staying compatible with 1-arg test monkeypatches."""
@@ -863,14 +902,25 @@ class JobManager:
         if not (task_title or "").strip() or not (task_spec or "").strip():
             raise ValueError("task_title and task_spec must be non-empty.")
         chosen_model = self.config.validate_model(model)
+        engine = self.config.engine_for(chosen_model)
         chosen_park_resume_model: Optional[str] = None
         if park_resume_model is not None:
             if isinstance(park_resume_model, bool) or not isinstance(park_resume_model, str) or not park_resume_model.strip():
                 raise ValueError(
                     f"Unsupported park_resume_model {park_resume_model!r}. ztc-workfusion strictly allows only: "
-                    f"{', '.join(self.config.allowed_models)}."
+                    f"{', '.join(self.config.all_models)}."
                 )
             chosen_park_resume_model = self.config.validate_model(park_resume_model)
+            if self.config.engine_for(chosen_park_resume_model) != engine:
+                raise ValueError(
+                    f"park_resume_model '{chosen_park_resume_model}' runs on a different engine than model "
+                    f"'{chosen_model}'; to move a job to another engine use wf_supervise_task(action='continue', "
+                    "model=...)."
+                )
+        if engine == ENGINE_CODEX:
+            cdx_problem = await self._codex_preflight()
+            if cdx_problem:
+                raise ValueError(cdx_problem)
         chosen_priority = normalize_priority(priority, default=DEFAULT_PRIORITY)
         if not isinstance(colab, bool):
             raise ValueError(f"colab must be a boolean, got {colab!r}.")
@@ -1015,6 +1065,7 @@ class JobManager:
                 )
                 jspec: dict[str, Any] = {
                     "job_id": jid, "task_title": task_title.strip(), "model": chosen_model,
+                    "engine": engine,
                     "priority": chosen_priority,
                     "server_version": ztc_workfusion.__version__,
                     "workspace_dir": str(ws), "session_key": key, "read_only": bool(read_only),
@@ -1034,7 +1085,7 @@ class JobManager:
                 st_init: dict[str, Any] = {
                     "job_id": jid, "status": JobStatus.QUEUED.value, "title": jspec["task_title"],
                     "attempt": 1, "continues": 0, "attempts": [],
-                    "model": chosen_model, "priority": chosen_priority,
+                    "model": chosen_model, "engine": engine, "priority": chosen_priority,
                     "session_key": key, "read_only": bool(read_only),
                     "created_at": now, "resumes": 0, "claude_session": claude_session,
                     "stall_minutes": job_stall_minutes,
@@ -1107,7 +1158,7 @@ class JobManager:
                         f"agy cuts '{self.config.fuse_mcp_name}' calls off after {limit} s "
                         f"(timeoutSeconds in {self.config.agy_mcp_config}); an Opus xhigh review takes 5-6 min. "
                         "Run setup/register_ztc_fuse_to_agy.ps1 (sets 960).")
-        if self.config.known_good_file.exists():
+        if engine == ENGINE_AGY and self.config.known_good_file.exists():
             ver_ok, cur_ver, _ = await asyncio.to_thread(probe_agy_version, self.config.agy_argv(), 15.0)
             if ver_ok:
                 ver_warn = agy_version_warning(self.config.known_good_file, cur_ver)
@@ -1117,6 +1168,7 @@ class JobManager:
             "job_id": job_id,
             "status": JobStatus.QUEUED.value,
             "model": chosen_model,
+            "engine": engine,
             "priority": chosen_priority,
             "server_version": spec.get("server_version"),
             "read_only": bool(read_only),
@@ -1124,7 +1176,7 @@ class JobManager:
             "session_key": key,
             "stall_minutes": job_stall_minutes,
             "park_policy": policy,
-            "resumes_previous_turn": bool(key) and (self.sessions.get_conversation_id(key) is not None
+            "resumes_previous_turn": bool(key) and (self.sessions.get_conversation_id(key, engine) is not None
                                                     or pending_predecessor(entry) is not None),
             "job_dir": str(files.dir),
             "wait_command": self.wait_command(job_id),
@@ -1314,6 +1366,9 @@ class JobManager:
             "continues": int(st["continues"]) if st.get("continues") else None,
             "title": st.get("title"),
             "model": st.get("model"),
+            "engine": st.get("engine") or ENGINE_AGY,
+            "engine_model": st.get("engine_model") or None,
+            "token_usage": st.get("token_usage") or None,
             "current_model": st.get("current_model") if st.get("current_model") and st.get("current_model") != st.get("model") else None,
             "park_resume_model": st.get("park_resume_model"),
             "park_resume_models": st.get("park_resume_models") or None,
@@ -1868,7 +1923,13 @@ class JobManager:
         allow_scope_overlap: bool,
         restrict_message_file: bool,
     ) -> tuple[bool, dict[str, Any]]:
-        """Reopen a failed/incomplete terminal job in the SAME job_id and SAME agy conversation."""
+        """Reopen a failed/incomplete terminal job in the SAME job_id and SAME conversation.
+
+        v1.6: `model` may name another engine (GPT/codex <-> Gemini/agy): the next turn runs on that engine with a
+        handover document (resuming that engine's own conversation of this job when it has one). An engine switch
+        is also accepted on a job PARKED in a quota wait: its parked runner (only polling) is stopped, the quota
+        wait ends, and the job continues in the same job id/dir without stopping its Colab runtimes.
+        """
         if not isinstance(allow_scope_overlap, bool):
             return False, {"job_id": job_id, "error": f"allow_scope_overlap must be a boolean, got {allow_scope_overlap!r}."}
         chosen_model: Optional[str] = None
@@ -1878,7 +1939,7 @@ class JobManager:
                     "job_id": job_id,
                     "error": (
                         f"Unsupported model {model!r}. ztc-workfusion strictly allows only: "
-                        f"{', '.join(self.config.allowed_models)}."
+                        f"{', '.join(self.config.all_models)}."
                     ),
                 }
             try:
@@ -1917,11 +1978,64 @@ class JobManager:
         await asyncio.to_thread(_pre_lock_cleanup)
 
         warnings: list[str] = []
+        st_pre = read_status(files)
+        job_engine = str(st_pre.get("engine") or spec.get("engine") or ENGINE_AGY)
+        sticky_model = st_pre.get("engine_model") if isinstance(st_pre.get("engine_model"), str) else None
+        if chosen_model is None and sticky_model and sticky_model in self.config.all_models:
+            chosen_model = sticky_model  # a job moved to another engine stays there unless a model is given
+        target_engine = self.config.engine_for(chosen_model or spec.get("model"))
+        if target_engine == ENGINE_CODEX:
+            cdx_problem = await self._codex_preflight()
+            if cdx_problem:
+                return False, {"job_id": job_id, "status": st_pre.get("status"), "error": cdx_problem}
+        quota_handover = False
+        if job_effectively_parked(files, st_pre):
+            pst_pre = read_json(files.park_state, default=None)
+            kind_pre = pst_pre.get("kind") if isinstance(pst_pre, dict) else None
+            if model is None or kind_pre != "quota" or target_engine == job_engine:
+                return False, {
+                    "job_id": job_id,
+                    "status": JobStatus.PARKED.value,
+                    "error": (
+                        f"Cannot continue PARKED job '{job_id}' (park kind '{kind_pre or 'remote'}'); use "
+                        "action='unpark' to resume early or cancel it first. An engine switch "
+                        "(model=<id of the other engine>) is accepted only for a quota wait."
+                    ),
+                }
+            quota_handover = True
+            # Every refusal that does not depend on the runner being gone is checked BEFORE the parked runner is
+            # stopped, so a refused handover never leaves a parked job without its runner.
+            pre_err = await asyncio.to_thread(self._handover_precheck, job_id, files, spec)
+            if pre_err:
+                return False, {"job_id": job_id, "status": JobStatus.PARKED.value, "error": pre_err}
+            # Re-read right before the kill: stop the runner only while it still sits in the quota wait (no wake).
+            st_k = read_status(files)
+            pst_k = read_json(files.park_state, default=None)
+            if not (job_effectively_parked(files, st_k) and isinstance(pst_k, dict) and pst_k.get("kind") == "quota"
+                    and pst_k.get("active") is True and not pst_k.get("wake_reason")):
+                return False, {"job_id": job_id, "status": st_k.get("status"),
+                               "error": (f"Cannot hand over job '{job_id}': its quota wait is ending (wake or "
+                                         "status change). Check the job and retry.")}
+            # Stop the parked runner (it only polls the quota); identity-checked so a recycled pid is never hit.
+            kill_if_same(st_k.get("runner_pid"), st_k.get("runner_identity"))
+            await asyncio.sleep(0.2)
 
         def _reopen_locked() -> tuple[bool, dict[str, Any]]:
+            ok_r, pay_r = _reopen_locked_inner()
+            if not ok_r and quota_handover:
+                # Refused after the parked runner was stopped: restart it so the quota wait goes on.
+                st_r = read_status(files)
+                if job_effectively_parked(files, st_r) and not runner_alive(files):
+                    rec = self.recover_parked_jobs([job_id])
+                    if job_id in (rec.get("recovered") or []):
+                        pay_r = dict(pay_r)
+                        pay_r["error"] = f"{pay_r.get('error')} (the quota wait was restarted; the job stays PARKED)"
+            return ok_r, pay_r
+
+        def _reopen_locked_inner() -> tuple[bool, dict[str, Any]]:
             with FileLock(self.config.locks_dir / "submit_scope.lock"):
                 rlock = FileLock(files.runner_lock)
-                if not rlock.acquire(timeout=0.5):
+                if not rlock.acquire(timeout=15.0 if quota_handover else 0.5):
                     st_busy = read_status(files)
                     sb_val = st_busy.get("status")
                     if job_effectively_parked(files, st_busy):
@@ -1955,7 +2069,20 @@ class JobManager:
                     if not st:
                         return False, {"job_id": job_id, "error": f"status.json missing for '{job_id}'."}
                     status_val = st.get("status")
-                    if job_effectively_parked(files, st):
+                    park_snap = read_json(files.park_state, default=None) if quota_handover else None
+                    if quota_handover:
+                        if not (isinstance(park_snap, dict) and park_snap.get("kind") == "quota"):
+                            # The runner woke in the last moment before it was stopped (its turn was killed with
+                            # it): still hand over, from the status record.
+                            park_snap = None
+                        if str(status_val) not in (JobStatus.PARKED.value, JobStatus.RUNNING.value):
+                            return False, {
+                                "job_id": job_id,
+                                "status": status_val,
+                                "error": (f"Cannot hand over job '{job_id}': its quota wait ended meanwhile "
+                                          f"(status '{status_val}'). Check the job and retry."),
+                            }
+                    elif job_effectively_parked(files, st):
                         return False, {
                             "job_id": job_id,
                             "status": JobStatus.PARKED.value,
@@ -1964,7 +2091,7 @@ class JobManager:
                                 "or cancel it first."
                             ),
                         }
-                    if not is_terminal_value(status_val):
+                    if not is_terminal_value(status_val) and not quota_handover:
                         return False, {
                             "job_id": job_id,
                             "status": status_val,
@@ -1986,7 +2113,8 @@ class JobManager:
                         else None
                     )
 
-                    if str(status_val).upper() == JobStatus.SUCCESS.value and is_clean_success(files, st, full):
+                    if (not quota_handover and str(status_val).upper() == JobStatus.SUCCESS.value
+                            and is_clean_success(files, st, full)):
                         skey_hint = f" with session_key={spec.get('session_key')!r}" if spec.get("session_key") else ""
                         return False, {
                             "job_id": job_id,
@@ -2015,7 +2143,11 @@ class JobManager:
                         }
 
                     conv_id = resolve_job_conversation_id(files, st, full)
-                    if not conv_id:
+                    engine_switch = target_engine != job_engine
+                    if quota_handover and isinstance(park_snap, dict):
+                        pconv = park_snap.get("conversation_id")
+                        conv_id = pconv.strip() if isinstance(pconv, str) and pconv.strip() else conv_id
+                    if not conv_id and not engine_switch:
                         return False, {
                             "job_id": job_id,
                             "status": status_val,
@@ -2104,6 +2236,10 @@ class JobManager:
                     prev_error = st.get("error") or (
                         str(prev_report.get("summary") or "").strip() if isinstance(prev_report, dict) else None
                     )
+                    if quota_handover:
+                        q_sum = park_snap.get("summary") if isinstance(park_snap, dict) else None
+                        prev_error = f"quota wait ({q_sum or 'usage limit'}) ended by an engine handover to '{chosen_model}'"
+                        status_val = JobStatus.QUOTA_EXCEEDED.value
 
                     # 1. Atomically archive previous attempt artifacts into <job_dir>/attempts/<prev_attempt>/
                     att_dir = files.attempts_dir / str(prev_attempt)
@@ -2130,6 +2266,7 @@ class JobManager:
                             "tool_calls": st.get("tool_calls", 0),
                             "tokens": st.get("tokens", 0),
                             "finished_at": st.get("finished_at"),
+                            "engine": job_engine,
                         }
                         atomic_write_json(tmp_att_dir / "result_summary.json", res_summary)
                         if att_dir.exists():
@@ -2173,9 +2310,15 @@ class JobManager:
                                 "tool_calls": int(st.get("tool_calls") or 0),
                                 "tokens": int(st.get("tokens") or 0),
                                 "executed": True,
+                                "engines": (
+                                    list(st["attempt_engines"]) if isinstance(st.get("attempt_engines"), list)
+                                    and st["attempt_engines"] else [job_engine]
+                                ),
                             })
                         else:
                             prev_ent = next((a for a in reversed(attempts) if a.get("attempt") == prev_attempt), None)
+                            if prev_ent is not None and quota_handover:
+                                prev_ent["ended_at"] = None  # still open: the parked runner was stopped
                             if prev_ent is not None and prev_ent.get("ended_at") is None:
                                 prev_ent["status"] = status_val
                                 prev_ent["ended_at"] = st.get("finished_at") or now_ep
@@ -2195,8 +2338,11 @@ class JobManager:
                             "message_sha": msg_sha,
                             "message_len": msg_len,
                             "model": chosen_model,
+                            "engine": target_engine,
                             "executed": False,
                         }
+                        if quota_handover:
+                            new_att_entry["from_quota_park"] = True
                         attempts.append(new_att_entry)
 
                         # 4. Compute strictly increasing next_alert_id across attempts & write continue_state.json.
@@ -2241,7 +2387,63 @@ class JobManager:
                             "park_resume_models": list(st.get("park_resume_models") or []),
                             "model_switch_disabled": False,
                             "sup_state": sup_snap,
+                            "engine": job_engine,
+                            "conversations": dict(st.get("conversations") or {}),
                         }
+                        if not conv_id:
+                            cstate_obj["conversation_id"] = None
+                            if st.get("expected_conv"):
+                                cstate_obj["expected_conv"] = st.get("expected_conv")
+                        if engine_switch:
+                            ho_obj: dict[str, Any] = {
+                                "reason": (
+                                    f"quota wait of {job_engine} ended by a coordinator engine switch to '{chosen_model}'"
+                                    if quota_handover else
+                                    f"coordinator switched the job from {job_engine} to '{chosen_model}'"
+                                ),
+                            }
+                            if quota_handover and isinstance(park_snap, dict):
+                                ho_obj["park"] = {
+                                    "kind": "quota",
+                                    "quota_group": park_snap.get("quota_group"),
+                                    "quota_model": park_snap.get("quota_model"),
+                                    "summary": park_snap.get("summary"),
+                                    "since": park_snap.get("since"),
+                                    "quota_error_reset_at": park_snap.get("quota_error_reset_at"),
+                                    "last_quota_probe": park_snap.get("quota"),
+                                }
+                                had_init = bool(park_snap.get("had_turn_init", park_snap.get("had_conversation")))
+                                orig_pf = park_snap.get("orig_prompt_file")
+                                if not had_init and isinstance(orig_pf, str) and orig_pf.strip() not in ("", "prompt.md"):
+                                    ho_obj["undelivered_file"] = orig_pf.strip()
+                                ho_obj["restore"] = {
+                                    "engine": job_engine,
+                                    "model": park_snap.get("quota_model"),
+                                    "conversation_id": park_snap.get("conversation_id"),
+                                    "had_turn_init": had_init,
+                                    "orig_prompt_file": orig_pf,
+                                    "reset_at": park_snap.get("quota_error_reset_at"),
+                                    "quota_started_at": park_snap.get("quota_started_at"),
+                                    "quota_deadline": park_snap.get("quota_deadline"),
+                                    "quota_backoff_until": park_snap.get("quota_backoff_until"),
+                                    "codex_backoff_level": park_snap.get("codex_backoff_level"),
+                                }
+                            cstate_obj["handover"] = ho_obj
+                        # The runner validates the continue model against spec.json's frozen runtime: a job
+                        # submitted before codex was configured (e.g. under v1.5) gets the current codex settings.
+                        if chosen_model:
+                            rt_old = spec.get("runtime") if isinstance(spec.get("runtime"), dict) else {}
+                            frozen_models = set(rt_old.get("allowed_models") or []) | set(rt_old.get("codex_models") or [])
+                            needs_rt = chosen_model not in frozen_models or (
+                                target_engine == ENGINE_CODEX and not rt_old.get("codex_argv"))
+                            if needs_rt:
+                                cur_rt = self._runtime()
+                                rt_new = dict(rt_old)
+                                for rk in ("codex_argv", "codex_models", "codex_max_concurrent"):
+                                    rt_new[rk] = cur_rt.get(rk)
+                                if chosen_model not in set(rt_new.get("allowed_models") or []) | set(rt_new.get("codex_models") or []):
+                                    rt_new["allowed_models"] = list(cur_rt.get("allowed_models") or [])
+                                atomic_write_json(files.spec, {**spec, "runtime": rt_new})
                         atomic_write_json(files.continue_state, cstate_obj)
 
                         # 5. Clear stale cancel.request BEFORE committing status.json so the new attempt cannot be
@@ -2304,10 +2506,16 @@ class JobManager:
                             "colab_budget_cu", "colab_cu_spent", "supervisor_log", "last_stall",
                             "park_count", "park_resumes", "parked_seconds_total", "park_resume_models",
                             "quota_resumes", "quota_seconds_total",
+                            "engine", "conversations", "engine_switches", "handovers", "token_usage",
                         ):
                             val = st.get(carry_k)
                             if val is not None:
                                 st_new[carry_k] = val
+                        st_new["engine"] = job_engine
+                        if engine_switch:
+                            st_new["waiting_for"] = (
+                                f"queued to continue on {target_engine} (attempt {new_attempt}, engine handover)"
+                            )
                         write_status(files, st_new)
                         status_committed = True
                     except OSError as exc:
@@ -2363,6 +2571,10 @@ class JobManager:
                             reopen_job_colab_lease(self.config, job_id)
                         except Exception:  # noqa: BLE001
                             pass
+                        try:  # the idle clock restarts now (a long park left last_activity_at hours behind)
+                            touch_job_runtimes_activity(self.config, job_id)
+                        except Exception:  # noqa: BLE001
+                            pass
                     try:
                         self.store.update_reopen(
                             job_id, attempt=new_attempt, reopened_at=now_ep,
@@ -2378,6 +2590,7 @@ class JobManager:
                         "continue_file": str(continue_file),
                         "effective_model": chosen_model or spec.get("model"),
                         "decision": dec_rec,
+                        "engine_switch": engine_switch,
                     }
                 finally:
                     rlock.release()
@@ -2436,6 +2649,7 @@ class JobManager:
             "conversation_id": reopen_res["conv_id"],
             "continue_file": reopen_res["continue_file"],
             "model": reopen_res["effective_model"],
+            "engine": target_engine,
             "decision": reopen_res["decision"],
             "wait_command": self.wait_command(job_id, attempt=new_attempt),
             "next_step": (
@@ -2443,6 +2657,8 @@ class JobManager:
                 "compact result when the continued attempt ends. Do not poll in a loop."
             ),
         }
+        if reopen_res.get("engine_switch"):
+            payload["engine_switch"] = {"from": job_engine, "to": target_engine, "from_quota_park": quota_handover}
         if warnings:
             payload["warnings"] = warnings
         return True, payload
@@ -2572,7 +2788,8 @@ class JobManager:
                 "status": JobStatus.PARKED.value if eff_parked else st.get("status"),
                 "attempt": cur_att,
                 "title": str(st.get("title") or "")[:70],
-                "model": st.get("model"), "priority": normalize_priority_safe(st.get("priority")),
+                "model": st.get("model"), "engine": st.get("engine") or ENGINE_AGY,
+                "priority": normalize_priority_safe(st.get("priority")),
                 "session_key": st.get("session_key"),
                 "minutes": round((end - start) / 60, 1) if start else None,
                 "tool_calls": st.get("tool_calls", 0),
@@ -3106,6 +3323,37 @@ class JobManager:
             return "toolPermission is not 'always-proceed'; headless runs fall back to request-review"
         return None
 
+    async def _codex_health(self) -> dict[str, Any]:
+        """codex engine state: availability, version, login yes/no (+ plan if printed), whitelist. The raw
+        `codex login status` text is never returned (it can contain the account e-mail)."""
+        argv = self.config.codex_argv()
+        out: dict[str, Any] = {
+            "models": list(self.config.codex_models),
+            "max_concurrent": self.config.codex_max_concurrent,
+            "available": False,
+        }
+        if not self.config.codex_models:
+            out["note"] = "no GPT/codex model is whitelisted (set ZTC_WF_CODEX_MODELS)"
+        if not argv:
+            out["error"] = "codex CLI not found (PATH or ZTC_WF_CODEX)"
+            return out
+        out["executable"] = Path(argv[-1]).name
+        ok, ver, err = await asyncio.to_thread(probe_codex_version, argv, 15.0)
+        out["available"] = ok
+        out["version"] = ver if ok else None
+        if not ok:
+            out["error"] = redact_emails(err or "")[-200:]
+            return out
+        login = await asyncio.to_thread(probe_codex_login, argv, 20.0)
+        out["logged_in"] = login.get("logged_in")
+        if login.get("method"):
+            out["login_method"] = login["method"]
+        if login.get("plan"):
+            out["plan"] = login["plan"]
+        home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
+        out["user_agents_md_present"] = (home / "AGENTS.md").is_file()
+        return out
+
     async def health_check(self, deep: bool = False) -> dict[str, Any]:
         argv = self.config.agy_argv()
         agy_ok, agy_ver, agy_err = await asyncio.to_thread(probe_agy_version, argv, 15.0)
@@ -3181,6 +3429,7 @@ class JobManager:
         res["colab_status"] = c_sum
         res["data_drive"] = await asyncio.to_thread(check_data_drive_health, self.config, timeout=12.0)
         res["claude_session"] = await asyncio.to_thread(_probe_claude_session_health)
+        res["codex"] = await self._codex_health()
         res["servers"] = srv_info["servers"]
         res["live_servers"] = srv_info["live_count"]
         res["outdated_servers"] = srv_info["outdated_count"]

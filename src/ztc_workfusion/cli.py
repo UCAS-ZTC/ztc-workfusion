@@ -124,7 +124,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_supervise.add_argument("--note", default=None)
     p_supervise.add_argument("--message", default=None)
     p_supervise.add_argument("--message-file", dest="message_file", default=None)
-    p_supervise.add_argument("--model", default=None)
+    p_supervise.add_argument(
+        "--model", default=None,
+        help=("continue only: model id. A model of the other engine (GPT via codex <-> Gemini via agy) moves the "
+              "job to that engine with a handover note; also accepted on a job parked in a quota wait."),
+    )
     p_supervise.add_argument("--allow-scope-overlap", dest="allow_scope_overlap", action="store_true")
     p_supervise.add_argument("--alert", dest="alert_id", type=int, default=None)
     p_status = sub.add_parser("status")

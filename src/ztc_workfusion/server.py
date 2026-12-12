@@ -24,6 +24,7 @@ from .config import (
     MIN_STALL_MINUTES,
     WorkfusionConfig,
 )
+from .engines import MAX_CODEX_CONCURRENT_CAP
 from .gpu_status import gpu_poll_loop
 from .job_manager import JobManager
 from .server_registry import (
@@ -57,6 +58,22 @@ def build_instructions(cfg: WorkfusionConfig) -> str:
             f"at most {cfg.max_concurrent_jobs} normal Gemini {j_noun} "
             f"(hard cap {MAX_CONCURRENT_CAP}; extra reserved high-priority slot disabled)"
         )
+    if cfg.codex_models:
+        codex_part = (
+            "Second engine (v1.6): GPT models through the OpenAI Codex CLI signed in with a ChatGPT account - "
+            f"model ids {', '.join(repr(m) for m in cfg.codex_models)} (the suffix is the reasoning effort). The "
+            "model id picks the engine; GPT jobs use their own concurrency pool "
+            f"(ZTC_WF_CODEX_MAX_CONCURRENT={cfg.codex_max_concurrent}, hard cap {MAX_CODEX_CONCURRENT_CAP}) and "
+            "their own quota group 'codex' (usage-limit park: wake at the reset time named in the error, else "
+            "backoff 30 min doubling to 4 h). Engine handover: `wf_supervise_task(job_id, action='continue', "
+            "message=..., model='<id of the other engine>')` moves a job to the other engine in the SAME job id/dir "
+            "(locks, write_scope and Colab runtimes kept; the new engine gets a handover document with the brief, "
+            "your message and a factual summary of the earlier attempts; a later switch back resumes the old "
+            "conversation). This also works on a job PARKED in a quota wait - e.g. when Gemini is out of quota, "
+            "continue the parked job with a GPT model id. "
+        )
+    else:
+        codex_part = ""
     return (
         f"ztc-workfusion runs engineering work (code edits, scripts, smoke tests, {host_part}, "
         "log/metric collection) on Gemini 4 Neon through the unmodified Antigravity CLI, so it does not use the "
@@ -67,6 +84,7 @@ def build_instructions(cfg: WorkfusionConfig) -> str:
         "'gemini-4-neon-high' for small mechanical edits. "
         f"Concurrency cap: {slot_part}; extra jobs queue "
         "for an eligible slot. If you need more parallel work, use your own subagents instead of queueing more Gemini jobs. "
+        f"{codex_part}"
         "Protocol: (1) wf_submit_task with a self-contained brief (goal, exact paths, acceptance checks, what not "
         "to touch) and a session_key per workstream (pass ssh_hosts=[] for a local-only job with no SSH); "
         "(2) run the returned wait_command with Bash "
@@ -115,9 +133,21 @@ def build_instructions(cfg: WorkfusionConfig) -> str:
     )
 
 
+# Tool-schema types for model ids; rebuilt by create_server() from the configured whitelists (Gemini ids for agy plus
+# the ZTC_WF_CODEX_MODELS ids for codex). The MCP library evaluates the string annotations against this module's
+# globals when a tool is registered, so each server gets the whitelist of its own config.
+ModelId = Literal["gemini-4-neon-high", "gemini-4-neon-xhigh"]
+
+
+def _set_model_literal(cfg: WorkfusionConfig) -> None:
+    global ModelId
+    ModelId = Literal[tuple(cfg.all_models)]  # type: ignore[valid-type]
+
+
 def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer, JobManager]:
     cfg = config or WorkfusionConfig.from_env()
     manager = JobManager(cfg)
+    _set_model_literal(cfg)
 
     @contextlib.asynccontextmanager
     async def _lifespan(_server: MCPServer) -> AsyncIterator[None]:
@@ -206,7 +236,7 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
         task_title: str,
         task_spec: str,
         workspace_dir: Optional[str] = None,
-        model: Literal["gemini-4-neon-high", "gemini-4-neon-xhigh"] = "gemini-4-neon-high",
+        model: ModelId = "gemini-4-neon-high",
         session_key: Optional[str] = None,
         read_only: bool = False,
         ssh_hosts: Optional[list[str]] = None,
@@ -219,11 +249,12 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
         replace_parked: bool = False,
         brief_template: Optional[str] = None,
         priority: Literal["normal", "high"] = "normal",
-        park_resume_model: Optional[Literal["gemini-4-neon-high", "gemini-4-neon-xhigh"]] = None,
+        park_resume_model: Optional[ModelId] = None,
         colab: bool = False,
         colab_budget_cu: float = DEFAULT_COLAB_BUDGET_CU,
     ) -> str:
-        """Start an engineering job on Gemini 4 Neon (Antigravity CLI). Returns at once with job_id and wait_command.
+        """Start an engineering job on Gemini 4 Neon (Antigravity CLI) or, with a GPT model id, on the OpenAI Codex
+        CLI. Returns at once with job_id and wait_command.
 
         There is no wall-clock time limit. After no progress for the stall limit (default 30 minutes, overridable
         per job via `stall_minutes` in 3-720 min or live via `wf_supervise_task(action="set_stall")`; active MCP
@@ -242,6 +273,8 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
             workspace_dir: Local working directory (agy cwd). Default: ZTC_WF_DEFAULT_WORKSPACE.
             model: 'gemini-4-neon-xhigh' for any non-trivial engineering task (may run for hours; there is no time
                 limit, only the 30-minute stall alert by default), 'gemini-4-neon-high' for small mechanical edits.
+                v1.6: an id from ZTC_WF_CODEX_MODELS (GPT, e.g. '<gpt-id>-xhigh') runs the job on the OpenAI Codex
+                CLI instead (engine 'codex', own slot pool ZTC_WF_CODEX_MAX_CONCURRENT and quota group 'codex').
             session_key: Workstream name (e.g. "exp-a"). Same key = the agent resumes its previous conversation;
                 turns of one key run one at a time.
             read_only: True for inspection only. Enforced by the brief (prompt rule), not by a sandbox.
@@ -328,7 +361,7 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
         message: Optional[str] = None,
         alert_id: Optional[int] = None,
         message_file: Optional[str] = None,
-        model: Optional[Literal["gemini-4-neon-high", "gemini-4-neon-xhigh"]] = None,
+        model: Optional[ModelId] = None,
         allow_scope_overlap: bool = False,
     ) -> str:
         """Apply a supervisor action to an active or failed/incomplete job.
@@ -351,6 +384,13 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
           `session_key` exclusivity, caps continues at `ZTC_WF_MAX_CONTINUES` (default 5), and auto-resolves
           prior failures on clean SUCCESS. Refuses `QUEUED`/`RUNNING` (use `nudge`), `PARKED` (use `unpark`),
           clean `SUCCESS` (submit a new job with same `session_key`), or unknown `conversation_id`.
+        - Engine handover (v1.6): `continue` with `model` of the OTHER engine (Gemini id <-> GPT/codex id) moves the
+          job to that engine in the same job id/dir (locks, write_scope, Colab runtimes kept, never reaped). The new
+          engine starts from `<job_dir>/handover_<n>.md` (brief + your message + factual summary of earlier attempts);
+          switching back resumes that engine's old conversation. Also allowed on a job `PARKED` in a QUOTA wait
+          (only with a model of the other engine): that ends the quota wait, e.g. Gemini out of quota -> continue
+          with a GPT model id. If the first switched turn fails before doing any work, the job returns to the old
+          engine's quota wait.
 
         Args:
             job_id: Target job id.
@@ -363,8 +403,9 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
             alert_id: Optional stall alert id for `wait`/`nudge` (unused for other actions).
             message_file: For `continue` only: path to a UTF-8 file (<= 128 KiB, inside `workspace_dir` or
                 `job_dir` via MCP) containing continuation instructions (mutually exclusive with `message`).
-            model: For `continue` only: optional allowed model override (`gemini-4-neon-high` or
-                `gemini-4-neon-xhigh`); falls back to original model if `agy` rejects switching.
+            model: For `continue` only: optional allowed model override (`gemini-4-neon-high` /
+                `gemini-4-neon-xhigh`, or a ZTC_WF_CODEX_MODELS id). Same engine: falls back to the original model
+                if `agy` rejects switching. Other engine: engine handover (see above).
             allow_scope_overlap: For `continue` only: override refusal when `write_scope` overlaps an active job.
         """
         _, payload = await manager.supervise_task(
