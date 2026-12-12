@@ -621,6 +621,12 @@ def resolve_default_codex_bin() -> Optional[str]:
     return None
 
 
+def _codex_account_lock_default() -> Path:
+    from .codex_exec import account_lock_path
+
+    return account_lock_path()
+
+
 def resolve_default_agy_bin() -> str:
     """Resolve the unmodified local Antigravity CLI executable."""
     env_bin = os.environ.get("ZTC_WF_AGY_BIN", "").strip()
@@ -642,6 +648,8 @@ class WorkfusionConfig:
     codex_command_prefix: Optional[tuple[str, ...]] = None
     codex_models: tuple[str, ...] = DEFAULT_CODEX_MODELS
     codex_max_concurrent: int = DEFAULT_CODEX_MAX_CONCURRENT
+    # Machine-wide ChatGPT account lock shared with other tools (ztc-fuse via `ztc-wf codex-exec`).
+    codex_account_lock: Path = field(default_factory=lambda: _codex_account_lock_default())
     # argv prefix replacing agy_bin; used by the tests ([python, fake_agy.py]).
     agy_command_prefix: Optional[tuple[str, ...]] = None
     # Interpreter for detached runners and the `wait` CLI (the venv python when launched by uv).

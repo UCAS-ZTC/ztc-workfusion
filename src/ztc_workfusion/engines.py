@@ -4,6 +4,10 @@
 - `codex` : OpenAI GPT models through the OpenAI Codex CLI signed in with a ChatGPT account
             (whitelist from env `ZTC_WF_CODEX_MODELS`, default `DEFAULT_CODEX_MODELS`).
 
+Model floor (user rule): only the bases in `CODEX_ALLOWED_BASES` with an effort in `CODEX_ALLOWED_EFFORTS`;
+`ZTC_WF_CODEX_MODELS` can only narrow this set, never widen it. The ChatGPT account is used by one codex
+process at a time machine-wide (`codex_exec.account_lock_path`).
+
 A codex model id may carry a reasoning-effort suffix (`-minimal|-low|-medium|-high|-xhigh`), mirroring the
 Gemini naming (`gemini-4-neon-high`): `gpt-x-high` runs `codex exec -m gpt-x -c model_reasoning_effort="high"`.
 """
@@ -17,16 +21,23 @@ ENGINE_AGY = "agy"
 ENGINE_CODEX = "codex"
 ENGINES: tuple[str, ...] = (ENGINE_AGY, ENGINE_CODEX)
 
-# ---------------------------------------------------------------------------------------------------------
-# SUPERVISOR: fill in the real default codex model whitelist once the ChatGPT login is done and the real
-# model ids are known (e.g. ("<gpt-id>-high", "<gpt-id>-xhigh")). Until then codex jobs need
-# ZTC_WF_CODEX_MODELS (comma list); with an empty whitelist the codex engine is simply not offered.
-# ---------------------------------------------------------------------------------------------------------
-DEFAULT_CODEX_MODELS: tuple[str, ...] = ()
+# Model floor (user rule, 2026-12-12): nothing weaker than gpt-6.2-sol-high. Enforced in code for every path
+# (workfusion jobs and `ztc-wf codex-exec`); ZTC_WF_CODEX_MODELS may only narrow the default list.
+CODEX_ALLOWED_BASES: tuple[str, ...] = ("gpt-6.3-astra", "gpt-6.2-sol")
+CODEX_ALLOWED_EFFORTS: tuple[str, ...] = ("high", "xhigh")
+DEFAULT_CODEX_MODELS: tuple[str, ...] = ("gpt-6.3-astra-high", "gpt-6.3-astra-xhigh", "gpt-6.2-sol-high",
+                                         "gpt-6.2-sol-xhigh")
+RECOMMENDED_CODEX_MODEL: str = "gpt-6.3-astra-high"
+DEFAULT_CODEX_BASE: str = "gpt-6.3-astra"
+DEFAULT_CODEX_EFFORT: str = "high"
+# Oldest codex-cli this tool is tested with (older builds persist project trust into ~/.codex/config.toml and
+# cannot use the current models).
+MIN_CODEX_VERSION: tuple[int, int, int] = (0, 177, 0)
 
-CODEX_EFFORTS: tuple[str, ...] = ("minimal", "low", "medium", "high", "xhigh")
-DEFAULT_CODEX_MAX_CONCURRENT: int = 3
-MAX_CODEX_CONCURRENT_CAP: int = 5
+CODEX_EFFORTS: tuple[str, ...] = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+# The ChatGPT quota is small: codex never runs concurrently (pool of 1 + the machine-wide account lock).
+DEFAULT_CODEX_MAX_CONCURRENT: int = 1
+MAX_CODEX_CONCURRENT_CAP: int = 1
 
 _MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$")
 
@@ -35,15 +46,23 @@ def valid_model_id(model: Any) -> bool:
     return isinstance(model, str) and bool(_MODEL_ID_RE.match(model.strip()))
 
 
+def codex_model_allowed(model: Any) -> bool:
+    """True when `model` = `<allowed base>-<allowed effort>` (the model floor)."""
+    if not valid_model_id(model):
+        return False
+    base, effort = split_codex_model(str(model).strip())
+    return base in CODEX_ALLOWED_BASES and effort in CODEX_ALLOWED_EFFORTS
+
+
 def parse_codex_models(raw: Optional[str], default: Iterable[str] = DEFAULT_CODEX_MODELS) -> tuple[str, ...]:
-    """Comma list -> de-duplicated tuple of syntactically valid ids (invalid entries are dropped)."""
+    """Comma list -> de-duplicated tuple of ids that pass the model floor (other entries are dropped)."""
     if raw is None or not str(raw).strip():
         items = list(default)
     else:
         items = [p.strip() for p in str(raw).split(",")]
     out: list[str] = []
     for it in items:
-        if it and valid_model_id(it) and it not in out:
+        if it and codex_model_allowed(it) and it not in out:
             out.append(it)
     return tuple(out)
 

@@ -34,8 +34,8 @@ from ztc_workfusion.verify import load_evidence
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FAKE_AGY = REPO_ROOT / "tests" / "fake_agy.py"
 FAKE_CODEX = REPO_ROOT / "tests" / "fake_codex.py"
-GPT_H = "gpt-fake-high"
-GPT_X = "gpt-fake-xhigh"
+GPT_H = "gpt-6.2-sol-high"
+GPT_X = "gpt-6.3-astra-xhigh"
 TID = "0199a213-81c0-7800-8aa1-bbab2a035a53"
 
 
@@ -48,7 +48,7 @@ def _make_config(tmp_path: Path, **overrides: Any) -> WorkfusionConfig:
         codex_bin=None,
         codex_command_prefix=(sys.executable, str(FAKE_CODEX)),
         codex_models=(GPT_H, GPT_X),
-        codex_max_concurrent=3,
+        codex_max_concurrent=1,
         python_exe=sys.executable,
         allowed_ssh_hosts=(),
         default_ssh_hosts=(),
@@ -131,7 +131,16 @@ def test_engine_selection_and_whitelist(tmp_path: Path, monkeypatch: pytest.Monk
     assert engine_for_model("gemini-4-neon-high") == "agy"
     assert engine_for_model("gpt-5.5-high") == "codex"
     assert engine_for_model("my-model", codex_models=("my-model",)) == "codex"
-    assert parse_codex_models(" a-high, ,a-high,b x,c-xhigh ", default=()) == ("a-high", "c-xhigh")
+    # model floor: only gpt-6.3-astra / gpt-6.2-sol with effort high / xhigh; the env can only narrow the list
+    assert parse_codex_models(" gpt-6.2-sol-high, ,gpt-6.2-sol-high,b x,gpt-6.3-astra-xhigh,gpt-6-luna-high,"
+                              "gpt-6.3-astra-low,gpt-6.3-astra ", default=()) == ("gpt-6.2-sol-high",
+                                                                                  "gpt-6.3-astra-xhigh")
+    assert WorkfusionConfig.__dataclass_fields__["codex_models"].default == (
+        "gpt-6.3-astra-high", "gpt-6.3-astra-xhigh", "gpt-6.2-sol-high", "gpt-6.2-sol-xhigh")
+    weak = _make_config(tmp_path, codex_models=("gpt-6-luna-high", GPT_H))
+    assert weak.codex_models == (GPT_H,)
+    with pytest.raises(ValueError):
+        weak.validate_model("gpt-6-luna-high")
     cfg = _make_config(tmp_path)
     assert cfg.engine_for(GPT_H) == "codex" and cfg.engine_for("gemini-4-neon-xhigh") == "agy"
     assert cfg.validate_model(GPT_X) == GPT_X
@@ -144,7 +153,7 @@ def test_engine_selection_and_whitelist(tmp_path: Path, monkeypatch: pytest.Monk
     monkeypatch.setenv("ZTC_WF_CODEX_MAX_CONCURRENT", "9")
     env_cfg = WorkfusionConfig.from_env()
     assert env_cfg.codex_models == (GPT_H,)  # Gemini ids never become codex ids
-    assert env_cfg.codex_max_concurrent == 5  # hard cap
+    assert env_cfg.codex_max_concurrent == 1  # hard cap: codex never runs concurrently
     assert env_cfg.codex_bin is None  # ZTC_WF_CODEX=off in tests
 
 
@@ -160,24 +169,31 @@ def test_codex_command_line_isolation_and_resume_guard(tmp_path: Path) -> None:
     assert "HTTPS_PROXY" in joined and "env_vars" in joined
     assert '\\"q\\"' in joined  # TOML basic-string escaping
     ws = tmp_path / "ws"
-    new = build_codex_command(codex_argv=["codex.exe"], model="gpt-5.5-xhigh", workspace_dir=ws,
+    new = build_codex_command(codex_argv=["codex.exe"], model="gpt-6.3-astra-xhigh", workspace_dir=ws,
                               resume_thread_id=None, fuse_overrides=fuse)
     assert new[:2] == ["codex.exe", "exec"] and new[2] != "resume"
     for flag in ("--json", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check",
                  "--dangerously-bypass-approvals-and-sandbox"):
         assert flag in new
     assert new[new.index("--disable") + 1] == "hooks"
-    assert new[new.index("-m") + 1] == "gpt-5.5"
+    assert new[new.index("-m") + 1] == "gpt-6.3-astra"
+    disabled = [new[i + 1] for i, t in enumerate(new) if t == "--disable"]
+    assert set(disabled) >= {"hooks", "plugins", "apps", "remote_plugin"}  # no account connectors/plugins
+    trust = [new[i + 1] for i, t in enumerate(new) if t == "-c" and new[i + 1].startswith("projects=")]
+    assert trust and 'trust_level = "trusted"' in trust[0] and "--trust" not in new  # nothing persisted
     assert 'model_reasoning_effort="xhigh"' in new
     assert new[-3:] == ["-C", str(ws), "-"]
     assert "--last" not in new and "--dangerously-bypass-hook-trust" not in new
-    res = build_codex_command(codex_argv=["codex.exe"], model="gpt-5.5", workspace_dir=ws,
+    res = build_codex_command(codex_argv=["codex.exe"], model="gpt-6.2-sol-high", workspace_dir=ws,
                               resume_thread_id=TID)
     assert res[:3] == ["codex.exe", "exec", "resume"] and res[-2:] == [TID, "-"]
-    assert "-C" not in res and "model_reasoning_effort" not in " ".join(res)
+    assert "-C" not in res and 'model_reasoning_effort="high"' in res
     with pytest.raises(ValueError):
-        build_codex_command(codex_argv=["codex.exe"], model="gpt-5.5", workspace_dir=ws,
+        build_codex_command(codex_argv=["codex.exe"], model="gpt-6.2-sol-high", workspace_dir=ws,
                             resume_thread_id="--last")
+    for weak in ("gpt-6.3-astra", "gpt-6-luna-high", "gpt-6.2-sol-low"):  # the floor holds at run time too
+        with pytest.raises(ValueError, match="floor"):
+            build_codex_command(codex_argv=["codex.exe"], model=weak, workspace_dir=ws, resume_thread_id=None)
     assert toml_str('a"b\\c\n') == '"a\\"b\\\\c\\n"'
     assert build_fuse_overrides(None, "ztc-fuse") == []
 
@@ -223,7 +239,8 @@ def test_translator_normalizes_events_numbers_and_tokens(tmp_path: Path) -> None
     assert tracker.tokens == 600 + 400 + 50  # uncached input + cache reads + output
     assert tracker.result["status"] == "SUCCESS"
     assert tracker.result["structured_output"]["outcome"] == "success"
-    assert tracker.result["usage"] == {"input": 1000, "cached_input": 400, "output": 50, "reasoning_output": 7}
+    assert tracker.result["usage"] == {"input": 1000, "cached_input": 400, "cache_write_input": 0, "output": 50,
+                                       "reasoning_output": 7}
     assert any(e.get("event") == "wf_warning" for e in out)
     assert not tracker.step_errors  # a transient top-level error is a warning, not a step error
     ev = load_evidence(stream)
@@ -722,3 +739,182 @@ async def test_review_handover_refused_before_kill_and_old_spec_runtime(
     res = await mgr.poll_task(jid, wait_seconds=30)
     assert res["status"] == "SUCCESS" and res["engine"] == "codex", res
     assert GPT_H in read_json(files.spec)["runtime"]["codex_models"]
+
+
+# ==============================================================================================================
+# v1.6 user rules: model floor, codex never concurrent (machine-wide account lock), `ztc-wf codex-exec`
+# ==============================================================================================================
+
+def test_translator_prefers_final_answer_phase(tmp_path: Path) -> None:
+    tr = CodexEventTranslator(requested_model=GPT_H, workspace_dir=tmp_path)
+    tr.feed({"type": "thread.started", "thread_id": TID})
+    tr.feed({"type": "item.completed", "item": {"id": "a", "type": "agent_message",
+                                                "text": '{"outcome": "success", "summary": "final"}',
+                                                "phase": "final_answer"}})
+    tr.feed({"type": "item.completed", "item": {"id": "b", "type": "agent_message", "text": "trailing note"}})
+    out = tr.feed({"type": "turn.completed", "usage": {"input_tokens": 10, "cached_input_tokens": 4,
+                                                       "cache_write_input_tokens": 3, "output_tokens": 1}})
+    res = [e for e in out if e.get("event") == "result"][0]["result"]
+    assert res["structured_output"]["summary"] == "final"
+    assert res["usage"]["cache_write_input"] == 3
+
+
+def test_model_not_found_is_a_plain_failure() -> None:
+    msg = json.dumps({"type": "error", "status": 400, "error": {"code": "model_not_found", "message":
+                      "The 'gpt-x' model is not supported when using Codex with a ChatGPT account.",
+                      "subreason": "model_not_in_accessible_catalog"}})
+    got = classify_codex_failure(msg)
+    assert got is not None and got[0] == JobStatus.FAILED and "not available" in got[1]
+
+
+async def test_codex_job_model_not_found_fails_without_quota_park(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, codex_env: dict[str, Path]
+) -> None:
+    monkeypatch.setenv("FAKE_CODEX_MODE", "model_not_found")
+    mgr = JobManager(_make_config(tmp_path))
+    sub = await mgr.submit_task("NoModel", "x", model=GPT_X, ssh_hosts=[], fuse_review="off")
+    res = await mgr.poll_task(sub["job_id"], wait_seconds=30)
+    assert res["status"] == "FAILED" and "model_not_found" in res["error"], res
+    assert len(_calls(codex_env["log"])) == 1  # no retry, no quota park
+
+
+async def test_codex_job_waits_queued_for_the_account_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, codex_env: dict[str, Path]
+) -> None:
+    from ztc_workfusion.codex_exec import account_lock_path, try_account_lock
+
+    held = try_account_lock(account_lock_path(), {"tool": "test-holder"})
+    assert held is not None
+    mgr = JobManager(_make_config(tmp_path))
+    sub = await mgr.submit_task("LockWait", "x", model=GPT_H, ssh_hosts=[], fuse_review="off")
+    snap = await _wait_status(mgr, sub["job_id"], lambda p: "ChatGPT account lock" in str(p.get("waiting_for") or ""))
+    assert snap["status"] == "QUEUED" and "test-holder" in snap["waiting_for"]
+    await asyncio.sleep(1.0)
+    assert _calls(codex_env["log"]) == [] and not snap.get("stall_alert")
+    held.release()
+    res = await mgr.poll_task(sub["job_id"], wait_seconds=30)
+    assert res["status"] == "SUCCESS", res
+    # the job released the account lock when it ended
+    again = try_account_lock(account_lock_path())
+    assert again is not None
+    again.release()
+
+
+def _codex_exec_run(tmp_path: Path, args: list[str], *, stdin: str = "hello", extra_env: dict[str, str] | None = None,
+                    timeout: float = 60) -> "subprocess.CompletedProcess[str]":
+    import subprocess
+
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(REPO_ROOT / "src")
+    env["ZTC_WF_CODEX_COMMAND_PREFIX_JSON"] = json.dumps([sys.executable, str(FAKE_CODEX)])
+    env.update(extra_env or {})
+    return subprocess.run([sys.executable, "-m", "ztc_workfusion.codex_exec", *args], input=stdin,
+                          capture_output=True, text=True, timeout=timeout, cwd=str(tmp_path), env=env,
+                          encoding="utf-8")
+
+
+def test_codex_exec_enforces_floor_and_isolation(tmp_path: Path, codex_env: dict[str, Path]) -> None:
+    from ztc_workfusion.codex_exec import CodexArgError, enforce_codex_args
+
+    got = enforce_codex_args(["exec", "--json", "-s", "read-only", "--ephemeral", "-o", "last.txt", "-"],
+                             cwd=str(tmp_path))
+    assert got[got.index("-m") + 1] == "gpt-6.3-astra" and 'model_reasoning_effort="high"' in got
+    assert got.count("--skip-git-repo-check") == 1 and "--ignore-user-config" in got and "--ignore-rules" in got
+    assert {got[i + 1] for i, t in enumerate(got) if t == "--disable"} >= {"hooks", "plugins", "apps", "remote_plugin"}
+    assert any(t.startswith("projects=") for t in got) and got[-1] == "-"
+    ok2 = enforce_codex_args(["exec", "--skip-git-repo-check", "-m", "gpt-6.2-sol-xhigh", "-"], cwd=str(tmp_path))
+    assert ok2.count("--skip-git-repo-check") == 1
+    assert ok2[ok2.index("-m") + 1] == "gpt-6.2-sol" and 'model_reasoning_effort="xhigh"' in ok2
+    ok3 = enforce_codex_args(["exec", "-m", "gpt-6.3-astra", "-c", "model_reasoning_effort=xhigh", "-"])
+    assert ok3.count("-m") == 1 and "model_reasoning_effort=xhigh" in ok3
+    # a ztc-fuse style read-only call passes unchanged apart from the added isolation flags
+    fz = enforce_codex_args(["exec", "--json", "-s", "read-only", "--ephemeral", "-o", "o.txt", "-m",
+                             "gpt-6.2-sol", "-c", 'model_reasoning_effort="high"', "-C", str(tmp_path), "-"])
+    assert fz.count("-m") == 1 and fz[fz.index("-s") + 1] == "read-only" and 'approval_policy="never"' in fz
+    eq = enforce_codex_args(["exec", "-c=model_reasoning_effort=xhigh", "-mgpt-6.2-sol", "-"])
+    assert eq[eq.index("-m") + 1] == "gpt-6.2-sol" and "model_reasoning_effort=xhigh" in eq  # attached forms split
+    res = enforce_codex_args(["exec", "resume", "--json", TID, "-"], cwd=str(tmp_path))
+    assert res[:2] == ["exec", "resume"] and res[-2:] == [TID, "-"]
+    for bad in (["exec", "-m", "gpt-6-luna", "-"], ["exec", "-m", "gpt-6.3-astra", "-c",
+                                                    'model_reasoning_effort="low"', "-"],
+                ["exec", "-m", "gpt-6.2-sol-medium", "-"], ["exec", "--trust", "-"], ["exec", "-c", "model=gpt-6-luna"],
+                ["exec", "--enable", "hooks", "-"], ["login"], ["exec", "resume", "--last", "-"],
+                ["exec", "-m", "gpt-6.3-astra-high", "-c", "model_reasoning_effort=xhigh", "-"],
+                ["exec", '-c=model_reasoning_effort="low"', "-"], ["exec", "-mgpt-6-luna", "-"],
+                ["exec", "-m=gpt-6-luna", "-"], ["exec", "--model=gpt-6-luna", "-"],
+                ["exec", "-c", "features={hooks=true}", "-"], ["exec", "-c", "model_providers.x.base_url=u", "-"],
+                ["exec", "-c", "projects={}", "-"], ["exec", "--json", "review", "-"], ["exec", "-xyz", "-"],
+                ["exec", "-m", "gpt-6-luna", "-m", "gpt-6.3-astra", "-"]):
+        with pytest.raises(CodexArgError):
+            enforce_codex_args(bad, cwd=str(tmp_path))
+    # end to end through the module entry: default model injected, stdin passed, exit code propagated
+    run = _codex_exec_run(tmp_path, ["--wait-sec", "5", "--", "exec", "--json", "-"], stdin="the prompt")
+    assert run.returncode == 0, run.stderr
+    call = _calls(codex_env["log"])[-1]
+    assert call["stdin"] == "the prompt" and call["argv"][call["argv"].index("-m") + 1] == "gpt-6.3-astra"
+    assert call["env"]["OPENAI_API_KEY"] is None
+    assert '"type": "turn.completed"' in run.stdout or '"turn.completed"' in run.stdout
+    bad_run = _codex_exec_run(tmp_path, ["--", "exec", "-m", "gpt-6-luna", "-"])
+    assert bad_run.returncode == 64 and "below the floor" in bad_run.stderr
+    fail_run = _codex_exec_run(tmp_path, ["--", "exec", "-"], extra_env={"FAKE_CODEX_MODE": "fail_no_work"})
+    assert fail_run.returncode == 1
+
+
+def test_codex_exec_waits_for_and_times_out_on_the_account_lock(tmp_path: Path, codex_env: dict[str, Path]) -> None:
+    import threading
+
+    from ztc_workfusion.codex_exec import account_lock_path, try_account_lock
+
+    held = try_account_lock(account_lock_path(), {"tool": "ztc-workfusion", "job_id": "wf_test"})
+    assert held is not None
+    try:
+        run = _codex_exec_run(tmp_path, ["--wait-sec", "1.5", "--", "exec", "-"])
+        assert run.returncode == 75 and "waiting for the ChatGPT account lock" in run.stderr
+        assert "wf_test" in run.stderr and _calls(codex_env["log"]) == []
+        timer = threading.Timer(2.0, held.release)
+        timer.start()
+        t0 = time.monotonic()
+        run2 = _codex_exec_run(tmp_path, ["--wait-sec", "30", "--", "exec", "-"])
+        assert run2.returncode == 0 and time.monotonic() - t0 >= 1.5, run2.stderr
+        timer.join()
+    finally:
+        held.release()
+    after = try_account_lock(account_lock_path())
+    assert after is not None  # released by the wrapper on exit
+    after.release()
+
+
+def _enum_values(schema: Any) -> set[str]:
+    """All enum/const strings anywhere in a JSON schema fragment (Optional[...] wraps them in anyOf/$defs)."""
+    out: set[str] = set()
+    if isinstance(schema, dict):
+        for k, v in schema.items():
+            if k == "enum" and isinstance(v, list):
+                out |= {x for x in v if isinstance(x, str)}
+            elif k == "const" and isinstance(v, str):
+                out.add(v)
+            else:
+                out |= _enum_values(v)
+    elif isinstance(schema, list):
+        for v in schema:
+            out |= _enum_values(v)
+    return out
+
+
+async def test_mcp_tool_schema_and_instructions_list_the_gpt_models(tmp_path: Path) -> None:
+    from ztc_workfusion.server import build_instructions, create_server
+
+    cfg = _make_config(tmp_path, codex_models=WorkfusionConfig.__dataclass_fields__["codex_models"].default)
+    gpt = {"gpt-6.3-astra-high", "gpt-6.3-astra-xhigh", "gpt-6.2-sol-high", "gpt-6.2-sol-xhigh"}
+    mcp, _mgr = create_server(cfg)
+    tools = {t.name: t for t in await mcp.list_tools()}
+    for name, field_names in (("wf_submit_task", ("model", "park_resume_model")), ("wf_supervise_task", ("model",))):
+        schema = getattr(tools[name], "input_schema", None) or getattr(tools[name], "inputSchema", {})
+        for fname in field_names:
+            prop = (schema.get("properties") or {})[fname]
+            vals = _enum_values(prop) | _enum_values({k: v for k, v in schema.items() if k == "$defs"})
+            assert gpt <= vals and {"gemini-4-neon-high", "gemini-4-neon-xhigh"} <= vals, (name, fname, vals)
+            assert "gpt-6-luna-high" not in vals
+    text = build_instructions(cfg)
+    assert "gpt-6.3-astra-high" in text and "ONE job at a time" in text and "action='continue'" in text
+    assert "Gemini is out of quota" in text

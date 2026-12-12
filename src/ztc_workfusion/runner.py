@@ -33,6 +33,7 @@ from . import claude_origin
 from .agy_runner import (StreamTracker, build_agy_command, build_clean_worker_env,
                          build_stall_resume_prompt, classify_failure, extract_report,
                          probe_agy_version)
+from .codex_exec import account_lock_path, describe_lock_owner, try_account_lock
 from .codex_runner import (CODEX_SCRUBBED_ENV_NAMES, CodexEventTranslator, build_codex_command,
                            build_fuse_overrides, build_handover_document, codex_extra_env,
                            compose_codex_input, extract_hard_rules, is_codex_thread_id,
@@ -51,7 +52,7 @@ from .config import (AGY_DEFAULT_MCP_TIMEOUT_S, ALLOWED_MODELS, BACKSTOP_CPU_THR
                      mcp_timeout_from_servers, normalize_priority_safe, read_mcp_servers)
 from .diagnostics import ProcessActivityTracker, collect_diagnostics
 from .engines import (DEFAULT_CODEX_MAX_CONCURRENT, ENGINE_AGY, ENGINE_CODEX, MAX_CODEX_CONCURRENT_CAP,
-                      engine_for_runtime)
+                      codex_model_allowed, engine_for_runtime)
 from .fsutil import FileLock, atomic_write_json, read_json
 from .jobstore import (FAILED_REPORT_OUTCOMES, SUCCEEDED_REPORT_OUTCOMES, SUPERVISOR_ACTIONS,
                        JobFiles, JobStore, append_supervisor_decision, has_active_park_state,
@@ -187,8 +188,8 @@ def _rt_engine_models(rt: dict[str, Any]) -> set[str]:
     else:
         out |= set(ALLOWED_MODELS)
     raw_cdx = rt.get("codex_models")
-    if isinstance(raw_cdx, list):
-        out |= {str(m).strip() for m in raw_cdx if isinstance(m, str) and m.strip()}
+    if isinstance(raw_cdx, list):  # the model floor also applies to whitelists frozen by older versions
+        out |= {str(m).strip() for m in raw_cdx if isinstance(m, str) and codex_model_allowed(m)}
     return out
 
 
@@ -609,6 +610,29 @@ def _finalize_attempts_list(
     return out
 
 
+class _CodexSlot:
+    """A codex pool slot plus the machine-wide ChatGPT account lock, held and released together."""
+
+    def __init__(self, slot: FileLock, account: FileLock, account_path: Path) -> None:
+        self.slot = slot
+        self.account = account
+        self.account_path = account_path
+        self.engine = ENGINE_CODEX
+
+    def release(self) -> None:
+        try:
+            (self.account_path.with_name(self.account_path.name + ".owner")).unlink()
+        except OSError:
+            pass
+        self.account.release()
+        self.slot.release()
+
+
+def _codex_account_path(rt: dict[str, Any]) -> Path:
+    raw = rt.get("codex_account_lock")
+    return Path(raw) if isinstance(raw, str) and raw.strip() else account_lock_path()
+
+
 class _LockHolder:
     """Idempotent owner of a job's session lock and concurrency slot lock."""
 
@@ -786,14 +810,17 @@ def _acquire_slot_lock(
     # keep defaulting an omitted key to 0 so legacy specs (even priority='high') cannot use slot_4.
     reserved = effective_reserved_slots(rt.get("reserved_slots", 0))
     priority = normalize_priority_safe(spec.get("priority"))
+    acct_path: Optional[Path] = None
     if engine == ENGINE_CODEX:
         c_cap = _codex_cap(rt)
         slots = [FileLock(locks_dir / f"codex_slot_{i}.lock") for i in range(c_cap)]
         msg = wait_label or f"a free codex slot (max {c_cap} concurrent codex jobs)"
+        acct_path = _codex_account_path(rt)
     else:
         slot_indices = allowed_slot_indices(cap, reserved, priority)
         slots = [FileLock(locks_dir / f"slot_{i}.lock") for i in slot_indices]
         msg = wait_label or _slot_wait_message(cap, reserved, priority)
+    base_msg = msg
     last_title_refresh = time.monotonic()
     last_hb = 0.0
     announced_wait = False
@@ -824,9 +851,22 @@ def _acquire_slot_lock(
                 return None, True, False, c_note
         if files.cancel.exists():
             return None, True, False, None
+        acct_wait: Optional[str] = None
         for slot in slots:
             if slot.try_acquire():
-                return slot, False, False, None
+                if acct_path is None:
+                    return slot, False, False, None
+                acct = try_account_lock(acct_path, {"tool": "ztc-workfusion", "job_id": spec.get("job_id")})
+                if acct is not None:
+                    return _CodexSlot(slot, acct, acct_path), False, False, None  # type: ignore[return-value]
+                slot.release()  # the ChatGPT account is busy (another tool or instance): keep waiting
+                acct_wait = (f"the ChatGPT account lock (held by {describe_lock_owner(acct_path)}; codex never "
+                             "runs concurrently)")
+                break
+        new_msg = acct_wait or base_msg
+        if new_msg != msg:
+            msg = new_msg
+            announced_wait = False
         now_m = time.monotonic()
         if now_m - last_title_refresh >= _TITLE_REFRESH_S:
             last_title_refresh = now_m
@@ -2516,7 +2556,7 @@ def _run_attempt(
                 if usage_sink is None or t_ev.get("event") != "wf_usage":
                     return
                 turn_u = t_ev.get("turn") if isinstance(t_ev.get("turn"), dict) else {}
-                for uk in ("input", "cached_input", "output", "reasoning_output"):
+                for uk in ("input", "cached_input", "cache_write_input", "output", "reasoning_output"):
                     usage_sink[uk] = int(usage_sink.get(uk) or 0) + int(turn_u.get(uk) or 0)
                 usage_sink["turns"] = int(usage_sink.get("turns") or 0) + 1
                 usage_sink["last_turn"] = dict(turn_u)
@@ -4797,6 +4837,19 @@ def _execute(
         if turn_engine != engine_now or pending_handover is not None:
             if not _engine_handover(turn_engine, attempt_model):
                 break
+        # The slot must belong to the pool of the engine that runs this turn (a codex turn also needs the
+        # machine-wide ChatGPT account lock): swap it when the engine changed inside this runner.
+        if (engine_now == ENGINE_CODEX) != isinstance(locks.slot, _CodexSlot):
+            locks.release_slot()
+            sw_slot, sw_cancel, sw_ext, sw_note = _acquire_slot_lock(spec, files, sw, engine=engine_now)
+            if sw_ext:
+                externally_terminated = True
+                break
+            if sw_cancel:
+                tracker.result = None
+                stop = {"kind": "cancel", "reason": _cancel_reason(files) or sw_note or "Cancelled.", "nudge": None}
+                break
+            locks.slot = sw_slot
         conv_to_resume = tracker.conversation_id or initial_resume_id
         if engine_now == ENGINE_CODEX and conv_to_resume and not is_codex_thread_id(conv_to_resume):
             _append_runner_log(files, f"ignoring non-codex conversation id {conv_to_resume!r} for a codex turn")
@@ -4867,6 +4920,7 @@ def _execute(
             for a_ent in reversed(attempts_list):
                 if a_ent.get("attempt") == job_attempt:
                     a_ent["engines"] = list(attempt_engines)
+                    a_ent["engine"] = engine_now  # engine of the attempt's latest turn
                     break
         stderr_offset = files.stderr.stat().st_size if files.stderr.exists() else 0
         stop, returncode, spawn_error = _run_attempt(
@@ -4983,8 +5037,10 @@ def _execute(
             and stop_kind is None
             and tracker.tool_calls == pre_attempt_tool_calls
         ):
+            cls_ns = classify_failure(err_blob, engine_now)
+            # an unavailable model (FAILED class) is exactly the case where the original model should be retried
             is_known_non_switch = bool(
-                classify_failure(err_blob, engine_now) is not None or _CONV_LOST_RE.search(err_blob)
+                (cls_ns is not None and cls_ns[0] != JobStatus.FAILED) or _CONV_LOST_RE.search(err_blob)
             )
             if not is_known_non_switch:
                 model_switch_disabled = True

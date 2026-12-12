@@ -22,8 +22,8 @@ from typing import Any, Callable, Iterable, Optional
 import ztc_workfusion
 from . import claude_origin
 from .agy_runner import build_prompt_document, normalize_fuse_mode, probe_agy_version
-from .codex_runner import probe_codex_login, probe_codex_version
-from .engines import ENGINE_AGY, ENGINE_CODEX
+from .codex_runner import codex_version_tuple, probe_codex_login, probe_codex_version
+from .engines import ENGINE_AGY, ENGINE_CODEX, MIN_CODEX_VERSION
 from .brief_templates import expand_brief_template
 from .colab import (colab_cli_available, colab_status_summary, freeze_policy_on_submit,
                     job_cu_spent, job_has_active_runtimes, policy_to_runtime_dict,
@@ -798,6 +798,7 @@ class JobManager:
             "codex_argv": c.codex_argv() or [],
             "codex_models": list(c.codex_models),
             "codex_max_concurrent": c.codex_max_concurrent,
+            "codex_account_lock": str(c.codex_account_lock),
         }
 
     def _handover_precheck(self, job_id: str, files: JobFiles, spec: dict[str, Any]) -> Optional[str]:
@@ -2314,11 +2315,14 @@ class JobManager:
                                     list(st["attempt_engines"]) if isinstance(st.get("attempt_engines"), list)
                                     and st["attempt_engines"] else [job_engine]
                                 ),
+                                "engine": job_engine,
                             })
                         else:
                             prev_ent = next((a for a in reversed(attempts) if a.get("attempt") == prev_attempt), None)
                             if prev_ent is not None and quota_handover:
                                 prev_ent["ended_at"] = None  # still open: the parked runner was stopped
+                            if prev_ent is not None and not prev_ent.get("engine"):
+                                prev_ent["engine"] = job_engine
                             if prev_ent is not None and prev_ent.get("ended_at") is None:
                                 prev_ent["status"] = status_val
                                 prev_ent["ended_at"] = st.get("finished_at") or now_ep
@@ -2439,7 +2443,8 @@ class JobManager:
                             if needs_rt:
                                 cur_rt = self._runtime()
                                 rt_new = dict(rt_old)
-                                for rk in ("codex_argv", "codex_models", "codex_max_concurrent"):
+                                for rk in ("codex_argv", "codex_models", "codex_max_concurrent",
+                                           "codex_account_lock"):
                                     rt_new[rk] = cur_rt.get(rk)
                                 if chosen_model not in set(rt_new.get("allowed_models") or []) | set(rt_new.get("codex_models") or []):
                                     rt_new["allowed_models"] = list(cur_rt.get("allowed_models") or [])
@@ -3344,6 +3349,11 @@ class JobManager:
         if not ok:
             out["error"] = redact_emails(err or "")[-200:]
             return out
+        vt = codex_version_tuple(ver)
+        if vt is None or vt < MIN_CODEX_VERSION:
+            out["warning"] = (f"codex-cli {ver or '?'} is older than {'.'.join(map(str, MIN_CODEX_VERSION))}: "
+                              "current GPT models may be rejected (model_not_in_accessible_catalog); point "
+                              "ZTC_WF_CODEX to a newer codex.exe")
         login = await asyncio.to_thread(probe_codex_login, argv, 20.0)
         out["logged_in"] = login.get("logged_in")
         if login.get("method"):
@@ -3471,6 +3481,8 @@ class JobManager:
             )
         if isinstance(c_sum, dict) and c_sum.get("error") and "orphan_suspect" in str(c_sum.get("error")):
             warnings.append(f"Colab runtime warning: {c_sum['error']}")
+        if isinstance(res.get("codex"), dict) and res["codex"].get("warning") and self.config.codex_models:
+            warnings.append(str(res["codex"]["warning"]))
         if warnings:
             res["warnings"] = warnings
         return res

@@ -22,6 +22,8 @@ def _ignore_machine_local_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -
     monkeypatch.setenv("ZTC_WF_RCLONE", "off")
     # Never reach a real OpenAI Codex CLI from the tests (codex tests pass a fake via codex_command_prefix).
     monkeypatch.setenv("ZTC_WF_CODEX", "off")
+    # Never take the real machine-wide ChatGPT account lock from the tests.
+    monkeypatch.setenv("ZTC_WF_CODEX_ACCOUNT_LOCK", str(tmp_path / "_codex_account.lock"))
     for _ck in ("ZTC_WF_CODEX_MODELS", "ZTC_WF_CODEX_MAX_CONCURRENT", "ZTC_WF_CODEX_AUTH_RETRY_S",
                 "OPENAI_API_KEY", "CODEX_API_KEY"):
         monkeypatch.delenv(_ck, raising=False)

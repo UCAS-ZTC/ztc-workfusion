@@ -28,7 +28,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
-from .engines import split_codex_model
+from .engines import codex_model_allowed, split_codex_model
 from .models import JobStatus
 from .process_utils import kill_process_tree
 
@@ -140,6 +140,40 @@ def build_fuse_overrides(agy_mcp_config: Optional[Path], fuse_name: str) -> list
     return out
 
 
+def codex_version_tuple(text: Any) -> Optional[tuple[int, int, int]]:
+    """`codex-cli 0.177.3` -> (0, 177, 3); None when no version is found."""
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", str(text or ""))
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
+
+
+def project_trust_override(workspace_dir: Path) -> str:
+    """`projects={ "<dir>" = { trust_level = "trusted" }, ... }` for the workspace (as given, resolved, and the
+    lower-case form codex uses as its key on Windows): an in-memory trust entry, never written to disk."""
+    keys: list[str] = []
+    raw = str(workspace_dir)
+    try:
+        resolved = str(Path(workspace_dir).resolve())
+    except OSError:
+        resolved = raw
+    git_root = None
+    try:
+        cur = Path(resolved)
+        for cand in [cur, *cur.parents]:
+            if (cand / ".git").exists():
+                git_root = str(cand)
+                break
+    except OSError:
+        git_root = None
+    cands = [raw, resolved, resolved.lower() if os.name == "nt" else resolved]
+    if git_root:  # codex keys project trust by the repository root when the directory is inside a git repo
+        cands += [git_root, git_root.lower() if os.name == "nt" else git_root]
+    for k in cands:
+        if k and k not in keys:
+            keys.append(k)
+    body = ", ".join(f"{toml_str(k)} = {{ trust_level = {toml_str('trusted')} }}" for k in keys)
+    return f"projects={{ {body} }}"
+
+
 def build_codex_command(
     *,
     codex_argv: list[str],
@@ -155,11 +189,19 @@ def build_codex_command(
                               auth still comes from CODEX_HOME, so codex refreshes the one shared login in place.
       --disable hooks       : hook engine off (third-party hooks in ~/.codex/hooks.json never run).
       --ignore-rules        : no user/project execpolicy .rules files.
+      --disable plugins/apps/remote_plugin : no ChatGPT-account connectors/plugins (they start remote MCP servers
+                              such as connector apps; verified on real stderr that `--disable plugins` stops them).
+      -c projects={<workspace> = trusted} : the workspace is trusted in-memory, so no codex build persists a
+                              `[projects.'<dir>']` trust stanza into the user's config.toml (codex 0.153 did).
+    ztc-fuse stays available through explicit `-c mcp_servers.<fuse>...` overrides.
     Permission level = today's agy workers (always-proceed, no sandbox; write_scope enforced by brief +
     verification): --dangerously-bypass-approvals-and-sandbox (`exec resume` has no -s flag).
     """
     if resume_thread_id is not None and not is_codex_thread_id(resume_thread_id):
         raise ValueError(f"refusing to resume codex thread with a non-UUID id: {resume_thread_id!r}")
+    if not codex_model_allowed(model):
+        raise ValueError(f"codex model {model!r} is below the model floor (gpt-6.3-astra / gpt-6.2-sol, effort "
+                         "high / xhigh)")
     base_model, effort = split_codex_model(model)
     cmd = list(codex_argv) + ["exec"]
     if resume_thread_id:
@@ -170,6 +212,9 @@ def build_codex_command(
         "--ignore-user-config",
         "--ignore-rules",
         "--disable", "hooks",
+        "--disable", "plugins",
+        "--disable", "apps",
+        "--disable", "remote_plugin",
         "--dangerously-bypass-approvals-and-sandbox",
         "-m", base_model,
     ]
@@ -179,6 +224,7 @@ def build_codex_command(
         "-c", f"project_doc_fallback_filenames={toml_value(['GEMINI.md'])}",
         "-c", f"shell_environment_policy.inherit={toml_str('all')}",
         "-c", "shell_environment_policy.ignore_default_excludes=true",
+        "-c", project_trust_override(workspace_dir),
     ]
     cmd += list(fuse_overrides)
     if resume_thread_id:
@@ -282,11 +328,22 @@ _CODEX_AUTH_RE = re.compile(
 )
 
 
+_CODEX_MODEL_UNAVAILABLE_RE = re.compile(
+    r"model_not_found|model_not_in_accessible_catalog|not\s+supported\s+when\s+using\s+codex\s+with\s+a\s+chatgpt",
+    re.IGNORECASE,
+)
+
+
 def classify_codex_failure(text: str) -> Optional[tuple[JobStatus, str]]:
     """Classify codex error channels (turn.failed / error events / stderr; never tool outputs)."""
     from .quota import redact_emails
 
     scrubbed = redact_emails(text or "")
+    if _CODEX_MODEL_UNAVAILABLE_RE.search(scrubbed):  # a request error, not quota/auth: retrying cannot help
+        one = " ".join(scrubbed.split())
+        return (JobStatus.FAILED,
+                "The requested GPT model is not available to this ChatGPT account in Codex (model_not_found). "
+                "Use a model listed by `codex debug models` / ZTC_WF_CODEX_MODELS. Detail: " + one[-300:])
     if _CODEX_AUTH_RE.search(scrubbed) and not re.search(r"usage\s+limit|hit\s+your\s+usage", scrubbed, re.I):
         return (JobStatus.AUTH_REQUIRED,
                 "Codex CLI sign-in missing or expired (or the ChatGPT plan does not include Codex). The user must "
@@ -396,17 +453,27 @@ def unwrap_shell_command(command: Any) -> str:
     raw = raw.strip()
     if not raw:
         return ""
+    def _exe(tokens: list[str]) -> str:
+        return os.path.basename(tokens[0].replace("\\", "/")).lower() if tokens else ""
+
+    known = _SHELLS_PS | _SHELLS_SH | {"cmd", "cmd.exe"}
     if isinstance(command, list):
         toks = [str(x) for x in command]
     else:
-        win = _split_windows_cmdline(raw)
-        first = os.path.basename(win[0].replace("\\", "/")).lower() if win else ""
-        if first in _SHELLS_PS or first in ("cmd", "cmd.exe"):
-            toks = win  # Windows shells: keep backslashes in paths/scripts
-        else:
+        # codex prints a POSIX-shell-quoted line ("C:\\...\\pwsh.exe" -Command 'script'): try that first; an
+        # unquoted Windows path (backslashes would be dropped) falls back to Windows command-line splitting.
+        toks = []
+        # codex style (quoted exe and/or single-quoted script) -> POSIX; bare Windows paths -> Windows rules
+        if raw[:1] in ("\"", "'") or "'" in raw or "\\" not in raw:
             try:
                 toks = shlex.split(raw, posix=True)
             except ValueError:
+                toks = []
+        if _exe(toks) not in known:
+            win = _split_windows_cmdline(raw)
+            if _exe(win) in known:
+                toks = win
+            elif not toks:
                 return raw
     if not toks:
         return raw
@@ -469,6 +536,7 @@ class CodexEventTranslator:
         self._items: dict[str, int] = {}
         self.last_agent_text: Optional[str] = None
         self.result_emitted = False
+        self.final_answer_text: str = ""
         self.errors: list[str] = []
         self.usage_baselines = usage_baselines if usage_baselines is not None else {}
 
@@ -533,11 +601,12 @@ class CodexEventTranslator:
             out.append(self._step(self._next_idx(), "DONE", "agent_response", usage=agy_usage))
             out.append({"event": "wf_usage", "engine": "codex", "conversation_id": self.thread_id,
                         "turn": turn_usage})
-            report = parse_codex_report(self.last_agent_text)
+            final_text = self.final_answer_text or self.last_agent_text
+            report = parse_codex_report(final_text)
             res: dict[str, Any] = {
                 "conversation_id": self.thread_id,
                 "status": "SUCCESS",
-                "response": self.last_agent_text or "",
+                "response": final_text or "",
                 "usage": turn_usage,
                 "engine": "codex",
             }
@@ -583,6 +652,7 @@ class CodexEventTranslator:
             return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0 else 0
 
         cur = {"input": _i("input_tokens"), "cached_input": _i("cached_input_tokens"),
+               "cache_write_input": _i("cache_write_input_tokens"),
                "output": _i("output_tokens"), "reasoning_output": _i("reasoning_output_tokens")}
         turn = dict(cur)
         if not CODEX_USAGE_PER_TURN and self.thread_id:
@@ -603,6 +673,8 @@ class CodexEventTranslator:
             if et == "item.completed":
                 text = str(item.get("text") or "")
                 self.last_agent_text = text
+                if str(item.get("phase") or "") == "final_answer":  # codex >= 0.177 marks the final message
+                    self.final_answer_text = text
                 out.append(self._step(self._idx_for(iid), "DONE", "agent_response", text_delta="\n" + text))
             return
         if itype in ("reasoning", "todo_list"):

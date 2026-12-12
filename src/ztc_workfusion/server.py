@@ -24,7 +24,7 @@ from .config import (
     MIN_STALL_MINUTES,
     WorkfusionConfig,
 )
-from .engines import MAX_CODEX_CONCURRENT_CAP
+from .engines import RECOMMENDED_CODEX_MODEL
 from .gpu_status import gpu_poll_loop
 from .job_manager import JobManager
 from .server_registry import (
@@ -59,18 +59,21 @@ def build_instructions(cfg: WorkfusionConfig) -> str:
             f"(hard cap {MAX_CONCURRENT_CAP}; extra reserved high-priority slot disabled)"
         )
     if cfg.codex_models:
+        rec = RECOMMENDED_CODEX_MODEL if RECOMMENDED_CODEX_MODEL in cfg.codex_models else cfg.codex_models[0]
         codex_part = (
-            "Second engine (v1.6): GPT models through the OpenAI Codex CLI signed in with a ChatGPT account - "
-            f"model ids {', '.join(repr(m) for m in cfg.codex_models)} (the suffix is the reasoning effort). The "
-            "model id picks the engine; GPT jobs use their own concurrency pool "
-            f"(ZTC_WF_CODEX_MAX_CONCURRENT={cfg.codex_max_concurrent}, hard cap {MAX_CODEX_CONCURRENT_CAP}) and "
-            "their own quota group 'codex' (usage-limit park: wake at the reset time named in the error, else "
-            "backoff 30 min doubling to 4 h). Engine handover: `wf_supervise_task(job_id, action='continue', "
-            "message=..., model='<id of the other engine>')` moves a job to the other engine in the SAME job id/dir "
-            "(locks, write_scope and Colab runtimes kept; the new engine gets a handover document with the brief, "
-            "your message and a factual summary of the earlier attempts; a later switch back resumes the old "
-            "conversation). This also works on a job PARKED in a quota wait - e.g. when Gemini is out of quota, "
-            "continue the parked job with a GPT model id. "
+            "GPT engine (v1.6): the model ids "
+            f"{', '.join(repr(m) for m in cfg.codex_models)} run the job on the OpenAI Codex CLI (ChatGPT account) "
+            f"instead of Gemini; use {rec!r} by default for GPT (the suffix is the reasoning effort; nothing weaker "
+            "is accepted). Pick GPT when Gemini is out of quota or when you want GPT for a task; everything else "
+            "(brief, wait_command, verification, parks, continue/nudge/unpark, session_key) works the same and "
+            "results carry `engine` and `token_usage`. GPT runs ONE job at a time machine-wide (the ChatGPT quota "
+            "is small): further GPT jobs wait QUEUED, without stall alerts, until it is free. To move a Gemini job "
+            "that sits PARKED in a quota wait (or any job you could `continue`) to GPT, call "
+            f"`wf_supervise_task(job_id, action='continue', message=..., model={rec!r})`: same job id/dir, locks, "
+            "write_scope and Colab runtimes (never reaped), and GPT starts from a handover note with the brief, "
+            "your message and a factual summary of the earlier attempts; a later `continue` with a Gemini model "
+            "resumes the old Gemini conversation. GPT usage-limit errors park the job in its own quota wait "
+            "(group 'codex'). "
         )
     else:
         codex_part = ""
@@ -273,8 +276,10 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
             workspace_dir: Local working directory (agy cwd). Default: ZTC_WF_DEFAULT_WORKSPACE.
             model: 'gemini-4-neon-xhigh' for any non-trivial engineering task (may run for hours; there is no time
                 limit, only the 30-minute stall alert by default), 'gemini-4-neon-high' for small mechanical edits.
-                v1.6: an id from ZTC_WF_CODEX_MODELS (GPT, e.g. '<gpt-id>-xhigh') runs the job on the OpenAI Codex
-                CLI instead (engine 'codex', own slot pool ZTC_WF_CODEX_MAX_CONCURRENT and quota group 'codex').
+                GPT (v1.6): 'gpt-6.3-astra-high' (default choice for GPT), 'gpt-6.3-astra-xhigh',
+                'gpt-6.2-sol-high' or 'gpt-6.2-sol-xhigh' run the job on the OpenAI Codex CLI (engine 'codex';
+                one GPT job at a time machine-wide, others wait QUEUED; own quota group 'codex'). Use GPT when
+                Gemini is out of quota or when GPT is wanted for the task.
             session_key: Workstream name (e.g. "exp-a"). Same key = the agent resumes its previous conversation;
                 turns of one key run one at a time.
             read_only: True for inspection only. Enforced by the brief (prompt rule), not by a sandbox.
@@ -404,8 +409,9 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
             message_file: For `continue` only: path to a UTF-8 file (<= 128 KiB, inside `workspace_dir` or
                 `job_dir` via MCP) containing continuation instructions (mutually exclusive with `message`).
             model: For `continue` only: optional allowed model override (`gemini-4-neon-high` /
-                `gemini-4-neon-xhigh`, or a ZTC_WF_CODEX_MODELS id). Same engine: falls back to the original model
-                if `agy` rejects switching. Other engine: engine handover (see above).
+                `gemini-4-neon-xhigh`, or a GPT id: `gpt-6.3-astra-high` (default for GPT), `gpt-6.3-astra-xhigh`,
+                `gpt-6.2-sol-high`, `gpt-6.2-sol-xhigh`). Same engine: falls back to the original model if the CLI
+                rejects switching. Other engine: engine handover (see above).
             allow_scope_overlap: For `continue` only: override refusal when `write_scope` overlaps an active job.
         """
         _, payload = await manager.supervise_task(

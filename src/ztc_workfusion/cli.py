@@ -90,6 +90,13 @@ def _print(obj: Any) -> None:
 
 
 def main(argv: Optional[list[str]] = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv[:1] == ["codex-exec"]:
+        # `ztc-wf codex-exec [--wait-sec N] -- exec ...`: the one gate to the shared ChatGPT/codex account
+        # (account lock, model floor, isolation flags); stdio passes through untouched.
+        from .codex_exec import run_codex_exec
+
+        return run_codex_exec(raw_argv[1:])
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
     except (AttributeError, OSError):
