@@ -67,7 +67,7 @@ def _make_v15_cfg(tmp_path: Path, **overrides: Any):
 
 
 def test_v15_config_version_and_policy_precedence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    assert __version__ == "1.5.0"
+    assert tuple(int(x) for x in __version__.split(".")) >= (1, 5, 0)
     assert DEFAULT_DRIVE_WORKER_WRITE == "full"
     assert DEFAULT_PUSH_STALL_SECONDS == 600.0
     assert "ZTC_WF_PUSH_STALL_S" in COLAB_WORKER_STRIP_PREFIXES

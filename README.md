@@ -8,6 +8,7 @@ ztc-workfusion 是一个本地 stdio MCP 服务器。Claude Code（协调人）�
 
 - **省 Claude 额度**：工程活由 Gemini 执行，不消耗 Claude 的周额度。
 - **等待不花轮次**：任务提交后，协调人用一个后台命令等待；任务结束时 Claude Code 自动唤醒协调人。一个任务通常只用 3 个协调人轮次。
+- **两种执行者（v1.6.0）**：除 Gemini（agy）外，也可以用 GPT 模型 id 让 OpenAI Codex CLI（ChatGPT 账号）执行；Gemini 没有额度时，可把同一个任务（包括额度等待中的任务）交接给 GPT 继续做，见[第二引擎](#第二引擎codexgptv160)。
 - **不盲信执行者**：每个回执都附带确定性的自动核对结果（`verification`）。Gemini 写的代码可以由它自己送独立审核（ztc-fuse，Claude Opus 5.5）。
 
 > 合规边界：本项目只以子进程方式调用**未修改的**官方 `agy.exe` 无头模式。不抽取 OAuth 凭证，不做模型 API 反向代理，
@@ -19,6 +20,7 @@ ztc-workfusion 是一个本地 stdio MCP 服务器。Claude Code（协调人）�
 - [为什么要做这个](#为什么要做这个)
 - [分工与工作流程](#分工与工作流程)
 - [功能一览](#功能一览)
+- [第二引擎：Codex（GPT，v1.6.0）](#第二引擎codexgptv160)
 - [架构](#架构)
 - [环境要求](#环境要求)
 - [安装](#安装)
@@ -105,6 +107,62 @@ ztc-workfusion 是一个本地 stdio MCP 服务器。Claude Code（协调人）�
 | 主管抽查 | `wf_audit_task`：列出每个数字的证据行和每条命令的全文 |
 | 独立审核 | Gemini 自己调用 ztc-fuse（Claude Opus 5.5）审代码，分 `auto` / `required` / `off` 三档 |
 | 安全限制 | 模型白名单、SSH 主机白名单、清理子进程环境变量、Windows Job 对象管理进程、只按进程身份精确终止 |
+
+## 第二引擎：Codex（GPT，v1.6.0）
+
+v1.6.0 起，一个任务可以由两种执行者之一完成：
+
+| 引擎 | 模型 id | 执行程序 | 并发池 | 额度组 |
+|---|---|---|---|---|
+| `agy` | `gemini-4-neon-high` / `gemini-4-neon-xhigh` | 未修改的 Antigravity CLI | 4 普通 + 1 高优（不变） | `gemini`（`agy usage` 轮询） |
+| `codex` | `ZTC_WF_CODEX_MODELS` 里的 id，例如 `<gpt-id>-xhigh` | 未修改的 OpenAI Codex CLI（ChatGPT 账号登录） | 单独的池，`ZTC_WF_CODEX_MAX_CONCURRENT`（默认 3，硬上限 5） | `codex`（按报错里的重置时间唤醒） |
+
+- **模型 id 决定引擎**。codex 模型 id 的后缀是推理强度：`<gpt-id>-high` 运行 `codex exec -m <gpt-id> -c model_reasoning_effort="high"`
+  （可用后缀 `-minimal` / `-low` / `-medium` / `-high` / `-xhigh`）。白名单为空时不提供 codex 引擎；默认白名单常量
+  `engines.DEFAULT_CODEX_MODELS` 由维护者在确认真实模型 id 后填写。
+- 回执、核对、停滞告警、驻留、`continue` / `nudge` / `unpark`、`session_key` 续接对两种引擎相同。所有返回（poll / wait / list / digest）
+  都带 `engine`；codex 任务另带 `token_usage`（`input` / `cached_input` / `output` / `reasoning_output` / `turns`，由 runner 按轮累计）。
+
+### 引擎交接（`continue` + 另一引擎的 `model`）
+
+```
+wf_supervise_task(job_id, action="continue", message="Gemini 没有额度了，请接着做完。", model="<gpt-id>-xhigh")
+```
+
+- 适用于可以 `continue` 的终态任务，**也适用于处在额度等待中的 `PARKED` 任务**（`parked.kind == "quota"`）。
+  Gemini 额度用完时，直接用 GPT 模型 id 续跑这个驻留任务即可；额度等待随之结束。同引擎的模型对额度驻留任务无效（用 `unpark`）。
+- **同一个 `job_id` 和任务目录**：会话锁、`write_scope` 租约、Colab 运行时都保留。交接**不停止、不回收** Colab 运行时，
+  并把它们的空闲计时清零。
+- 新引擎第一轮读 `<job_dir>/handover_<n>.md`：原任务书、协调人的话、此前各轮的事实摘要（最后的助手消息、最近的命令和退出码、
+  回执结果、驻留条件与 gq 作业、写过的文件、Colab 运行时）。
+- 会话映射按引擎分别保存对话 id。之后再换回原引擎时，**续接原来那段对话**（附一份简短交接说明），不重新开始。
+- `attempts[]` 每项记录 `engine`；`status.json` 记录 `conversations`（每个引擎一个）和 `engine_switches`。
+- 从额度等待交接时，如果新引擎的第一轮在做任何事之前就失败（不是额度原因），runner 自动回到原引擎的额度等待，并在 `engine_switch_failed` 里记录原因。
+
+### codex 的运行方式
+
+- 命令：`codex exec --json --skip-git-repo-check --ignore-user-config --ignore-rules --disable hooks
+  --dangerously-bypass-approvals-and-sandbox -m <模型> [-c model_reasoning_effort=...] -C <工作目录> -`，提示词从 stdin 传入；
+  续接用 `codex exec resume ... <thread_id> -`（只接受 UUID，从不使用 `--last`）。
+- **权限与 agy worker 相同**：不开沙箱、不请求批准（worker 要跑 ssh/scp、写文件、跑 python）。`read_only` 和 `write_scope`
+  仍由任务书和核对保证，不由沙箱保证。
+- **不改用户的 `~/.codex`**：`--ignore-user-config` 不读 `~/.codex/config.toml`，`--disable hooks` 不运行 `hooks.json`
+  里第三方工具的钩子，`--ignore-rules` 不读执行策略规则。登录凭证仍取自默认的 `CODEX_HOME`（与用户主登录共用同一份
+  `auth.json`，令牌刷新只发生在这一份文件上，不会出现过期的副本）。本工具从不写 `~/.codex`；codex 自己会在那里写会话记录
+  （`resume` 需要）和刷新令牌。`~/.codex/AGENTS.md`（若存在）仍会被 codex 读入，`wf_health_check` 的 `codex.user_agents_md_present` 会提示。
+- 环境：与 agy 相同地清除 `CLAUDE*` / `ANTHROPIC_*` 等变量，另外清除 `OPENAI_API_KEY` / `CODEX_API_KEY` / `OPENAI_BASE_URL`
+  （只用 ChatGPT 登录，不用 API 计费）；保留代理变量；`ZTC_WF_JOB_ID` / `ZTC_WF_JOB_DIR` 等与 agy 相同，Colab 中继照常可用。
+  进程树同样放在 Windows Job 对象里。
+- 事件：codex 原始 JSONL 写入 `<job_dir>/codex_events.ndjson`，并翻译成与 agy 相同格式的 `stream.ndjson`
+  （命令和输出、写过的文件、MCP 调用、每轮 token），所以核对能在工具输出里找到回执数字。停滞诊断读 codex 的 stderr。
+- 回执：codex 的最终消息里必须有一个 JSON 回执；如果没有，runner 续接同一对话追问一次。登录失效（401）时等 30–90 秒重试一次，
+  仍失败则以 `AUTH_REQUIRED` 结束（需要用户自己 `codex login`）。
+- **额度**：报错含 usage limit / 429 时进入 `PARKED` 额度等待（组 `codex`，与 `gemini` 分开）。报错里有重置时间就按它唤醒
+  （多个任务共享 `<state_dir>/codex_quota.json`），没有就按 30 分钟起、每次翻倍、最长 4 小时的退避重试；全局每分钟至多唤醒 1 个任务。
+  codex 没有只读额度查询，所以不探测。日志不记录账号邮箱。
+- **ztc-fuse**：codex worker 通过 `-c mcp_servers.ztc-fuse...` 覆盖项拿到与 agy 相同的 ztc-fuse MCP 服务器（取自 agy 的
+  MCP 注册文件，代理变量只按名字传递），`fuse_review` 规则不变。
+- `nudge`：codex 和 agy 一样不能把消息插进正在运行的一轮；`nudge` 停掉本地进程树，再用 `codex exec resume` 把消息作为下一轮发出。
 
 ## 架构
 
@@ -627,6 +685,9 @@ ztc-wf colab reap       [--job-id ID] [--json]
 | `ZTC_WF_MAX_CONSECUTIVE_FAILURES` | 12 | 连续失败的上限（2–50，熔断） |
 | `ZTC_WF_MAX_RETURN_BYTES` | 4096 | 返回给协调人的结果大小上限 |
 | `ZTC_WF_POLL_DEFAULT_SEC` / `ZTC_WF_POLL_MAX_SEC` | 0 / 600 | `wf_poll_task` 的默认等待时间和最长等待时间 |
+| `ZTC_WF_CODEX` | PATH 中的 `codex` | Codex CLI 可执行文件（`codex.exe` 或 npm 垫片路径；`off` / `none` / `-` 关闭 codex 引擎） |
+| `ZTC_WF_CODEX_MODELS` | `engines.DEFAULT_CODEX_MODELS`（当前为空） | codex 模型白名单（逗号分隔；后缀 `-minimal`…`-xhigh` 是推理强度；Gemini id 不会被当作 codex id） |
+| `ZTC_WF_CODEX_MAX_CONCURRENT` | 3 | codex 任务的单独并发池（1–5，硬上限 5；与 Gemini 的 4+1 互不占用） |
 | `ZTC_WF_FUSE_MCP_NAME` | `ztc-fuse` | agy 里审核服务的名字 |
 | `ZTC_WF_MAX_FUSE_CALLS` | 2 | 每个任务最多几次审核调用（1–5） |
 | `ZTC_WF_AGY_MCP_CONFIG` | `~/.gemini/config/mcp_config.json` | agy 的 MCP 注册文件（健康检查从这里读审核超时） |
