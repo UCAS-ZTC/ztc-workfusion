@@ -501,17 +501,19 @@ def test_limits_count_size_and_timeout(tmp_path: Path) -> None:
     jf = tmp_path / "small.json"
     jf.write_text('{"x": 7}', encoding="utf-8")
 
-    # Max 40 numbers per job
+    # Max 200 numbers per job, emitting ONE summary info flag for numbers beyond the cap
     many = [
         {"name": f"n{i}", "value": "7", "source": "s", "source_file": str(jf), "json_key": "x"}
-        for i in range(42)
+        for i in range(205)
     ]
     records, summary, flags = ns.recheck_numbers_on_source(many, ssh_hosts=[])
-    assert sum(1 for r in records if r["status"] == "verified_on_source") == 40
-    assert sum(1 for r in records if r["status"] == "unreadable") == 2
-    assert "exceeds max 40" in records[40]["reason"]
-    assert summary == "40 verified, 2 unreadable"
-    assert len(flags) == 2
+    assert sum(1 for r in records if r["status"] == "verified_on_source") == 200
+    assert sum(1 for r in records if r["status"] == "not_checked") == 5
+    assert "per-job cap (200)" in records[200]["reason"]
+    assert summary == "200 verified, 5 not checked"
+    assert len(flags) == 1
+    assert flags[0][0] == "number_source_unreadable"
+    assert "5 numbers beyond the per-job cap" in flags[0][1]
 
     # File size cap (local and remote)
     big = tmp_path / "big.json"

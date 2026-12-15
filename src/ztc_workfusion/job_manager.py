@@ -7,6 +7,7 @@ MCP server or the CLI sees exactly the same jobs.
 from __future__ import annotations
 
 import asyncio
+import datetime
 import hashlib
 import inspect
 import json
@@ -42,7 +43,7 @@ from .fsutil import FileLock, atomic_write_json, read_json
 from .gpu_status import gpu_status_summary, poll_once_if_stale
 from .guardrails import load_rules
 from .scope import find_scope_overlaps, normalize_write_scope, parse_scope_entry
-from .jobstore import (MAX_CONTINUE_MESSAGE_CHARS, MAX_CONTINUE_MESSAGE_FILE_BYTES,
+from .jobstore import (JOB_ID_RE, MAX_CONTINUE_MESSAGE_CHARS, MAX_CONTINUE_MESSAGE_FILE_BYTES,
                        RUNNER_START_GRACE_S, SUPERVISOR_ACTIONS, JobFiles, JobStore,
                        agy_version_warning, append_supervisor_decision, is_clean_success,
                        is_failed_terminal_job, job_effectively_parked, new_job_id,
@@ -59,12 +60,12 @@ from .process_utils import kill_if_same, kill_process_tree, truncate_json_payloa
 from .quota import build_continue_document, format_quota_summary, redact_emails
 from .runner import (_all_queue_entries, _build_status_parked, _finalize_attempts_list,
                      _remove_continue_state, _remove_park_state, _valid_continue_state,
-                     _valid_park_state_snapshot, write_full_result)
+                     _valid_park_state_snapshot, result_brief, write_full_result)
 from .server_registry import (OUTDATED_SERVER_HINT, is_version_older,
                               list_servers as list_server_heartbeats)
 from .session_store import SessionStore
 from .verify import (FLAG_SEVERITIES, KNOWN_FLAG_CODES, extract_flag_details, load_evidence,
-                     number_evidence, verify_report)
+                     merge_offline_reverify, number_evidence, verify_report)
 from .workstreams import (DEFAULT_WORKSTREAMS_MAX_BYTES, DEFAULT_WORKSTREAMS_SINCE_DAYS,
                           filter_workstreams_by_age, format_workstreams_overview,
                           load_all_workstreams, read_workstream_detail, rebuild_all_workstreams,
@@ -3067,6 +3068,437 @@ class JobManager:
                 "fp_rate": fp_rate,
             })
         return {"jobs_scanned": jobs_scanned, "codes": rows}
+
+    def reverify_jobs(
+        self,
+        *,
+        job_ids: Optional[Iterable[str]] = None,
+        since: Optional[str] = None,
+        workspace_dir: Optional[str | Path] = None,
+        codes: Optional[Iterable[str]] = None,
+        dry_run: bool = False,
+        remote: bool = False,
+    ) -> dict[str, Any]:
+        """Re-run verification with current code + rules on ended jobs from their stored stream/report files.
+
+        - Never touches QUEUED / RUNNING / PARKED jobs (or jobs whose runner lock is held).
+        - Stores the previous verification in `full_result.json["verification_history"]` with timestamp
+          and tool version, replaces `full_result.json["verification"]`, updates `status.json["brief"]`,
+          and refreshes workstreams (only when `dry_run=False`).
+        - Offline (`remote=False`, default) merges freshly computed static/local checks with carried-forward
+          prior remote-probe findings (`merge_offline_reverify`) so historical remote findings are never lost.
+        - When `dry_run=True`, performs ZERO filesystem writes.
+        """
+        explicit_ids = [str(j).strip() for j in (job_ids or ()) if str(j).strip()]
+        since_epoch: Optional[float] = None
+        since_clean = str(since).strip() if since is not None and str(since).strip() else None
+        if since_clean is not None:
+            try:
+                dt = datetime.datetime.strptime(since_clean, "%Y-%m-%d").replace(tzinfo=datetime.timezone.utc)
+            except ValueError as exc:
+                raise ValueError(f"Invalid --since date {since_clean!r} (expected YYYY-MM-DD).") from exc
+            since_epoch = dt.timestamp()
+        if not explicit_ids and since_epoch is None:
+            raise ValueError("Provide one or more job_ids and/or --since YYYY-MM-DD.")
+
+        code_filter: Optional[set[str]] = None
+        if codes is not None:
+            parsed_codes: set[str] = set()
+            for raw_c in codes:
+                for part in str(raw_c).split(","):
+                    c = part.strip().lower()
+                    if c:
+                        parsed_codes.add(c)
+            unknown_codes = sorted(c for c in parsed_codes if c not in KNOWN_FLAG_CODES)
+            if unknown_codes:
+                raise ValueError(
+                    f"Unknown flag code(s): {', '.join(unknown_codes)}. "
+                    f"Known codes: {', '.join(sorted(KNOWN_FLAG_CODES))}."
+                )
+            if parsed_codes:
+                code_filter = parsed_codes
+
+        ws_path: Optional[Path] = None
+        if workspace_dir is not None and str(workspace_dir).strip():
+            ws_path = Path(str(workspace_dir).strip()).expanduser().resolve()
+            if not ws_path.is_dir():
+                raise ValueError(f"Workspace directory does not exist: '{ws_path}'.")
+
+        # 1. Discover candidate `(job_id, JobFiles_or_None)` pairs
+        candidates: list[tuple[str, Optional[JobFiles]]] = []
+        if ws_path is not None:
+            jobs_root = ws_path / ".workfusion" / "jobs"
+            if explicit_ids:
+                for jid in dict.fromkeys(explicit_ids):
+                    if not JOB_ID_RE.match(jid):
+                        raise ValueError(f"Invalid job_id format: {jid!r}.")
+                    jdir = jobs_root / jid
+                    candidates.append((jid, JobFiles(jdir) if jdir.is_dir() else None))
+            elif jobs_root.is_dir():
+                for child in sorted(jobs_root.iterdir(), key=lambda p: p.name):
+                    if child.is_dir() and JOB_ID_RE.match(child.name):
+                        candidates.append((child.name, JobFiles(child)))
+        else:
+            if explicit_ids:
+                for jid in dict.fromkeys(explicit_ids):
+                    candidates.append((jid, self._files(jid)))
+            else:
+                for jid in self.store.all_ids():
+                    candidates.append((jid, self._files(jid)))
+
+        def _job_timestamp_epoch(jid: str, st: dict[str, Any], spec: Optional[dict[str, Any]]) -> Optional[float]:
+            for raw_v in (
+                st.get("finished_at"),
+                st.get("created_at"),
+                spec.get("created_at") if isinstance(spec, dict) else None,
+            ):
+                if isinstance(raw_v, (int, float)) and not isinstance(raw_v, bool) and math.isfinite(float(raw_v)):
+                    return float(raw_v)
+                if isinstance(raw_v, str) and raw_v.strip():
+                    try:
+                        s_iso = raw_v.strip().replace("Z", "+00:00")
+                        return datetime.datetime.fromisoformat(s_iso).timestamp()
+                    except ValueError:
+                        pass
+            m_id = re.match(r"^wf_(\d{8})_(\d{6})_", jid)
+            if m_id:
+                try:
+                    dt_id = datetime.datetime.strptime(
+                        m_id.group(1) + m_id.group(2), "%Y%m%d%H%M%S"
+                    ).replace(tzinfo=datetime.timezone.utc)
+                    return dt_id.timestamp()
+                except ValueError:
+                    pass
+            return None
+
+        def _ver_signature(v: Any) -> Any:
+            if not isinstance(v, dict):
+                return None
+            return (
+                v.get("ok"),
+                v.get("flags_blocking"),
+                v.get("flags_info"),
+                list(v.get("flags") or []),
+                [(d["code"], d["severity"], d["text"]) for d in extract_flag_details(v)],
+            )
+
+        counts_before_by_code: dict[str, int] = {}
+        counts_after_by_code: dict[str, int] = {}
+        jobs_before_by_code: dict[str, set[str]] = {}
+        jobs_after_by_code: dict[str, set[str]] = {}
+        results_rows: list[dict[str, Any]] = []
+        skipped_rows: list[dict[str, str]] = []
+        filtered_out = 0
+        blocking_before_total = 0
+        blocking_after_total = 0
+        info_before_total = 0
+        info_after_total = 0
+        changed_count = 0
+        unchanged_count = 0
+        written_count = 0
+        now_iso = utc_timestamp()
+
+        for jid, files in candidates:
+            if files is None or not files.dir.is_dir():
+                skipped_rows.append({"job_id": jid, "reason": "job directory not found"})
+                continue
+            st = read_status(files)
+            spec_raw = read_json(files.spec, default=None)
+            spec = spec_raw if isinstance(spec_raw, dict) else None
+
+            if since_epoch is not None:
+                jep = _job_timestamp_epoch(jid, st, spec)
+                if jep is None or jep < since_epoch:
+                    continue
+
+            status_val = st.get("status")
+            if not is_terminal_value(status_val) or job_effectively_parked(files, st) or runner_alive(files):
+                skipped_rows.append({
+                    "job_id": jid,
+                    "reason": f"active job (status={status_val or 'unknown'})",
+                })
+                continue
+
+            if not files.spec.exists() or spec is None:
+                skipped_rows.append({"job_id": jid, "reason": "missing or corrupt spec.json"})
+                continue
+            if not files.full_result.exists():
+                skipped_rows.append({"job_id": jid, "reason": "missing full_result.json"})
+                continue
+            full_raw = read_json(files.full_result, default=None)
+            if not isinstance(full_raw, dict):
+                skipped_rows.append({"job_id": jid, "reason": "corrupt full_result.json"})
+                continue
+            st_att = int(st.get("attempt") or 1)
+            fr_att = int(full_raw.get("attempt") or 1)
+            if st_att != fr_att:
+                skipped_rows.append({
+                    "job_id": jid,
+                    "reason": f"incomplete finalization (status attempt={st_att}, full_result attempt={fr_att})",
+                })
+                continue
+            report = full_raw.get("report")
+            if not isinstance(report, dict):
+                skipped_rows.append({"job_id": jid, "reason": "no report in full_result.json"})
+                continue
+            if not files.stream.exists():
+                skipped_rows.append({"job_id": jid, "reason": "missing stream.ndjson"})
+                continue
+
+            prev_ver = full_raw.get("verification") if isinstance(full_raw.get("verification"), dict) else None
+            prev_details = extract_flag_details(prev_ver)
+            prev_codes = [d["code"] for d in prev_details]
+            if code_filter is not None and not (set(prev_codes) & code_filter):
+                filtered_out += 1
+                continue
+
+            rt = spec.get("runtime") if isinstance(spec.get("runtime"), dict) else {}
+            fuse_name = str(rt.get("fuse_mcp_name") or self.config.fuse_mcp_name or "ztc-fuse")
+            ev = load_evidence(files.stream, fuse_name=fuse_name)
+            if ev.stream_nonempty_lines > 0 and ev.stream_events_parsed == 0:
+                skipped_rows.append({"job_id": jid, "reason": "unrecognized stream schema"})
+                continue
+            ev_cur = load_evidence(files.stream, fuse_name=fuse_name, min_attempt=st_att) if st_att > 1 else None
+
+            brief_text = files.prompt.read_text(encoding="utf-8", errors="replace") if files.prompt.exists() else ""
+            eff_ws = str(ws_path) if ws_path is not None else spec.get("workspace_dir")
+            if self.config.rules_file:
+                eff_rules_file: Optional[str] = str(self.config.rules_file)
+            elif ws_path is not None:
+                ws_rules = ws_path / ".workfusion" / "rules.json"
+                eff_rules_file = str(ws_rules) if ws_rules.exists() else None
+            elif "rules_file" in rt:
+                eff_rules_file = rt["rules_file"]
+            else:
+                eff_rules_file = None
+
+            rules_loaded = load_rules(eff_rules_file, eff_ws)
+            rules_sha = rules_loaded.sha256
+
+            park_rej = full_raw.get("park_rejection") if isinstance(full_raw.get("park_rejection"), dict) else (
+                st.get("park_rejection") if isinstance(st.get("park_rejection"), dict) else None
+            )
+            extra_vflags = (
+                [(str(park_rej["code"]), str(park_rej["text"]))]
+                if park_rej and park_rej.get("code") and park_rej.get("text") else None
+            )
+            job_end_epoch = st.get("finished_at") if st.get("finished_at") is not None else full_raw.get("finished_at")
+            ssh_hosts_list = list(spec.get("ssh_hosts") or [])
+            gq_root = rt["gq_root"] if "gq_root" in rt else self.config.gq_root
+
+            use_static_only = (not remote) and (prev_ver is not None)
+            raw_new_ver = verify_report(
+                report=report,
+                ev=ev,
+                current_ev=ev_cur,
+                job_id=jid,
+                read_only=bool(spec.get("read_only")),
+                fuse_mode=str(spec.get("fuse_review") or ("required" if spec.get("require_fuse_review") else "off")),
+                artifacts_dir=str(files.dir / "artifacts"),
+                ssh_hosts=ssh_hosts_list,
+                launches=[x for x in (full_raw.get("launch_commands") or []) if not str(x).startswith("[script ")],
+                gq_root=gq_root,
+                remote=remote,
+                probe_local=not use_static_only,
+                workspace_dir=eff_ws,
+                rules_file=eff_rules_file,
+                brief_text=brief_text,
+                write_scope=spec.get("write_scope"),
+                extra_flags=extra_vflags,
+                job_end_epoch=job_end_epoch,
+            )
+            prev_ver_ts = (
+                str(prev_ver.get("reverified_at") or prev_ver.get("verified_at"))
+                if isinstance(prev_ver, dict) and (prev_ver.get("reverified_at") or prev_ver.get("verified_at"))
+                else (
+                    datetime.datetime.fromtimestamp(float(job_end_epoch), tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    if isinstance(job_end_epoch, (int, float)) else None
+                )
+            )
+            prev_had_rules = isinstance(prev_ver, dict) and isinstance((prev_ver.get("checked") or {}).get("rules"), dict)
+            rules_missing_or_broken = bool(rules_loaded.error) or (prev_had_rules and rules_loaded.rules is None)
+            cur_bp_max = (
+                rules_loaded.rules.no_bulk_pull.max_bytes
+                if (rules_loaded.rules and rules_loaded.rules.no_bulk_pull)
+                else None
+            )
+            new_ver = (
+                raw_new_ver
+                if remote
+                else merge_offline_reverify(
+                    raw_new_ver, prev_ver,
+                    hosts=ssh_hosts_list, prev_verified_at=prev_ver_ts,
+                    static_only=use_static_only, report=report,
+                    missing_scripts=ev.missing_scripts,
+                    rules_missing_or_broken=rules_missing_or_broken,
+                    current_bulk_pull_max_bytes=cur_bp_max,
+                )
+            )
+            new_ver["reverified_at"] = now_iso
+            new_ver["tool_version"] = ztc_workfusion.__version__
+            new_ver["reverify_mode"] = "remote" if remote else "offline"
+            if rules_sha:
+                new_ver["rules_sha256"] = rules_sha
+
+            after_details = extract_flag_details(new_ver)
+            new_brief = result_brief(report, new_ver)
+            is_changed = (_ver_signature(prev_ver) != _ver_signature(new_ver)) or (st.get("brief") != new_brief)
+
+            after_codes = [d["code"] for d in after_details]
+            prev_texts = {(d["code"], d["text"]) for d in prev_details}
+            after_texts = {(d["code"], d["text"]) for d in after_details}
+            cleared_flags = [
+                {"code": d["code"], "severity": d["severity"], "text": d["text"]}
+                for d in prev_details if (d["code"], d["text"]) not in after_texts
+            ]
+            added_flags = [
+                {"code": d["code"], "severity": d["severity"], "text": d["text"]}
+                for d in after_details if (d["code"], d["text"]) not in prev_texts
+            ]
+            remaining_blocking = [
+                {"code": d["code"], "text": d["text"], "origin": d.get("origin")}
+                for d in after_details if d["severity"] == "blocking"
+            ]
+
+            wrote = False
+            if not dry_run and is_changed:
+                lock = FileLock(files.runner_lock)
+                if not lock.acquire(timeout=0.0):
+                    skipped_rows.append({"job_id": jid, "reason": "runner lock held"})
+                    continue
+                try:
+                    st_locked = read_status(files)
+                    # Note: do NOT call runner_alive(files) here because WE currently hold files.runner_lock!
+                    if (not is_terminal_value(st_locked.get("status"))
+                            or job_effectively_parked(files, st_locked)):
+                        skipped_rows.append({
+                            "job_id": jid,
+                            "reason": f"active job (status={st_locked.get('status') or 'unknown'})",
+                        })
+                        continue
+                    full_locked = read_json(files.full_result, default=None)
+                    if not isinstance(full_locked, dict):
+                        skipped_rows.append({"job_id": jid, "reason": "corrupt full_result.json"})
+                        continue
+                    prev_locked = full_locked.get("verification")
+                    if _ver_signature(prev_locked) != _ver_signature(prev_ver):
+                        skipped_rows.append({"job_id": jid, "reason": "verification modified concurrently"})
+                        continue
+                    if isinstance(prev_locked, dict):
+                        prev_tv = (
+                            _clean_version(prev_locked.get("tool_version"))
+                            or _clean_version(full_locked.get("tool_version"))
+                            or _clean_version(st_locked.get("tool_version"))
+                        )
+                        hist = full_locked.get("verification_history")
+                        hist_list = list(hist) if isinstance(hist, list) else []
+                        hist_list.append({
+                            "archived_at": now_iso,
+                            "archived_by_version": ztc_workfusion.__version__,
+                            "tool_version": prev_tv,
+                            "mode": "remote" if remote else "offline",
+                            "rules_sha256": rules_sha,
+                            "verification": prev_locked,
+                        })
+                        full_locked["verification_history"] = hist_list[-50:]
+                    full_locked["verification"] = new_ver
+                    # Write full_result.json first, then status.json (atomic commit order)
+                    atomic_write_json(files.full_result, full_locked)
+                    st_locked["brief"] = new_brief
+                    write_status(files, st_locked)
+                    wrote = True
+                    written_count += 1
+                    skey = st_locked.get("session_key") or spec.get("session_key")
+                    if isinstance(skey, str) and skey.strip() and self.config.state_dir.exists():
+                        try:
+                            update_workstream(
+                                state_dir=self.config.state_dir,
+                                locks_dir=self.config.locks_dir,
+                                jobs_index_dir=self.config.jobs_index_dir,
+                                session_key=skey,
+                                extra_job_dirs=(files.dir,),
+                            )
+                        except Exception:  # noqa: BLE001
+                            pass
+                finally:
+                    lock.release()
+
+            # Record aggregate counters only once the job is confirmed not skipped
+            b_before = sum(1 for d in prev_details if d["severity"] == "blocking")
+            i_before = sum(1 for d in prev_details if d["severity"] != "blocking")
+            b_after = sum(1 for d in after_details if d["severity"] == "blocking")
+            i_after = sum(1 for d in after_details if d["severity"] != "blocking")
+            blocking_before_total += b_before
+            info_before_total += i_before
+            blocking_after_total += b_after
+            info_after_total += i_after
+            for d in prev_details:
+                c = d["code"]
+                counts_before_by_code[c] = counts_before_by_code.get(c, 0) + 1
+                jobs_before_by_code.setdefault(c, set()).add(jid)
+            for d in after_details:
+                c = d["code"]
+                counts_after_by_code[c] = counts_after_by_code.get(c, 0) + 1
+                jobs_after_by_code.setdefault(c, set()).add(jid)
+            if is_changed:
+                changed_count += 1
+            else:
+                unchanged_count += 1
+
+            results_rows.append({
+                "job_id": jid,
+                "status": status_val,
+                "title": str(st.get("title") or spec.get("task_title") or "")[:70],
+                "before_blocking": b_before,
+                "before_info": i_before,
+                "after_blocking": b_after,
+                "after_info": i_after,
+                "before_codes": prev_codes,
+                "after_codes": after_codes,
+                "cleared_flags": cleared_flags,
+                "added_flags": added_flags,
+                "remaining_blocking": remaining_blocking,
+                "changed": is_changed,
+                "written": wrote,
+            })
+
+        all_seen_codes = sorted(
+            set(counts_before_by_code) | set(counts_after_by_code),
+            key=lambda c: (-counts_before_by_code.get(c, 0), -counts_after_by_code.get(c, 0), c),
+        )
+        code_summary = [
+            {
+                "code": c,
+                "severity": FLAG_SEVERITIES.get(c, "blocking"),
+                "before_count": counts_before_by_code.get(c, 0),
+                "after_count": counts_after_by_code.get(c, 0),
+                "before_jobs": len(jobs_before_by_code.get(c, set())),
+                "after_jobs": len(jobs_after_by_code.get(c, set())),
+            }
+            for c in all_seen_codes
+        ]
+
+        return {
+            "dry_run": dry_run,
+            "mode": "remote" if remote else "offline",
+            "tool_version": ztc_workfusion.__version__,
+            "since": since_clean,
+            "workspace": str(ws_path) if ws_path is not None else None,
+            "codes_filter": sorted(code_filter) if code_filter else None,
+            "jobs_reverified": len(results_rows),
+            "jobs_changed": changed_count,
+            "jobs_unchanged": unchanged_count,
+            "jobs_written": written_count,
+            "jobs_filtered_out": filtered_out,
+            "jobs_skipped": len(skipped_rows),
+            "blocking_before_total": blocking_before_total,
+            "blocking_after_total": blocking_after_total,
+            "info_before_total": info_before_total,
+            "info_after_total": info_after_total,
+            "code_summary": code_summary,
+            "jobs": results_rows,
+            "skipped": skipped_rows,
+        }
 
     def digest(
         self,

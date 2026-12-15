@@ -53,7 +53,7 @@ try:
 except ImportError:  # pragma: no cover - Python < 3.11 fallback
     import sre_parse as _re_parser  # type: ignore[no-redef]
 
-MAX_SOURCE_NUMBERS = 40
+MAX_SOURCE_NUMBERS = 200
 MAX_SOURCE_FILE_BYTES = 20 * 1024 * 1024  # 20 MiB
 REMOTE_SOURCE_TIMEOUT_S = 30.0
 LOCAL_SOURCE_TIMEOUT_S = 15.0
@@ -847,7 +847,7 @@ import sys
 import time
 
 HARD_MAX_BYTES = 20 * 1024 * 1024
-HARD_MAX_QUERIES = 40
+HARD_MAX_QUERIES = 200
 HARD_MAX_PATTERN = 300
 HARD_MAX_VAL = 512
 HARD_MAX_CSV_ROWS = 250000
@@ -1555,6 +1555,7 @@ def recheck_numbers_on_source(
     remote_queries: dict[str, list[dict[str, Any]]] = {}
     pending_meta: dict[int, tuple[str, Any, str, str]] = {}
     structured_count = 0
+    over_cap_count = 0
 
     def _set_unreadable(idx: int, name: str, raw_val: Any, src_disp: str, loc: str, reason: str) -> None:
         rec: dict[str, Any] = {
@@ -1605,10 +1606,18 @@ def recheck_numbers_on_source(
             sf_disp = _sanitize_text(sf_raw.strip(), 200) if isinstance(sf_raw, str) else ""
             structured_count += 1
             if structured_count > max_numbers:
-                _set_unreadable(
-                    idx, name, raw_val, sf_disp, "",
-                    f"exceeds max {max_numbers} source-checked numbers per job",
-                )
+                over_cap_count += 1
+                rec_cap: dict[str, Any] = {
+                    "index": idx,
+                    "name": name,
+                    "reported": rep_disp,
+                    "status": "not_checked",
+                    "reason": _sanitize_text(f"exceeds per-job cap ({max_numbers})", MAX_REASON_LEN),
+                    "over_cap": True,
+                }
+                if sf_disp:
+                    rec_cap["source_file"] = sf_disp
+                records[idx] = rec_cap
                 continue
 
             if not has_sf:
@@ -1803,5 +1812,39 @@ def recheck_numbers_on_source(
             f"number source unreadable (+{len(rest)} more): {sample}{more}",
         ))
 
+    if over_cap_count > 0:
+        flags.append(("number_source_unreadable", format_over_cap_flag(over_cap_count, max_numbers)))
+
     summary = _format_summary(final_records)
     return final_records, summary, flags
+
+
+def count_source_checked_numbers(numbers: Iterable[Any]) -> int:
+    """Count report numbers that enter source-check budgeting (exact same rule as `recheck_numbers_on_source`)."""
+    cnt = 0
+    for n in numbers:
+        if not isinstance(n, dict):
+            continue
+        sf_raw = n.get("source_file")
+        has_sf = isinstance(sf_raw, str) and bool(sf_raw.strip())
+        jk_raw = n.get("json_key")
+        pat_raw = n.get("pattern")
+        csv_raw = n.get("csv")
+        line_raw = n.get("line")
+        nonempty_locs = [
+            lbl for lbl, v in (("json_key", jk_raw), ("pattern", pat_raw), ("csv", csv_raw))
+            if _is_nonempty_locator(lbl, v)
+        ]
+        line_present = line_raw is not None and not (
+            isinstance(line_raw, int) and not isinstance(line_raw, bool) and line_raw == 0 and nonempty_locs != ["pattern"]
+        )
+        if has_sf or nonempty_locs or line_present:
+            cnt += 1
+    return cnt
+
+
+def format_over_cap_flag(over_cap_count: int, max_numbers: int = MAX_SOURCE_NUMBERS) -> str:
+    """Canonical singular/plural summary info flag text for numbers beyond the per-job source-check cap."""
+    noun = "number" if over_cap_count == 1 else "numbers"
+    verb = "was" if over_cap_count == 1 else "were"
+    return f"{over_cap_count} {noun} beyond the per-job cap ({max_numbers}) {verb} not source-checked"

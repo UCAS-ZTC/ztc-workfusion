@@ -10,6 +10,7 @@
   python -m ztc_workfusion.cli audit     <job_id> [--reverify] [--max-bytes 16000]  # supervisor's evidence view
   python -m ztc_workfusion.cli flag-fp   <job_id> <code> [--note TEXT]  # mark a verification flag false positive
   python -m ztc_workfusion.cli flag-stats [--json]                      # per-code flag counts and FP rates
+  python -m ztc_workfusion.cli reverify  [job_id ...] [--since YYYY-MM-DD] [--workspace DIR] [--codes c1,c2] [--dry-run] [--remote] [--json]
   python -m ztc_workfusion.cli gpu       [--host HOST] [--json]         # probe default SSH host GPU & gq status now
   python -m ztc_workfusion.cli digest    [--all] [--no-mark]            # compact digest of unseen finished + active jobs
   python -m ztc_workfusion.cli notes     [--workspace DIR] [--accept ID... --to FILE | --reject ID... | --clear-ids ID...]
@@ -89,6 +90,54 @@ def _print(obj: Any) -> None:
     sys.stdout.flush()
 
 
+def format_reverify_report(res: dict[str, Any]) -> str:
+    """Format `JobManager.reverify_jobs()` output as a concise human-readable summary."""
+    mode_tag = "DRY-RUN" if res.get("dry_run") else "APPLIED"
+    lines = [
+        f"Reverify ({mode_tag}, mode={res.get('mode')}, version={res.get('tool_version')}): "
+        f"reverified={res.get('jobs_reverified', 0)} changed={res.get('jobs_changed', 0)} "
+        f"unchanged={res.get('jobs_unchanged', 0)} written={res.get('jobs_written', 0)} "
+        f"filtered={res.get('jobs_filtered_out', 0)} skipped={res.get('jobs_skipped', 0)}",
+        f"Total flags: blocking {res.get('blocking_before_total', 0)} -> {res.get('blocking_after_total', 0)}, "
+        f"info {res.get('info_before_total', 0)} -> {res.get('info_after_total', 0)}",
+    ]
+    code_rows = res.get("code_summary") or []
+    if code_rows:
+        w = max(4, max(len(str(r["code"])) for r in code_rows))
+        lines.append("")
+        lines.append(f"{'CODE':<{w}}  {'SEV':<8}  {'BEFORE':>6}  {'AFTER':>6}  {'JOBS':>9}")
+        for r in code_rows:
+            jobs_s = f"{r['before_jobs']}->{r['after_jobs']}"
+            lines.append(
+                f"{r['code']:<{w}}  {r['severity']:<8}  {r['before_count']:>6}  {r['after_count']:>6}  {jobs_s:>9}"
+            )
+    job_rows = res.get("jobs") or []
+    if job_rows:
+        lines.append("")
+        lines.append("Per-job before -> after (blocking / info):")
+        for jr in job_rows:
+            mark = "*" if jr.get("changed") else " "
+            cleared = [f["code"] for f in (jr.get("cleared_flags") or [])]
+            added = [f["code"] for f in (jr.get("added_flags") or [])]
+            note_parts: list[str] = []
+            if cleared:
+                note_parts.append(f"cleared={','.join(cleared)}")
+            if added:
+                note_parts.append(f"added={','.join(added)}")
+            note_s = f"  [{'; '.join(note_parts)}]" if note_parts else ""
+            lines.append(
+                f"  {mark} {jr['job_id']}  blocking {jr['before_blocking']}->{jr['after_blocking']}  "
+                f"info {jr['before_info']}->{jr['after_info']}{note_s}"
+            )
+    skipped = res.get("skipped") or []
+    if skipped:
+        lines.append("")
+        lines.append(f"Skipped ({len(skipped)}):")
+        for sk in skipped:
+            lines.append(f"  - {sk['job_id']}: {sk['reason']}")
+    return "\n".join(lines) + "\n"
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv[:1] == ["codex-exec"]:
@@ -162,6 +211,19 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_flag_fp.add_argument("--note", default="")
     p_flag_stats = sub.add_parser("flag-stats")
     p_flag_stats.add_argument("--json", dest="as_json", action="store_true")
+    p_reverify = sub.add_parser(
+        "reverify",
+        help="re-run verification with current code + rules on ended jobs (preserves verification_history)",
+    )
+    p_reverify.add_argument("job_ids", nargs="*", help="ended job ID(s) to re-verify")
+    p_reverify.add_argument("--since", default=None, help="re-verify ended jobs on/after YYYY-MM-DD (UTC)")
+    p_reverify.add_argument("--workspace", default=None, help="scan <workspace>/.workfusion/jobs/ directly")
+    p_reverify.add_argument("--codes", default=None, help="comma-separated flag codes to filter target jobs")
+    p_reverify.add_argument("--dry-run", dest="dry_run", action="store_true",
+                            help="print before/after counts without writing any files")
+    p_reverify.add_argument("--remote", action="store_true",
+                            help="re-run live remote SSH probes (default: offline stream/report + carried-forward remote probes)")
+    p_reverify.add_argument("--json", dest="as_json", action="store_true")
     p_gpu = sub.add_parser("gpu")
     p_gpu.add_argument("--host", default=None, help="override default SSH host (must be in allowed hosts)")
     p_gpu.add_argument("--timeout", type=float, default=15.0)
@@ -379,7 +441,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     # also accept --state-dir after the subcommand
     for p in (p_wait, p_supervise, p_status, p_list, p_cancel, p_resolve, p_audit, p_origins,
-              p_flag_fp, p_flag_stats, p_gpu, p_digest, p_recover, p_notes, p_ws, p_servers,
+              p_flag_fp, p_flag_stats, p_reverify, p_gpu, p_digest, p_recover, p_notes, p_ws, p_servers,
               p_colab, pc_new, pc_exec, pc_up, pc_dl, pc_stop, pc_list, pc_usage, pc_push,
               pc_fetch, pc_cache, pcc_put, pcc_list, pcc_rm, pcc_verify, pcc_gc,
               pc_pull, pc_status, pc_reap):
@@ -573,6 +635,28 @@ def main(argv: Optional[list[str]] = None) -> int:
                 f"{r['code']:<{w}}  {r['severity']:<8}  {r['count']:>5}  {r['jobs']:>4}  {r['fp']:>4}  {rate_s:>7}\n"
             )
         sys.stdout.flush()
+        return 0
+    if args.cmd == "reverify":
+        code_list = [args.codes] if args.codes else None
+        try:
+            res = mgr.reverify_jobs(
+                job_ids=args.job_ids,
+                since=args.since,
+                workspace_dir=args.workspace,
+                codes=code_list,
+                dry_run=bool(args.dry_run),
+                remote=bool(args.remote),
+            )
+        except ValueError as exc:
+            sys.stderr.write(str(exc) + "\n")
+            if args.as_json:
+                _print({"error": str(exc)})
+            return 2
+        if args.as_json:
+            _print(res)
+        else:
+            sys.stdout.write(format_reverify_report(res))
+            sys.stdout.flush()
         return 0
     if args.cmd == "gpu":
         ok, payload = mgr.probe_gpu_now(host=args.host, timeout=max(2.0, float(args.timeout)))

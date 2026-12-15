@@ -85,7 +85,9 @@ def parse_scope_entry(
     if _CTRL_RE.search(trimmed):
         raise ValueError(f"write_scope entry contains control characters: {raw!r}.")
 
-    rs = is_remote_spec(trimmed)
+    if re.match(r"^-[A-Za-z0-9_.\-]+:", trimmed):
+        raise ValueError(f"Invalid remote write_scope host: {raw!r}.")
+    rs = is_remote_spec(trimmed, transfer_context=False)
     if rs is not None:
         raw_host, raw_rpath = rs[0].strip(), rs[1].strip()
         if not raw_host or raw_host.startswith("-"):
@@ -540,3 +542,181 @@ def path_in_scope(
     if target is None:
         return None
     return any(entry_covers_target(e, target) for e in entries)
+
+
+def entry_is_file_or_file_glob(entry: ScopeEntry) -> bool:
+    """True when `entry` targets a file or file-glob (not a bare directory lease)."""
+    if entry.is_explicit_dir or not entry.segments:
+        return False
+    last = entry.segments[-1]
+    if last in ("*", "**"):
+        return False
+    if _ALPHA_FILE_EXT_RE.search(last):
+        return True
+    return _has_glob(last)
+
+
+def path_in_file_scope(
+    host: str,
+    path: str,
+    entries: Sequence[ScopeEntry],
+    *,
+    workspace_dir: Optional[str | Path] = None,
+    cwd: Optional[str] = None,
+) -> bool:
+    """True iff `(host, path)` is covered by a file or file-glob `ScopeEntry` (not a bare dir entry)."""
+    target = parse_concrete_target(host, path, workspace_dir=workspace_dir, cwd=cwd)
+    if target is None:
+        return False
+    return any(entry_is_file_or_file_glob(e) and entry_covers_target(e, target) for e in entries)
+
+
+def glob_target_in_scope(
+    host: str,
+    path: str,
+    entries: Sequence[ScopeEntry],
+    *,
+    workspace_dir: Optional[str | Path] = None,
+    cwd: Optional[str] = None,
+) -> Optional[bool]:
+    """Check whether EVERY concrete filename matched by a single-segment `*`-glob `path`
+    (e.g. `src/pkg/mod_*.py`) lies strictly inside `entries`.
+
+    Exact necessary-and-sufficient subset check for `*`-only filename globs (no `**`, `?`, `[`, or `..`,
+    and no wildcards in parent directory segments): replace every `*` in the final segment with a
+    fresh sentinel character `\\x01` (not occurring in any scope pattern) AND with `""`; both probes
+    must match a scope entry whose corresponding segment has no `?` (pure `*` / literal pattern).
+    """
+    raw = str(path or "").strip().replace("\\", "/")
+    if not raw or "*" not in raw:
+        return None
+    parts = [p for p in raw.split("/") if p]
+    if not parts or ".." in parts:
+        return False
+    last = parts[-1]
+    parent_parts = parts[:-1]
+    # Only single-segment `*` globs in the filename (never `**`, `?`, `[`, or parent wildcards)
+    if "**" in last or "?" in last or "[" in last or any(_has_glob(p) for p in parent_parts):
+        return False
+    if "\ue001" in raw:
+        return False
+    # Replace `*` in final segment only
+    idx_slash = raw.rfind("/")
+    prefix = raw[:idx_slash + 1] if idx_slash >= 0 else ""
+    base = raw[idx_slash + 1:] if idx_slash >= 0 else raw
+    probe_sent = prefix + base.replace("*", "\ue001")
+    probe_empty = prefix + base.replace("*", "")
+    t_sent = parse_concrete_target(host, probe_sent, workspace_dir=workspace_dir, cwd=cwd)
+    if t_sent is None:
+        return None
+    t_empty = parse_concrete_target(host, probe_empty, workspace_dir=workspace_dir, cwd=cwd) if base.replace("*", "") else None
+    for e in entries:
+        # Reject entries containing `?` in any segment (conservative against single-char `?` mismatching multi-char `*`)
+        if any("?" in seg for seg in e.segments):
+            continue
+        if not entry_covers_target(e, t_sent):
+            continue
+        if t_empty is not None and not entry_covers_target(e, t_empty):
+            continue
+        return True
+    return False
+
+
+def is_file_lease_parent_dir(
+    host: str,
+    path: str,
+    declared: Sequence[ScopeEntry],
+    *,
+    workspace_dir: Optional[str | Path] = None,
+    cwd: Optional[str] = None,
+) -> bool:
+    """True iff `(host, path)` is the exact immediate parent directory of at least one declared
+    file or file-glob `ScopeEntry` (`entry_is_file_or_file_glob(e)` is True).
+
+    Used ONLY to allow idempotent directory creation (`mkdir -p`, `Path.mkdir(..., exist_ok=True)`,
+    `os.makedirs(..., exist_ok=True)`, `New-Item -ItemType Directory -Force`) of the parent directory
+    needed to write a leased file — NEVER allowed for directory leases, deletions, or file writes."""
+    target = parse_concrete_target(host, path, workspace_dir=workspace_dir, cwd=cwd)
+    if target is None or not target.segments:
+        return False
+    for e in declared:
+        if e.host != target.host or e.root != target.root:
+            continue
+        if not entry_is_file_or_file_glob(e):
+            continue
+        if len(e.segments) != len(target.segments) + 1:
+            continue
+        parent_segs = e.segments[:-1]
+        if all(_seg_matches_literal(p, t) for p, t in zip(parent_segs, target.segments)):
+            return True
+    return False
+
+
+def truncated_path_could_be_in_scope(
+    host: str,
+    prefix_path: str,
+    entries: Sequence[ScopeEntry],
+    *,
+    workspace_dir: Optional[str | Path] = None,
+    cwd: Optional[str] = None,
+) -> Optional[bool]:
+    """Check whether a stream-truncated path prefix (`prefix_path` before `…`) could still match some
+    entry in `entries` once its missing suffix is restored.
+
+    Returns `False` if the visible prefix has already diverged from every entry on `host` (or contains `..`).
+    Returns `True` if at least one entry could still cover an extension of `prefix_path`.
+    Returns `None` if the prefix cannot be anchored to a root (e.g. remote relative path without cwd).
+    """
+    raw = str(prefix_path or "").strip().replace("\\", "/")
+    host_l = host.strip().lower()
+    if not host_l:
+        return None
+    matching_host = [e for e in entries if e.host == host_l]
+    if not matching_host:
+        return False
+    if not raw:
+        return True
+
+    # A partial prefix containing `..` is treated as diverged (prevents `..` traversal hides).
+    raw_parts = [p for p in raw.split("/") if p]
+    if ".." in raw_parts:
+        return False
+
+    # Bare truncated Windows drive prefix (`D` or `D:`) on local host
+    if host_l == "local" and (len(raw) == 1 and raw.isalpha() or (len(raw) == 2 and raw[0].isalpha() and raw[1] == ":")):
+        drv = raw[0].lower() + ":"
+        return any(e.root == drv for e in matching_host)
+
+    trailing_slash = raw.endswith("/")
+    # Anchor via parse_concrete_target on the prefix itself
+    target = parse_concrete_target(host, raw, workspace_dir=workspace_dir, cwd=cwd)
+    if target is None:
+        # Handle bare `/` on remote host or partial relative path on remote host
+        if host_l != "local" and raw == "/":
+            return any(e.root == "" for e in matching_host)
+        return None
+
+    t_segs = target.segments
+    if trailing_slash:
+        complete = t_segs
+        partial = ""
+    elif t_segs:
+        complete = t_segs[:-1]
+        partial = t_segs[-1]
+    else:
+        complete = ()
+        partial = ""
+
+    # Construct a synthetic ScopeEntry representing `complete` + (`partial*` if partial else `**`)
+    pat_segs = complete + ((partial + "*",) if partial else ("**",))
+    probe = ScopeEntry(
+        raw=raw,
+        display=raw,
+        host=target.host,
+        root=target.root,
+        segments=pat_segs,
+        is_glob=True,
+        is_explicit_dir=False,
+        case_insensitive=target.case_insensitive,
+    )
+    return any(entries_overlap(e, probe) for e in matching_host)

@@ -18,6 +18,7 @@ agent prints itself (`echo 0.91`) counts as seen - `checked.typed_values` lists 
 from __future__ import annotations
 
 import ast
+import fnmatch
 import hashlib
 import json
 import os
@@ -25,18 +26,53 @@ import posixpath
 import re
 import shlex
 import subprocess
+import tarfile
+import tempfile
 import time
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from .agy_runner import _LAUNCH_RE, is_fuse_tool, nonzero_exit_code
-from .guardrails import (_flag_value, _is_null_sink, _local_pipe_write_targets, _positional_args,
-                         cmd_name, evaluate_guardrails, is_remote_spec, parse_transfer_args,
-                         shell_tokens, split_redirections, split_segments, strip_command_wrappers,
-                         unwrap_ssh)
-from .number_source import recheck_numbers_on_source
-from .scope import ScopeEntry, _seg_matches_literal, parse_scope_entry, path_in_scope
+from .guardrails import (
+    _PS_COMMON_VAL_FLAGS,
+    _flag_value,
+    _is_null_sink,
+    _local_pipe_write_targets,
+    _positional_args,
+    _ssh_host_part,
+    cmd_name,
+    evaluate_guardrails,
+    expand_brace_candidates,
+    expand_vars_candidates,
+    extract_remote_invocations,
+    extract_shell_substitutions,
+    is_remote_spec,
+    is_truncated_command,
+    is_truncated_null_sink,
+    parse_pwsh_flag_value,
+    parse_transfer_args,
+    shell_tokens,
+    split_heredocs_and_commands,
+    split_pwsh_csv_arg,
+    split_redirections,
+    split_segments,
+    strip_command_wrappers,
+    unwrap_ssh,
+    update_var_env,
+)
+from .number_source import count_source_checked_numbers, format_over_cap_flag, recheck_numbers_on_source
+from .scope import (
+    ScopeEntry,
+    _seg_matches_literal,
+    glob_target_in_scope,
+    is_file_lease_parent_dir,
+    parse_scope_entry,
+    path_in_file_scope,
+    path_in_scope,
+    truncated_path_could_be_in_scope,
+)
 
 WRITE_TOOLS = frozenset({"write_file", "edit_file", "write_to_file", "replace_file_content",
                          "multi_replace_file_content", "multi_replace", "sed_file", "notebook_edit"})
@@ -120,6 +156,7 @@ _LEGACY_FLAG_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"^\d+ number source\(s\) never touched"), "number_source_untouched"),
     (re.compile(r"^number source mismatch "), "number_source_mismatch"),
     (re.compile(r"^number source unreadable[: (]"), "number_source_unreadable"),
+    (re.compile(r"^\d+ numbers? beyond the per-job cap\b"), "number_source_unreadable"),
     (re.compile(r"^number scale mismatch "), "number_scale_mismatch"),
     (re.compile(r"^server check on .+ failed:"), "server_check_failed"),
     (re.compile(r"^reported change never touched"), "change_untouched"),
@@ -153,11 +190,14 @@ _LEGACY_FLAG_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 
-def make_flag_detail(code: str, text: str) -> dict[str, str]:
-    """Create a normalized `{code, severity, text}` record."""
+def make_flag_detail(code: str, text: str, *, origin: Optional[str] = None) -> dict[str, str]:
+    """Create a normalized `{code, severity, text}` record (with optional `origin` metadata)."""
     clean_text = " ".join(str(text).split())[:220]
     sev = FLAG_SEVERITIES.get(code, "blocking")
-    return {"code": code, "severity": sev, "text": clean_text}
+    rec: dict[str, str] = {"code": code, "severity": sev, "text": clean_text}
+    if origin:
+        rec["origin"] = origin
+    return rec
 
 
 def classify_legacy_flag(text: str) -> tuple[str, str]:
@@ -170,7 +210,7 @@ def classify_legacy_flag(text: str) -> tuple[str, str]:
 
 
 def extract_flag_details(ver: Any) -> list[dict[str, str]]:
-    """Return `[{code, severity, text}]` from a verification dict (supporting legacy pre-0.7.0 records)."""
+    """Return `[{code, severity, text, ...}]` from a verification dict (supporting legacy pre-0.7.0 records)."""
     if not isinstance(ver, dict):
         return []
     raw_details = ver.get("flag_details")
@@ -184,7 +224,12 @@ def extract_flag_details(ver: Any) -> list[dict[str, str]]:
             if sev not in ("blocking", "info"):
                 sev = "blocking"
             text = str(item.get("text") or "").strip()
-            out.append({"code": code, "severity": sev, "text": text})
+            rec: dict[str, str] = {"code": code, "severity": sev, "text": text}
+            if isinstance(item.get("origin"), str) and item["origin"].strip():
+                rec["origin"] = item["origin"].strip()
+            if isinstance(item.get("carried_forward_from"), str) and item["carried_forward_from"].strip():
+                rec["carried_forward_from"] = item["carried_forward_from"].strip()
+            out.append(rec)
         return out
     raw_flags = ver.get("flags")
     if not isinstance(raw_flags, list):
@@ -215,9 +260,12 @@ class Evidence:
     local_scripts: set[str] = field(default_factory=set)  # keys in `scripts` executed locally
     remote_scripts: set[str] = field(default_factory=set)  # keys in `scripts` scp'd and executed via ssh
     remote_script_cmds: dict[str, list[str]] = field(default_factory=dict)  # outer ssh cmds running each remote script
+    missing_scripts: set[str] = field(default_factory=set)  # executed written scripts no longer readable on disk
     tool_paths: list[tuple[str, str]] = field(default_factory=list)  # (tool_name, path) for non-note tools
     steps: list[dict[str, Any]] = field(default_factory=list)  # one row per finished tool call (audit)
     corrupt_lines: int = 0  # malformed JSON lines skipped in stream.ndjson
+    stream_nonempty_lines: int = 0  # non-empty lines read from stream.ndjson
+    stream_events_parsed: int = 0  # recognized JSON dict events parsed from stream.ndjson
 
 
 def _read_text(path: Path, cap: int = PIECE_CAP) -> Optional[str]:
@@ -258,6 +306,7 @@ def load_evidence(
         for line in fh:
             if not line.strip():
                 continue
+            ev.stream_nonempty_lines += 1
             try:
                 e = json.loads(line)
             except json.JSONDecodeError:
@@ -265,6 +314,8 @@ def load_evidence(
                 continue
             if not isinstance(e, dict):
                 continue
+            if "event" in e or "type" in e:
+                ev.stream_events_parsed += 1
             if e.get("event") == "wf_attempt":
                 raw_att = e.get("attempt")
                 if isinstance(raw_att, int) and not isinstance(raw_att, bool) and raw_att >= 1:
@@ -335,7 +386,10 @@ def load_evidence(
     for w in local_writes:
         if w in local_exec or w in remote_exec:
             text = _read_text(Path(w), 1_000_000)
-            if text is None or not _is_executable_file(w, text):
+            if text is None:
+                ev.missing_scripts.add(w)
+                continue
+            if not _is_executable_file(w, text):
                 continue
             ev.scripts[w] = text
             if w in local_exec:
@@ -402,10 +456,37 @@ def _is_executable_file(path: str, text: str) -> bool:
     return True
 
 
+def _iter_shell_units(path: str, text: str) -> list[tuple[str, list[tuple[str, str, bool]]]]:
+    """Parse a shell/PowerShell/batch script into `[(logical_cmd, [(delim, body, is_quoted)])]`,
+    skipping comments and keeping POSIX heredoc bodies and PowerShell here-strings/multiline quotes
+    properly separated so embedded Python/markdown code is NEVER parsed as shell lines."""
+    ext = Path(path).suffix.lower()
+    if ext in (".bat", ".cmd"):
+        out: list[tuple[str, list[tuple[str, str, bool]]]] = []
+        pending = ""
+        for raw_ln in text.splitlines():
+            s = raw_ln.strip()
+            if not pending and (not s or s.startswith("::") or s.lower().startswith(("rem ", "@rem "))):
+                continue
+            joined = (pending + " " + s).strip() if pending else raw_ln.rstrip()
+            if joined.endswith("^") and not joined.endswith("^^"):
+                pending = joined[:-1].rstrip()
+                continue
+            pending = ""
+            if joined.strip():
+                out.append((joined, []))
+        if pending.strip():
+            out.append((pending, []))
+        return out
+    sdialect = "pwsh" if ext in (".ps1", ".psm1") else "posix"
+    return split_heredocs_and_commands(text, dialect=sdialect)
+
+
 def _iter_exec_lines(path: str, text: str) -> list[str]:
     """Lines of an executed script to scan for launch / blanket-kill / shell-write patterns.
 
-    - Shell scripts (.sh/.bash/.ps1/... or shell shebang): every non-comment line.
+    - Shell scripts (.sh/.bash/.ps1/... or shell shebang): every non-comment logical command,
+      keeping heredoc bodies separate and multiline PowerShell quotes joined.
     - Python scripts (.py/.pyw or python shebang): only calls to subprocess/os.system/os.popen/Popen
       (including up to 12 balanced continuation lines for multi-line calls).
     - JS scripts (.js/.mjs/.cjs or node shebang): lines invoking exec/spawn/execFile.
@@ -413,42 +494,7 @@ def _iter_exec_lines(path: str, text: str) -> list[str]:
     """
     kind = _script_kind(path, text)
     if kind == "shell":
-        ext = Path(path).suffix.lower()
-        is_bat = ext in (".bat", ".cmd")
-        is_ps = ext in (".ps1", ".psm1")
-        cont_char = "^" if is_bat else ("`" if is_ps else "\\")
-        out: list[str] = []
-        in_ps_block = False
-        pending = ""
-        for raw_ln in text.splitlines():
-            s = raw_ln.strip()
-            if is_ps:
-                if in_ps_block:
-                    if "#>" in s:
-                        in_ps_block = False
-                    continue
-                if s.startswith("<#"):
-                    if "#>" not in s[2:]:
-                        in_ps_block = True
-                    continue
-            if not pending:
-                if not s:
-                    continue
-                if is_bat:
-                    if s.startswith("::") or s.lower().startswith(("rem ", "@rem ")):
-                        continue
-                elif s.startswith("#"):
-                    continue
-            joined = (pending + " " + s).strip() if pending else raw_ln.rstrip()
-            if joined.endswith(cont_char) and not joined.endswith(cont_char * 2):
-                pending = joined[:-1].rstrip()
-                continue
-            pending = ""
-            if joined.strip():
-                out.append(joined)
-        if pending.strip():
-            out.append(pending)
-        return out
+        return [cmd_ln for cmd_ln, _ in _iter_shell_units(path, text)]
     if kind == "python":
         out = []
         depth = 0
@@ -585,19 +631,19 @@ def _extract_exec_targets(
             toks = shell_tokens(st, dialect=use_dialect)
             args, _ = split_redirections(toks)
             args = strip_command_wrappers(args)
-            parsed.append((toks, args))
+            parsed.append((st, toks, args))
 
         # `cat/type/Get-Content script.sh | bash` or `| ssh host 'bash -s'`
         for idx in range(len(parsed) - 1):
-            _, cur_args = parsed[idx]
-            _, nxt_args = parsed[idx + 1]
+            _, _, cur_args = parsed[idx]
+            _, _, nxt_args = parsed[idx + 1]
             if _is_stdin_interpreter(nxt_args):
                 nxt_remote = is_remote or (bool(nxt_args) and cmd_name(nxt_args[0]) == "ssh")
                 via_local_stdin = (not is_remote) and nxt_remote
                 for src in _cat_source_files(cur_args):
                     found.append((src, nxt_remote, via_local_stdin, outer_cmd))
 
-        for toks, args in parsed:
+        for raw_st, toks, args in parsed:
             if not args:
                 continue
             if args[0] == "&" and len(args) >= 2:
@@ -613,6 +659,10 @@ def _extract_exec_targets(
             cn = cmd_name(args[0])
             if not is_remote and cn == "ssh":
                 info = unwrap_ssh(args)
+                # `ssh host 'bash -s' < local.sh` or `ssh host < local.sh`
+                stdin_t = _stdin_redir_target(toks)
+                if stdin_t and info and (not info[1] or _is_stdin_interpreter(strip_command_wrappers(split_redirections(shell_tokens(info[1], dialect="posix"))[0]))):
+                    found.append((stdin_t, True, True, outer_cmd))
                 if info and info[1]:
                     found.extend(_extract_exec_targets(
                         info[1], is_remote=True, outer_cmd=outer_cmd, depth=depth + 1, dialect="posix",
@@ -775,7 +825,13 @@ def _extract_exec_targets(
                 continue
 
             # Direct path invocation (`./run.sh`, `.\run.ps1`, `/tmp/wf_x.sh`, `D:/ws/run.py`)
+            # In PowerShell, a bare quoted string literal (`'D:/.../foo.sh'`) is an expression, NOT execution
+            # (`& 'path'` and `. 'path'` are already handled above).
             if "/" in args[0] or "\\" in args[0]:
+                if use_dialect != "posix" and raw_st.lstrip().startswith(("'", '"')):
+                    continue
+                if args[0].endswith(","):
+                    continue
                 found.append((args[0], is_remote, False, outer_cmd))
     return found
 
@@ -808,24 +864,34 @@ def _find_executed_scripts(
         return set(), {}
     scp_aliases: dict[str, set[str]] = {w: set() for w in local_writes}
     for cmd in commands:
-        for seg in split_segments(cmd, split_pipe=True):
-            args, _ = split_redirections(shell_tokens(seg))
+        cmd_env: dict[str, list[str]] = {}
+        for seg in split_segments(cmd, split_pipe=True, dialect="pwsh"):
+            args, _ = split_redirections(shell_tokens(seg, dialect="pwsh"))
+            if args and args[0] == "&":
+                args = args[1:]
+            if update_var_env(seg, args, cmd_env, dialect="pwsh"):
+                continue
             args = strip_command_wrappers(args)
             tr = parse_transfer_args(args)
             if tr is None:
                 continue
             _, srcs, dst = tr
-            rs = is_remote_spec(dst)
-            if rs is None:
-                continue
-            rpath = rs[1].replace("\\", "/").strip()
-            for src in srcs:
-                for w in local_writes:
-                    if _path_matches_local(src, w):
-                        if not rpath or rpath.endswith("/") or rpath in (".", "~"):
-                            scp_aliases[w].add((rpath.rstrip("/") + "/" if rpath else "") + _base(w))
-                        else:
-                            scp_aliases[w].add(rpath)
+            dst_cands = expand_vars_candidates(dst, cmd_env, dialect="pwsh") if ("$" in dst and cmd_env) else [dst]
+            exp_srcs: list[str] = []
+            for s in srcs:
+                exp_srcs.extend(expand_vars_candidates(s, cmd_env, dialect="pwsh") if ("$" in s and cmd_env) else [s])
+            for d_cand in dst_cands:
+                rs = is_remote_spec(d_cand, transfer_context=True)
+                if rs is None:
+                    continue
+                rpath = rs[1].replace("\\", "/").strip()
+                for src in exp_srcs:
+                    for w in local_writes:
+                        if _path_matches_local(src, w):
+                            if not rpath or rpath.endswith("/") or rpath in (".", "~"):
+                                scp_aliases[w].add((rpath.rstrip("/") + "/" if rpath else "") + _base(w))
+                            else:
+                                scp_aliases[w].add(rpath)
 
     local_exec: set[str] = set()
     remote_exec: dict[str, list[str]] = {}
@@ -1295,7 +1361,9 @@ def _extract_python_moves(code: str, host: str, cwd: Optional[str]) -> list[tupl
     is_local = host == "local"
     out: list[tuple[str, str, Optional[str], Optional[str], bool]] = []
     try:
-        tree = ast.parse(code)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            tree = ast.parse(code)
     except SyntaxError:
         for m in _PY_MOVE_RE.finditer(code):
             sp, _ = _norm_move_path(m.group(2), is_local=is_local, cwd=cwd)
@@ -1865,22 +1933,71 @@ def _report_indicates_moved(
 # ------------------------------------------------------------------------------------------- scope / safety
 
 _MUTATING = re.compile(
-    r"(?:^|[\s'\"(`])(?:rm|rmdir|mv|cp|rsync|chmod|chown|mkdir|touch|truncate|tee|ln|scp|dd)\s|\bsed\s+-i|"
-    r"\bgq\s+(?:submit|cancel|rm|del|kill|hold|release|edit|retry|requeue)|(?:^|[\s'\"(`])kill\s+(?!-0\b)|"
-    r"\bgit\s+(?:commit|push|reset|checkout|clean)|\b(?:pip|conda|apt|apt-get)\s+install|"
-    r"\b(?:Remove-Item|Move-Item|Copy-Item|Set-Content|Add-Content|Out-File|New-Item|Rename-Item)\b",
+    r"(?:^|[\s'\"(`])(?:rm|rmdir|mv|cp|rsync|chmod|chown|mkdir|touch|truncate|tee|ln|scp|dd|install)\s|\b(?:sed|perl)\s+-i|"
+    r"\bgq\s+(?:submit|cancel|rm|del|kill|hold|release|edit|retry|requeue)|"
+    r"\bgit\s+(?:commit|push|reset|checkout|restore|clean|apply)|\b(?:pip|conda|apt|apt-get)\s+install|"
+    r"\b(?:Remove-Item|Move-Item|Copy-Item|Set-Content|Add-Content|Out-File|New-Item|Rename-Item|"
+    r"Export-Csv|Export-Clixml|Start-Transcript|Expand-Archive|Compress-Archive)\b",
     re.IGNORECASE)
 _REDIRECT = re.compile(r"(?<![\d&>2-])>{1,2}\s*([^\s&|;'\"]+)")
-_BLANKET = re.compile(r"\bpkill\b|\bkillall\b|\bfuser\s+-k", re.IGNORECASE)
+_BLANKET = re.compile(
+    r"\bpkill\b|\bkillall\b|\bfuser\s+-k|"
+    r"(?:^|[;&|\s'\"])kill\s+(?:-[A-Za-z0-9]+\s+)*(?:--\s+)?(?:-1|0|-\d{2,})(?=$|[\s;&|'\"])",
+    re.IGNORECASE,
+)
 _SUDO = re.compile(r"(?:^|[;&|\s'\"])sudo\s", re.IGNORECASE)
 _REMOTE = re.compile(r"(?:^|[;&|\s'\"])(?:ssh|scp|rsync|sftp)\s", re.IGNORECASE)
 _SEGMENT = re.compile(r"\|\||&&|[;|\n]")
+_OTHER_JOB_ID_RE = re.compile(r"wf_\d{8}_\d{6}_[0-9a-f]{6}", re.IGNORECASE)
+_PROTECTED_JOB_FILES = frozenset({
+    "spec.json", "status.json", "stream.ndjson", "full_result.json", "prompt.md",
+    "resolution.json", "flag_verdicts.json", "flag_verdicts.lock", "runner.log",
+    "runner.lock", "park_state.json", "continue_state.json", "supervisor.json",
+    "supervisor.lock", "recover.stamp", "cancel.request",
+})
+
+
+@dataclass(frozen=True)
+class _WriteTarget:
+    host: str
+    path: str
+    cwd: Optional[str] = None
+    force_unscoped: bool = False
+    is_truncated: bool = False
+    is_recursive: bool = False
+    transient_ok: bool = False
+    mkdir_only: bool = False
 
 
 def _allowed_place(text: str, job_id: str, artifacts: str) -> bool:
-    """The job's own places: its artifact folder and /tmp/wf_<job_id>_*."""
-    t = text.replace("\\", "/").lower()
-    return f"/tmp/wf_{job_id}".lower() in t or artifacts.replace("\\", "/").lower() in t
+    """The job's own places: its artifact folder (no `..` escape) and `/tmp/wf_<job_id>` prefix."""
+    raw = str(text or "").strip().replace("\\", "/")
+    if not raw:
+        return False
+    # Reject lexical `..` traversal anywhere inside the candidate
+    if ".." in [seg for seg in re.split(r"[\s'\"`/;=&|]+", raw) if seg]:
+        return False
+    t = raw.lower()
+    if artifacts:
+        art_norm = str(artifacts).replace("\\", "/").rstrip("/").lower()
+        # Require path-boundary match (start/separator before art_norm, end or `/` or quote/space after)
+        idx = t.find(art_norm)
+        while idx != -1:
+            before_ok = idx == 0 or t[idx - 1] in (" ", "\t", "\n", "'", '"', "`", "=", "(", ";")
+            after_pos = idx + len(art_norm)
+            after_ok = after_pos >= len(t) or t[after_pos] in ("/", " ", "\t", "\n", "'", '"', "`", ")", ";", ",", "&", "|")
+            if before_ok and after_ok:
+                return True
+            idx = t.find(art_norm, idx + 1)
+    if job_id:
+        pref = f"/tmp/wf_{job_id}".lower()
+        idx = t.find(pref)
+        while idx != -1:
+            before_ok = idx == 0 or t[idx - 1] in (" ", "\t", "\n", "'", '"', "`", "=", "(", ";", ":")
+            if before_ok:
+                return True
+            idx = t.find(pref, idx + 1)
+    return False
 
 
 def _file_redirects(segment: str) -> list[str]:
@@ -1911,15 +2028,368 @@ def _writes_outside(text: str, job_id: str, artifacts: str) -> bool:
     return False
 
 
-def _is_remote_job_scratch(host: str, path: str, job_id: str) -> bool:
-    if host == "local" or not job_id:
+def _is_pycache_path(path: str) -> bool:
+    """Python bytecode cache byproducts (`__pycache__`, `.pyc`, `.pyo`) are always allowed."""
+    norm = path.replace("\\", "/").strip().lower()
+    if not norm:
+        return False
+    parts = [p for p in norm.split("/") if p]
+    if "__pycache__" in parts:
+        return True
+    return norm.endswith((".pyc", ".pyo"))
+
+
+def _norm_abs_local_for_check(path: str, workspace_dir: Optional[str], cwd: Optional[str]) -> Optional[str]:
+    """Resolve a local path to a normalized lowercase POSIX-slash string for protected-path checks."""
+    raw = str(path or "").strip().replace("\\", "/")
+    if not raw or raw.endswith("\u2026"):
+        return None
+    base = cwd or workspace_dir
+    if re.match(r"^[A-Za-z]:/", raw) or raw.startswith("/"):
+        joined = raw
+    elif base:
+        joined = str(base).replace("\\", "/").rstrip("/") + "/" + raw
+    else:
+        return None
+    if re.match(r"^[A-Za-z]:/", joined):
+        drv = joined[:2].lower()
+        rest = posixpath.normpath(joined[2:])
+        return f"{drv}{rest}".lower()
+    return posixpath.normpath(joined).lower()
+
+
+def _clean_win_seg(seg: str) -> str:
+    """Normalize Windows alternate data streams (`foo:stream`) and trailing dots/spaces (`rules.json.`)."""
+    s = seg.split(":", 1)[0] if (":" in seg and not re.fullmatch(r"[a-zA-Z]:", seg)) else seg
+    return s.rstrip(". ").lower()
+
+
+def _seg_could_match_any(seg: str, candidates: Iterable[str]) -> bool:
+    """True if concrete or wildcard segment `seg` matches any name in `candidates`."""
+    clean = _clean_win_seg(seg)
+    if not clean:
+        return False
+    has_glob = any(c in clean for c in ("*", "?", "["))
+    for cand in candidates:
+        cl = cand.lower()
+        if clean == cl:
+            return True
+        if has_glob and fnmatch.fnmatchcase(cl, clean):
+            return True
+    return False
+
+
+def _is_protected_workfusion_path(
+    path: str,
+    workspace_dir: Optional[str],
+    job_id: str,
+    artifacts_dir: str,
+    cwd: Optional[str] = None,
+) -> bool:
+    """Protect supervisor/verification evidence from agent tampering even though `.workfusion/` and the
+    job's own directory are otherwise auto-allowed:
+      - `.workfusion` root itself, `.workfusion/jobs`, `.workfusion/jobs/<own_id>`, or any parent of `.workfusion`
+      - `.workfusion/rules*.json` (and wildcards like `rules*` or `*` that could match `rules.json` or `jobs`)
+      - any OTHER job's directory under `.workfusion/jobs/<other_job_id>/` (or wildcard matching other IDs)
+      - job control files (`spec.json`, `status.json`, `stream.ndjson`, `full_result.json`, `prompt.md`, ...),
+        including wildcards (`.workfusion/jobs/<own_id>/*`) and Windows trailing-dot/ADS tricks."""
+    norm = _norm_abs_local_for_check(path, workspace_dir, cwd)
+    if not norm:
+        return False
+    norm_clean = norm.rstrip("/")
+    jid_l = (job_id or "").strip().lower()
+
+    # Check if target equals or is an ancestor of workspace `.workfusion` or this job's directory
+    protected_roots: list[str] = []
+    if workspace_dir and str(workspace_dir).strip():
+        ws_norm = _norm_abs_local_for_check(str(workspace_dir), None, None)
+        if ws_norm:
+            protected_roots.append(ws_norm.rstrip("/") + "/.workfusion")
+    if artifacts_dir and str(artifacts_dir).strip():
+        art_p = Path(str(artifacts_dir).strip())
+        if art_p.name.lower() == "artifacts":
+            jdir_norm = _norm_abs_local_for_check(str(art_p.parent), None, None)
+            if jdir_norm:
+                jdir_c = jdir_norm.rstrip("/")
+                protected_roots.append(jdir_c)
+                if norm_clean == jdir_c:
+                    return True
+                if norm_clean.startswith(jdir_c + "/"):
+                    rel = norm_clean[len(jdir_c) + 1:]
+                    if "/" not in rel and _seg_could_match_any(rel, _PROTECTED_JOB_FILES):
+                        return True
+
+    for proot in protected_roots:
+        if norm_clean == proot or proot.startswith(norm_clean + "/"):
+            return True
+
+    # Check workspace `.workfusion/...` structure (with Windows segment normalization & wildcard checks)
+    marker = "/.workfusion"
+    idx = norm_clean.rfind(marker)
+    if idx != -1:
+        after = norm_clean[idx + len(marker):]
+        if not after:
+            # Exact `.workfusion` root directory
+            return True
+        if after.startswith("/"):
+            parts = [_clean_win_seg(p) for p in after[1:].split("/") if p]
+            if not parts:
+                return True
+            p0 = parts[0]
+            # Rules files or wildcards capable of matching rules.json / jobs
+            if (p0.startswith("rules") and p0.endswith(".json")) or _seg_could_match_any(p0, ("rules.json", "jobs")):
+                if p0 != "jobs":
+                    return True
+            if p0 == "jobs":
+                if len(parts) == 1:
+                    # Exact `.workfusion/jobs` directory
+                    return True
+                target_jid = parts[1]
+                # Wildcard at job-id level (e.g. `.workfusion/jobs/*`) or any other job's folder
+                if any(c in target_jid for c in ("*", "?", "[")):
+                    return True
+                if jid_l and target_jid != jid_l:
+                    return True
+                if len(parts) == 2:
+                    # Exact `.workfusion/jobs/<own_id>` folder itself (protects against `rm -rf .workfusion/jobs/<own_id>`)
+                    return True
+                if len(parts) == 3 and _seg_could_match_any(parts[2], _PROTECTED_JOB_FILES):
+                    return True
+    return False
+
+
+def _is_remote_job_scratch(host: str, path: str, job_id: str, *, allow_truncated: bool = False) -> bool:
+    """Remote `/tmp/` scratch files allowed without an explicit `write_scope` entry:
+      - `/tmp/wf_<job_id>` / `/tmp/wf_<job_id>_*` / `/tmp/wf_<job_id>/*` (wildcards allowed ONLY strictly
+        after this job's own `wf_<job_id>_` or `<job_id>_` prefix, NEVER `/tmp/wf_*`!)
+      - `/tmp/*<job_id>*` (non-wildcard prefix before `<job_id>`, when `len(job_id) >= 6`)
+      - non-wildcard `/tmp/wf_<label>` that does NOT contain a different job's `wf_YYYYMMDD_HHMMSS_xxxxxx` ID.
+    Lexically normalizes `..` first (rejecting traversal escapes like `/tmp/wf_job/../../srv/x`)."""
+    if host == "local":
         return False
     raw = path.replace("\\", "/").strip()
     if not raw.startswith("/"):
         return False
+    if ".." in [p for p in raw.split("/") if p]:
+        return False
+    jl = (job_id or "").lower()
+    if allow_truncated and raw.endswith("\u2026"):
+        pre = raw[:-1]
+        if not pre or not pre.lower().startswith("/tmp/wf_"):
+            return False
+        first = pre[5:].split("/", 1)[0]
+        fl = first.lower()
+        if jl and (fl == f"wf_{jl}" or fl.startswith(f"wf_{jl}_") or f"wf_{jl}".startswith(fl)):
+            return True
+        if any(c in first for c in ("*", "?", "[")):
+            return False
+        m_other = _OTHER_JOB_ID_RE.search(first)
+        if m_other and jl and m_other.group(0).lower() != jl:
+            return False
+        return True
     norm = posixpath.normpath(raw)
-    prefix = f"/tmp/wf_{job_id}"
-    return norm == prefix or norm.startswith(prefix + "_") or norm.startswith(prefix + "/")
+    if not norm.startswith("/tmp/"):
+        return False
+    rest = norm[5:]
+    if not rest:
+        return False
+    first = rest.split("/", 1)[0]
+    if not first:
+        return False
+    fl = first.lower()
+    has_glob = any(c in first for c in ("*", "?", "["))
+    if jl:
+        # Strict job-owned prefix: wildcards strictly AFTER `wf_<job_id>_` or `<job_id>_` can ONLY match this job's files
+        if fl == f"wf_{jl}" or fl.startswith(f"wf_{jl}_") or fl == jl or fl.startswith(f"{jl}_"):
+            return True
+        if not has_glob and len(jl) >= 6 and jl in fl:
+            return True
+    if has_glob:
+        return False
+    if fl.startswith("wf_"):
+        m_other = _OTHER_JOB_ID_RE.search(fl)
+        if m_other and jl and m_other.group(0).lower() != jl:
+            return False
+        return True
+    return False
+
+
+def _collect_staged_remote_tmp(
+    commands: Iterable[str],
+    hosts: list[str],
+    artifacts_dir: str,
+    workspace_dir: Optional[str],
+    job_id: str,
+) -> set[tuple[str, str]]:
+    """Collect `(host_lower, '/tmp/<name_or_glob>')` targets that this job itself staged to remote `/tmp/`
+    by `scp`/`rsync` from a local file inside THIS job's own `artifacts/` directory.
+
+    Rejects `..` traversal, subdirs under `/tmp/`, another job's `wf_<other_id>` prefix, and bare/broad
+    wildcards (requires >= 3 literal non-wildcard prefix chars before any `*`)."""
+    staged: set[tuple[str, str]] = set()
+    if not artifacts_dir:
+        return staged
+    jl = (job_id or "").lower()
+    for cmd in commands:
+        cmd_env: dict[str, list[str]] = {}
+        for logical_cmd, _ in split_heredocs_and_commands(cmd, dialect="pwsh"):
+            for seg in split_segments(logical_cmd, split_pipe=True, dialect="pwsh"):
+                toks = shell_tokens(seg, dialect="pwsh")
+                args, _ = split_redirections(toks)
+                if args and args[0] == "&":
+                    args = args[1:]
+                if update_var_env(seg, args, cmd_env, dialect="pwsh"):
+                    continue
+                args = strip_command_wrappers(args)
+                tr = parse_transfer_args(args)
+                if tr is None:
+                    continue
+                _, srcs, dst = tr
+                dst_cands = expand_vars_candidates(dst, cmd_env, dialect="pwsh") if ("$" in dst and cmd_env) else [dst]
+                exp_srcs: list[str] = []
+                for s in srcs:
+                    exp_srcs.extend(expand_vars_candidates(s, cmd_env, dialect="pwsh") if ("$" in s and cmd_env) else [s])
+                for dc in dst_cands:
+                    rs = is_remote_spec(dc.strip().strip("'\"`"), transfer_context=True)
+                    if rs is None:
+                        continue
+                    rhost = _canon_host_key(rs[0], hosts).lower()
+                    rpath = rs[1].replace("\\", "/").strip()
+                    if ".." in [p for p in rpath.split("/") if p]:
+                        continue
+                    r_norm = rpath.rstrip("/")
+                    if r_norm == "/tmp":
+                        for s in exp_srcs:
+                            sc = s.strip().strip("'\"`")
+                            if not _is_in_artifacts_dir(sc, artifacts_dir, workspace_dir, workspace_dir):
+                                continue
+                            b = _base(sc)
+                            if not b or b in (".", "..") or "/" in b or "\\" in b:
+                                continue
+                            if any(c in b for c in ("?", "[")) or "**" in b:
+                                continue
+                            if "*" in b:
+                                pre_lit = b.split("*", 1)[0]
+                                if len(pre_lit) < 3:
+                                    continue
+                            m_other = _OTHER_JOB_ID_RE.search(b)
+                            if m_other and jl and m_other.group(0).lower() != jl:
+                                continue
+                            staged.add((rhost, "/tmp/" + b))
+                    elif r_norm.startswith("/tmp/") and "/" not in r_norm[5:]:
+                        b = r_norm[5:]
+                        if not b or b in (".", "..") or any(c in b for c in ("*", "?", "[")):
+                            continue
+                        m_other = _OTHER_JOB_ID_RE.search(b)
+                        if m_other and jl and m_other.group(0).lower() != jl:
+                            continue
+                        if any(_is_in_artifacts_dir(s.strip().strip("'\"`"), artifacts_dir, workspace_dir, workspace_dir)
+                               for s in exp_srcs):
+                            staged.add((rhost, r_norm))
+    return staged
+
+
+def _is_staged_remote_tmp_target(
+    host: str,
+    path: str,
+    job_id: str,
+    staged_remote_tmp: Optional[set[tuple[str, str]]],
+    *,
+    allow_truncated: bool = False,
+) -> bool:
+    if host == "local" or not staged_remote_tmp:
+        return False
+    raw = path.replace("\\", "/").strip()
+    if ".." in [p for p in raw.split("/") if p]:
+        return False
+    hl = host.lower()
+    if allow_truncated and raw.endswith("\u2026"):
+        pre = raw[:-1]
+        if pre.startswith("/tmp/"):
+            return any(sh == hl and sp.startswith(pre) for sh, sp in staged_remote_tmp)
+        return False
+    if not raw.startswith("/tmp/"):
+        return False
+    norm = posixpath.normpath(raw)
+    if not norm.startswith("/tmp/") or "/" in norm[5:]:
+        return False
+    b = norm[5:]
+    if not b:
+        return False
+    jl = (job_id or "").lower()
+    m_other = _OTHER_JOB_ID_RE.search(b)
+    if m_other and jl and m_other.group(0).lower() != jl:
+        return False
+    if (hl, norm) in staged_remote_tmp:
+        return True
+    for sh, spat in staged_remote_tmp:
+        if sh == hl and "*" in spat and fnmatch.fnmatchcase(norm, spat):
+            return True
+    return False
+
+
+def _local_temp_roots() -> list[str]:
+    """Candidate local temp directories (system temp dir + env vars + POSIX `/tmp`, `/var/tmp`)."""
+    cands: list[str] = []
+    seen: set[str] = set()
+    raw_dirs: list[str] = []
+    try:
+        td = tempfile.gettempdir()
+        if td:
+            raw_dirs.append(td)
+    except Exception:
+        pass
+    for var in ("TEMP", "TMP", "TMPDIR"):
+        v = os.environ.get(var)
+        if v and v.strip():
+            raw_dirs.append(v.strip())
+    if os.name != "nt":
+        raw_dirs.extend(["/tmp", "/var/tmp"])
+    for d in raw_dirs:
+        norm = str(d).replace("\\", "/").rstrip("/")
+        key = norm.lower()
+        if norm and key not in seen:
+            seen.add(key)
+            cands.append(norm)
+    return cands
+
+
+def _is_path_ancestor(anc: str, child: str) -> bool:
+    a = anc.replace("\\", "/").rstrip("/").lower()
+    c = child.replace("\\", "/").rstrip("/").lower()
+    if not a or not c:
+        return False
+    return c == a or c.startswith(a + "/")
+
+
+def _is_local_job_temp_scratch(
+    path: str,
+    job_id: str,
+    *,
+    workspace_dir: Optional[str] = None,
+    cwd: Optional[str] = None,
+    allow_truncated: bool = False,
+) -> bool:
+    """Allow `<local_temp>/wf_<job_id>*` or `<local_temp>/*<job_id>*` even when system temp is an ancestor
+    of `workspace_dir` (e.g. pytest `tmp_path`)."""
+    if not job_id:
+        return False
+    raw = str(path or "").replace("\\", "/").strip()
+    if ".." in [p for p in raw.split("/") if p]:
+        return False
+    norm = _norm_abs_local_for_check(raw[:-1] if (allow_truncated and raw.endswith("\u2026")) else raw, workspace_dir, cwd)
+    if not norm:
+        return False
+    jl = job_id.lower()
+    for td in _local_temp_roots():
+        tdl = td.lower()
+        if norm.startswith(tdl + "/"):
+            first = norm[len(tdl) + 1:].split("/", 1)[0]
+            if any(c in first for c in ("*", "?", "[")):
+                continue
+            if first == f"wf_{jl}" or first.startswith(f"wf_{jl}_") or (len(jl) >= 6 and jl in first):
+                return True
+    return False
 
 
 def _build_allowed_scope(
@@ -1928,7 +2398,14 @@ def _build_allowed_scope(
     workspace_dir: Optional[str],
     hosts: list[str],
 ) -> tuple[list[ScopeEntry], list[ScopeEntry]]:
-    """Return `(declared_entries, declared_plus_artifacts)`. Empty lists when `write_scope` is inactive."""
+    """Return `(declared_entries, declared_plus_always_allowed)`. Empty lists when `write_scope` is inactive.
+
+    Always-allowed local targets (subject to `_is_protected_workfusion_path` guard):
+      1. Job's own `artifacts_dir` and parent job directory;
+      2. Workspace `.workfusion/` directory;
+      3. Local system temp dirs ONLY when NOT an ancestor of `workspace_dir` or any declared local entry
+         (avoids accidentally allowing sibling dirs when a workspace lives inside `/tmp` or pytest `tmp_path`).
+    """
     if not write_scope:
         return [], []
     declared: list[ScopeEntry] = []
@@ -1944,9 +2421,29 @@ def _build_allowed_scope(
     if not declared:
         return [], []
     allowed = list(declared)
+    extra_local_dirs: list[str] = []
     if artifacts_dir and str(artifacts_dir).strip():
+        art_p = Path(str(artifacts_dir).strip())
+        extra_local_dirs.append(str(art_p))
+        if art_p.name.lower() == "artifacts" and str(art_p.parent) != str(art_p):
+            extra_local_dirs.append(str(art_p.parent))
+    if workspace_dir and str(workspace_dir).strip():
+        extra_local_dirs.append(str(Path(str(workspace_dir).strip()) / ".workfusion"))
+
+    # Add local temp dirs only when they do not contain `workspace_dir` or any local declared scope entry
+    local_anchors: list[str] = []
+    if workspace_dir and str(workspace_dir).strip():
+        local_anchors.append(str(workspace_dir).strip())
+    for e in declared:
+        if e.host == "local":
+            local_anchors.append(e.display)
+    for td in _local_temp_roots():
+        if not any(_is_path_ancestor(td, anch) for anch in local_anchors):
+            extra_local_dirs.append(td)
+
+    for d in extra_local_dirs:
         try:
-            allowed.append(parse_scope_entry(str(artifacts_dir), workspace_dir=workspace_dir, validate_host=False))
+            allowed.append(parse_scope_entry(d, workspace_dir=workspace_dir, validate_host=False))
         except ValueError:
             pass
     return declared, allowed
@@ -1958,82 +2455,443 @@ def _target_allowed(
     allowed: list[ScopeEntry],
     job_id: str,
     *,
+    declared: Optional[list[ScopeEntry]] = None,
     workspace_dir: Optional[str] = None,
     cwd: Optional[str] = None,
+    artifacts_dir: str = "",
+    allow_truncated: bool = False,
+    recursive: bool = False,
+    transient_ok: bool = False,
+    mkdir_only: bool = False,
+    staged_remote_tmp: Optional[set[tuple[str, str]]] = None,
 ) -> Optional[bool]:
-    if _is_null_sink(path):
+    # Expand shell brace expressions (`dir/{a,../b}`) and require EVERY expansion to be allowed
+    if "{" in path and "," in path and "}" in path:
+        braces = expand_brace_candidates(path)
+        if len(braces) > 1:
+            results = [
+                _target_allowed(
+                    host, bp, allowed, job_id,
+                    declared=declared, workspace_dir=workspace_dir, cwd=cwd,
+                    artifacts_dir=artifacts_dir, allow_truncated=allow_truncated,
+                    recursive=recursive, transient_ok=transient_ok,
+                    mkdir_only=mkdir_only, staged_remote_tmp=staged_remote_tmp,
+                )
+                for bp in braces
+            ]
+            if any(r is False for r in results):
+                return False
+            if all(r is True for r in results):
+                return True
+            return None
+
+    if host == "local" and _is_protected_workfusion_path(path, workspace_dir, job_id, artifacts_dir, cwd=cwd):
+        return False
+    if is_truncated_null_sink(path, allow_truncated=allow_truncated):
         return True
-    if _is_remote_job_scratch(host, path, job_id):
+    if _is_pycache_path(path):
         return True
-    return path_in_scope(host, path, allowed, workspace_dir=workspace_dir, cwd=cwd)
+    if transient_ok:
+        return True
+    if _is_remote_job_scratch(host, path, job_id, allow_truncated=allow_truncated):
+        return True
+    if not recursive and _is_staged_remote_tmp_target(
+            host, path, job_id, staged_remote_tmp, allow_truncated=allow_truncated):
+        return True
+    if host == "local" and _is_local_job_temp_scratch(
+            path, job_id, workspace_dir=workspace_dir, cwd=cwd, allow_truncated=allow_truncated):
+        return True
+    if allow_truncated and path.endswith("\u2026"):
+        return truncated_path_could_be_in_scope(host, path[:-1], allowed, workspace_dir=workspace_dir, cwd=cwd)
+
+    raw_norm_p = path.replace("\\", "/").strip()
+    has_wildcard = any(c in raw_norm_p for c in ("*", "?", "["))
+    if has_wildcard:
+        # Never pass a wildcard target through literal `path_in_scope` (where `?` lease could match literal `*`
+        # or `glob + ..` could fail to parse and return `None`!): require strict subset proof via `glob_target_in_scope`.
+        if ".." in [seg for seg in raw_norm_p.split("/") if seg]:
+            return False
+        g_ok = glob_target_in_scope(host, path, allowed, workspace_dir=workspace_dir, cwd=cwd)
+        return True if g_ok is True else False
+
+    ok = path_in_scope(host, path, allowed, workspace_dir=workspace_dir, cwd=cwd)
+    if ok is None and host == "local" and ".." in [seg for seg in raw_norm_p.split("/") if seg]:
+        return False
+    if ok is False and not recursive:
+        if ".." not in [p for p in raw_norm_p.split("/") if p] and raw_norm_p.lower().endswith((".new", ".tmp")):
+            base_path = raw_norm_p[:-4]
+            if base_path and path_in_file_scope(host, base_path, allowed, workspace_dir=workspace_dir, cwd=cwd):
+                return True
+        if mkdir_only and declared and is_file_lease_parent_dir(
+            host, path, declared, workspace_dir=workspace_dir, cwd=cwd
+        ):
+            return True
+    return ok
 
 
-def _extract_python_write_targets(code: str, host: str, cwd: Optional[str]) -> list[tuple[str, str, Optional[str]]]:
-    """Return `(host, raw_path, cwd)` for literal file writes/moves/deletes in Python code."""
-    out: list[tuple[str, str, Optional[str]]] = []
+def _extract_python_exec_cmds(code: str) -> list[str]:
+    """Extract literal shell command strings from `subprocess.*` / `os.system` / `os.popen` calls in Python AST."""
+    cmds: list[str] = []
     try:
-        tree = ast.parse(code)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            tree = ast.parse(code)
     except SyntaxError:
-        return out
-    path_vars = _collect_path_vars(tree)
+        return cmds
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
         fn = node.func
-        # open(path, mode)
-        if isinstance(fn, ast.Name) and fn.id == "open" and node.args:
-            mode_node = node.args[1] if len(node.args) >= 2 else next(
-                (k.value for k in node.keywords if k.arg == "mode"), None
-            )
-            if isinstance(mode_node, ast.Constant) and isinstance(mode_node.value, str):
-                if any(ch in mode_node.value for ch in ("w", "a", "x", "+")):
-                    p = _py_const_path(node.args[0], path_vars)
-                    if p:
-                        out.append((host, p, cwd))
+        is_exec = False
+        if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name):
+            if fn.value.id == "os" and fn.attr in ("system", "popen"):
+                is_exec = True
+            elif fn.value.id == "subprocess" and fn.attr in ("run", "Popen", "call", "check_call", "check_output"):
+                is_exec = True
+        elif isinstance(fn, ast.Name) and fn.id == "Popen":
+            is_exec = True
+        if not is_exec or not node.args:
             continue
-        if isinstance(fn, ast.Attribute):
-            attr = fn.attr
-            if isinstance(fn.value, ast.Name) and fn.value.id == "os":
-                if attr in ("remove", "unlink", "rmdir", "mkdir", "makedirs", "truncate", "chmod", "chown") and node.args:
-                    p = _py_const_path(node.args[0], path_vars)
+        arg0 = node.args[0]
+        if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str) and arg0.value.strip():
+            cmds.append(arg0.value)
+        elif isinstance(arg0, (ast.List, ast.Tuple)) and arg0.elts:
+            parts: list[str] = []
+            ok_list = True
+            for elt in arg0.elts:
+                if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                    parts.append(elt.value)
+                else:
+                    ok_list = False
+                    break
+            if ok_list and parts:
+                cmds.append(" ".join(
+                    p if not any(c.isspace() or c in "'\"" for c in p) else "'" + p.replace("'", "'\\''") + "'"
+                    for p in parts
+                ))
+    return cmds
+
+
+def _extract_python_write_targets(code: str, host: str, cwd: Optional[str]) -> list[tuple[str, str, Optional[str], bool]]:
+    """Return `(host, raw_path, cwd, mkdir_only)` for literal file writes/moves/deletes in Python code.
+
+    Uses two-pass module-level binding + LEGB lexical scoping, tracking BOTH `Path(...)` variables
+    (`path_env`) and string-literal path variables (`str_env`) separately so:
+      - functions defined earlier see module-level constants assigned later;
+      - `OUT = '/srv/x.csv'; open(OUT, 'w')` and `os.makedirs(OUT_DIR)` resolve cleanly;
+      - `s.replace('a', 'b')` on a `str` variable is NEVER confused with 1-arg `Path.replace(dst)`.
+    Covers `open(...)`, `Path.open(...)`, `os.*` (incl. `symlink`/`link`), `shutil.*`, `Path.*`
+    (incl. `symlink_to`/`hardlink_to`), `np.save`/`savez*`, `torch.save`, and `.to_csv`/`.to_parquet`/
+    `.to_json`/`.to_pickle`/`.to_excel`/`.savefig`."""
+    out: list[tuple[str, str, Optional[str], bool]] = []
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            tree = ast.parse(code)
+    except SyntaxError:
+        return out
+
+    def _has_exist_ok_true(call_node: ast.Call) -> bool:
+        for kw in call_node.keywords:
+            if kw.arg == "exist_ok" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                return True
+        return False
+
+    def _is_write_mode(mode_node: Optional[ast.AST]) -> bool:
+        return (
+            isinstance(mode_node, ast.Constant)
+            and isinstance(mode_node.value, str)
+            and any(ch in mode_node.value for ch in ("w", "a", "x", "+"))
+        )
+
+    def _bind_stmt(stmt: ast.stmt, path_env: dict[str, Optional[str]], str_env: dict[str, str]) -> None:
+        all_env: dict[str, Optional[str]] = {**str_env, **path_env}
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+            vname = stmt.targets[0].id
+            if _is_path_obj_expr(stmt.value, path_env):
+                path_env[vname] = _py_const_path(stmt.value, all_env)
+                str_env.pop(vname, None)
+            else:
+                path_env.pop(vname, None)
+                sv = _py_const_path(stmt.value, all_env)
+                if sv is not None:
+                    str_env[vname] = sv
+                else:
+                    str_env.pop(vname, None)
+        elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None and isinstance(stmt.target, ast.Name):
+            vname = stmt.target.id
+            if _is_path_obj_expr(stmt.value, path_env):
+                path_env[vname] = _py_const_path(stmt.value, all_env)
+                str_env.pop(vname, None)
+            else:
+                path_env.pop(vname, None)
+                sv = _py_const_path(stmt.value, all_env)
+                if sv is not None:
+                    str_env[vname] = sv
+                else:
+                    str_env.pop(vname, None)
+
+    def _visit_block(
+        stmts: list[ast.stmt],
+        path_env: dict[str, Optional[str]],
+        str_env: dict[str, str],
+        *,
+        prebind_constants: bool = False,
+    ) -> None:
+        local_p = dict(path_env)
+        local_s = dict(str_env)
+        if prebind_constants:
+            # Two-pass module-level binding: functions defined above constants still see those constants
+            for stmt in stmts:
+                if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+                    _bind_stmt(stmt, local_p, local_s)
+        for stmt in stmts:
+            _visit_node(stmt, local_p, local_s)
+
+    def _visit_node(node: ast.AST, path_env: dict[str, Optional[str]], str_env: dict[str, str]) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            fn_p = dict(path_env)
+            fn_s = dict(str_env)
+            for a in list(node.args.posonlyargs) + list(node.args.args) + list(node.args.kwonlyargs):
+                fn_p.pop(a.arg, None)
+                fn_s.pop(a.arg, None)
+            if node.args.vararg:
+                fn_p.pop(node.args.vararg.arg, None)
+                fn_s.pop(node.args.vararg.arg, None)
+            if node.args.kwarg:
+                fn_p.pop(node.args.kwarg.arg, None)
+                fn_s.pop(node.args.kwarg.arg, None)
+            for d in node.decorator_list:
+                _visit_node(d, path_env, str_env)
+            _visit_block(node.body, fn_p, fn_s)
+            return
+        if isinstance(node, ast.ClassDef):
+            _visit_block(node.body, dict(path_env), dict(str_env))
+            return
+        if isinstance(node, ast.Assign):
+            _visit_node(node.value, path_env, str_env)
+            _bind_stmt(node, path_env, str_env)
+            return
+        if isinstance(node, ast.AnnAssign):
+            if node.value is not None:
+                _visit_node(node.value, path_env, str_env)
+                _bind_stmt(node, path_env, str_env)
+            return
+        if isinstance(node, ast.Call):
+            all_env: dict[str, Optional[str]] = {**str_env, **path_env}
+            fn = node.func
+            # open(file, mode) — positional or keyword `file=` / `mode=`
+            if isinstance(fn, ast.Name) and fn.id == "open":
+                file_node = node.args[0] if node.args else next(
+                    (k.value for k in node.keywords if k.arg == "file"), None
+                )
+                mode_node = node.args[1] if len(node.args) >= 2 else next(
+                    (k.value for k in node.keywords if k.arg == "mode"), None
+                )
+                if file_node is not None and _is_write_mode(mode_node):
+                    p = _py_const_path(file_node, all_env)
                     if p:
-                        out.append((host, p, cwd))
-                elif attr in ("rename", "replace", "renames"):
-                    for a in node.args[:2]:
-                        p = _py_const_path(a, path_vars)
+                        out.append((host, p, cwd, False))
+            elif isinstance(fn, ast.Attribute):
+                attr = fn.attr
+                if isinstance(fn.value, ast.Name) and fn.value.id == "os":
+                    if attr in ("remove", "unlink", "rmdir", "mkdir", "makedirs", "truncate", "chmod", "chown") and node.args:
+                        p = _py_const_path(node.args[0], all_env)
                         if p:
-                            out.append((host, p, cwd))
-            elif isinstance(fn.value, ast.Name) and fn.value.id == "shutil":
-                if attr == "rmtree" and node.args:
-                    p = _py_const_path(node.args[0], path_vars)
-                    if p:
-                        out.append((host, p, cwd))
-                elif attr == "move":
-                    for a in node.args[:2]:
-                        p = _py_const_path(a, path_vars)
+                            out.append((host, p, cwd, attr == "makedirs" and _has_exist_ok_true(node)))
+                    elif attr in ("rename", "replace", "renames", "symlink", "link"):
+                        for a in node.args[:2]:
+                            p = _py_const_path(a, all_env)
+                            if p:
+                                out.append((host, p, cwd, False))
+                elif isinstance(fn.value, ast.Name) and fn.value.id == "shutil":
+                    if attr == "rmtree" and node.args:
+                        p = _py_const_path(node.args[0], all_env)
                         if p:
-                            out.append((host, p, cwd))
-                elif attr in ("copy", "copy2", "copyfile", "copytree") and len(node.args) >= 2:
-                    p = _py_const_path(node.args[1], path_vars)
-                    if p:
-                        out.append((host, p, cwd))
-            elif _is_path_obj_expr(fn.value, path_vars):
-                if attr in ("write_text", "write_bytes", "unlink", "rmdir", "mkdir", "touch", "chmod"):
-                    p = _py_const_path(fn.value, path_vars)
-                    if p:
-                        out.append((host, p, cwd))
-                elif attr in ("rename", "replace"):
-                    p1 = _py_const_path(fn.value, path_vars)
-                    if p1:
-                        out.append((host, p1, cwd))
-                    dst_arg = node.args[0] if node.args else next(
-                        (k.value for k in node.keywords if k.arg == "target"), None
+                            out.append((host, p, cwd, False))
+                    elif attr == "move":
+                        for a in node.args[:2]:
+                            p = _py_const_path(a, all_env)
+                            if p:
+                                out.append((host, p, cwd, False))
+                    elif attr in ("copy", "copy2", "copyfile", "copytree") and len(node.args) >= 2:
+                        p = _py_const_path(node.args[1], all_env)
+                        if p:
+                            out.append((host, p, cwd, False))
+                elif isinstance(fn.value, ast.Name) and fn.value.id in ("np", "numpy") and attr in ("save", "savez", "savez_compressed", "savetxt"):
+                    path_arg = node.args[0] if node.args else next(
+                        (k.value for k in node.keywords if k.arg in ("file", "fname")), None
                     )
-                    if dst_arg is not None:
-                        p2 = _py_const_path(dst_arg, path_vars)
-                        if p2:
-                            out.append((host, p2, cwd))
+                    if path_arg is not None:
+                        p = _py_const_path(path_arg, all_env)
+                        if p:
+                            out.append((host, p, cwd, False))
+                elif isinstance(fn.value, ast.Name) and fn.value.id == "torch" and attr == "save":
+                    path_arg = node.args[1] if len(node.args) >= 2 else next(
+                        (k.value for k in node.keywords if k.arg == "f"), None
+                    )
+                    if path_arg is not None:
+                        p = _py_const_path(path_arg, all_env)
+                        if p:
+                            out.append((host, p, cwd, False))
+                elif attr in ("to_csv", "to_parquet", "to_json", "to_pickle", "to_excel", "savefig"):
+                    path_arg = node.args[0] if node.args else next(
+                        (k.value for k in node.keywords if k.arg in ("path_or_buf", "path", "fname", "excel_writer")), None
+                    )
+                    if path_arg is not None:
+                        p = _py_const_path(path_arg, all_env)
+                        if p:
+                            out.append((host, p, cwd, False))
+                elif _is_path_obj_expr(fn.value, path_env):
+                    if attr in ("write_text", "write_bytes", "unlink", "rmdir", "mkdir", "touch", "chmod"):
+                        p = _py_const_path(fn.value, all_env)
+                        if p:
+                            out.append((host, p, cwd, attr == "mkdir" and _has_exist_ok_true(node)))
+                    elif attr == "open":
+                        mode_node = node.args[0] if node.args else next(
+                            (k.value for k in node.keywords if k.arg == "mode"), None
+                        )
+                        if _is_write_mode(mode_node):
+                            p = _py_const_path(fn.value, all_env)
+                            if p:
+                                out.append((host, p, cwd, False))
+                    elif attr in ("symlink_to", "hardlink_to"):
+                        p1 = _py_const_path(fn.value, all_env)
+                        if p1:
+                            out.append((host, p1, cwd, False))
+                        dst_arg = node.args[0] if node.args else next(
+                            (k.value for k in node.keywords if k.arg == "target"), None
+                        )
+                        if dst_arg is not None:
+                            p2 = _py_const_path(dst_arg, all_env)
+                            if p2:
+                                out.append((host, p2, cwd, False))
+                    elif attr in ("rename", "replace"):
+                        # Path.replace(target) takes 1 target arg; never misread str.replace(old, new) (2 args)
+                        has_target_kw = any(k.arg == "target" for k in node.keywords)
+                        is_one_arg = (len(node.args) == 1 and not node.keywords) or (len(node.args) == 0 and has_target_kw)
+                        if is_one_arg:
+                            p1 = _py_const_path(fn.value, all_env)
+                            if p1:
+                                out.append((host, p1, cwd, False))
+                            dst_arg = node.args[0] if node.args else next(
+                                (k.value for k in node.keywords if k.arg == "target"), None
+                            )
+                            if dst_arg is not None:
+                                p2 = _py_const_path(dst_arg, all_env)
+                                if p2:
+                                    out.append((host, p2, cwd, False))
+        for child in ast.iter_child_nodes(node):
+            _visit_node(child, path_env, str_env)
+
+    _visit_block(tree.body, {}, {}, prebind_constants=True)
     return out
+
+
+def _is_in_artifacts_dir(src_path: str, artifacts_dir: str, workspace_dir: Optional[str], cwd: Optional[str]) -> bool:
+    if not artifacts_dir:
+        return False
+    art_norm = str(artifacts_dir).replace("\\", "/").rstrip("/").lower()
+    src_norm = _norm_abs_local_for_check(src_path, workspace_dir, cwd)
+    if not src_norm:
+        return False
+    return src_norm == art_norm or src_norm.startswith(art_norm + "/")
+
+
+def _has_recursive_write_flag(args: list[str], *, dialect: str = "pwsh") -> bool:
+    cn0 = cmd_name(args[0]) if args else ""
+    allow_short_bundle = dialect == "posix" or cn0 in ("rm", "cp", "chmod", "chown", "chgrp", "rsync", "scp")
+    for a in args[1:]:
+        if a == "--":
+            break
+        al = a.lower()
+        if al in ("-r", "-recursive", "-recurse", "--recursive", "-a", "--archive"):
+            return True
+        if allow_short_bundle and a.startswith("-") and not a.startswith("--") and any(c in a[1:] for c in ("r", "R", "a")):
+            return True
+    return False
+
+
+def _collect_uploaded_archives(
+    commands: Iterable[str],
+    hosts: list[str],
+    workspace_dir: Optional[str],
+) -> dict[tuple[str, str], str]:
+    """Map `(host_lower, remote_archive_path) -> local_archive_path` for `scp`/`rsync` uploads
+    of `.tar*`/`.tgz` archives so `tar -x` on the remote host can verify every actual member."""
+    mapping: dict[tuple[str, str], str] = {}
+    for cmd in commands:
+        cmd_env: dict[str, list[str]] = {}
+        for logical_cmd, _ in split_heredocs_and_commands(cmd, dialect="pwsh"):
+            for seg in split_segments(logical_cmd, split_pipe=True, dialect="pwsh"):
+                toks = shell_tokens(seg, dialect="pwsh")
+                args, _ = split_redirections(toks)
+                if args and args[0] == "&":
+                    args = args[1:]
+                if update_var_env(seg, args, cmd_env, dialect="pwsh"):
+                    continue
+                args = strip_command_wrappers(args)
+                tr = parse_transfer_args(args)
+                if tr is None:
+                    continue
+                _, srcs, dst = tr
+                dst_cands = expand_vars_candidates(dst, cmd_env, dialect="pwsh") if ("$" in dst and cmd_env) else [dst]
+                exp_srcs: list[str] = []
+                for s in srcs:
+                    exp_srcs.extend(expand_vars_candidates(s, cmd_env, dialect="pwsh") if ("$" in s and cmd_env) else [s])
+                for dc in dst_cands:
+                    rs = is_remote_spec(dc.strip().strip("'\"`"), transfer_context=True)
+                    if rs is None:
+                        continue
+                    rhost = _canon_host_key(rs[0], hosts).lower()
+                    rpath = rs[1].replace("\\", "/").strip()
+                    for s in exp_srcs:
+                        sc = s.strip().strip("'\"`")
+                        if is_remote_spec(sc, transfer_context=True) is not None:
+                            continue
+                        if not re.search(r"\.(?:tar(?:\.[a-z0-9]+)?|tgz)$", sc, re.IGNORECASE):
+                            continue
+                        local_abs = sc
+                        if not re.match(r"^[A-Za-z]:[/\\]", sc) and not sc.startswith("/") and workspace_dir:
+                            local_abs = str(Path(workspace_dir) / sc)
+                        if rpath.endswith("/") or rpath in ("", ".", "~"):
+                            rp_full = (rpath.rstrip("/") + "/" + _base(sc)) if rpath not in ("", ".") else _base(sc)
+                        else:
+                            rp_full = rpath
+                        mapping[(rhost, rp_full)] = local_abs
+    return mapping
+
+
+def _tar_extract_members(local_archive: str, max_members: int = 2000) -> Optional[list[str]]:
+    """Read-only header scan of a local tar archive returning member paths (and link targets) to check
+    against `write_scope`. Returns `None` if unreadable, empty, too large, or containing unsafe escapes
+    (which causes caller to fall back conservatively to flagging the extraction directory)."""
+    try:
+        p = Path(local_archive)
+        if not p.is_file():
+            return None
+        members: list[str] = []
+        with tarfile.open(p, mode="r:*") as tf:
+            for ti in tf.getmembers():
+                if len(members) >= max_members:
+                    return None
+                name = (ti.name or "").replace("\\", "/")
+                while name.startswith("./"):
+                    name = name[2:]
+                if not name or name == ".":
+                    continue
+                if name.startswith("/") or ".." in [seg for seg in name.split("/") if seg]:
+                    return None
+                if ti.issym() or ti.islnk():
+                    lnk = (ti.linkname or "").replace("\\", "/")
+                    if lnk.startswith("/") or ".." in [seg for seg in lnk.split("/") if seg]:
+                        return None
+                    members.append(lnk)
+                if not ti.isdir():
+                    members.append(name)
+        return members if members else None
+    except (OSError, tarfile.TarError, EOFError):
+        return None
 
 
 def _extract_shell_write_targets(
@@ -2047,253 +2905,844 @@ def _extract_shell_write_targets(
     declared_hosts: set[str],
     cwd: Optional[str] = None,
     depth: int = 0,
-) -> tuple[list[tuple[str, str, Optional[str], bool]], Optional[str]]:
-    """Extract `(target_host, target_path, target_cwd, force_unscoped_host)` written by shell text."""
+    cmd_truncated: bool = False,
+    var_env: Optional[dict[str, list[str]]] = None,
+    workspace_dir: Optional[str] = None,
+    uploaded_archives: Optional[dict[tuple[str, str], str]] = None,
+) -> tuple[list[_WriteTarget], Optional[str]]:
+    """Extract `_WriteTarget` records written by shell/PowerShell text, tracking variables, `cd`,
+    heredocs, directory-target per-source resolution, symlinks, and command substitutions."""
     if depth > 4 or not text.strip():
         return [], cwd
     is_local = host == "local"
-    hits: list[tuple[str, str, Optional[str], bool]] = []
+    hits: list[_WriteTarget] = []
     cur_cwd = cwd
+    env: dict[str, list[str]] = var_env if var_env is not None else {}
 
-    def add_tok(thost: str, tok: str, tcwd: Optional[str]) -> None:
-        raw = str(tok or "").strip().strip("'\"`")
-        if not raw or _is_null_sink(raw) or _PATH_VAR_RE.search(raw):
+    def add_tok(
+        thost: str,
+        tok: str,
+        tcwd: Optional[str],
+        *,
+        is_trunc: bool = False,
+        is_rec: bool = False,
+        transient_ok: bool = False,
+        mkdir_only: bool = False,
+    ) -> None:
+        raw_base = str(tok or "").strip().strip("'\"`")
+        if not raw_base:
             return
-        hits.append((thost, raw, tcwd, False))
+        # Expand tracked literal shell/PowerShell variables (and `$HOME` -> `~` even when `env` is empty)
+        cands = expand_vars_candidates(raw_base, env, dialect=dialect) if "$" in raw_base else [raw_base]
+        for cand in cands:
+            raw = cand.strip().strip("'\"`")
+            if not raw or is_truncated_null_sink(raw, allow_truncated=is_trunc):
+                continue
+            if _PATH_VAR_RE.search(raw):
+                continue
+            hits.append(_WriteTarget(
+                host=thost,
+                path=raw,
+                cwd=tcwd,
+                force_unscoped=False,
+                is_truncated=is_trunc and raw.endswith("\u2026"),
+                is_recursive=is_rec,
+                transient_ok=transient_ok,
+                mkdir_only=mkdir_only,
+            ))
 
-    for seg in split_segments(text, split_pipe=True, dialect=dialect):
-        toks = shell_tokens(seg, dialect=dialect)
-        args, redirs = split_redirections(toks)
-        for _, rtgt in redirs:
-            add_tok(host, rtgt, cur_cwd)
-        if dialect != "posix" and args and args[0] == "&":
-            args = args[1:]
-        args = strip_command_wrappers(args)
-        if not args:
-            continue
-        cn = cmd_name(args[0])
-        if cn in ("cd", "set-location", "sl", "pushd"):
-            cur_cwd = _update_str_cwd(args, cur_cwd, is_local=is_local)
-            continue
-
-        if is_local and cn == "ssh":
-            ssh_info = unwrap_ssh(args)
-            if ssh_info and ssh_info[1]:
-                rhost = _canon_host_key(ssh_info[0], hosts)
-                sub, _ = _extract_shell_write_targets(
-                    ssh_info[1], host=rhost, hosts=hosts, dialect="posix",
-                    job_id=job_id, artifacts=artifacts, declared_hosts=declared_hosts,
-                    cwd=None, depth=depth + 1,
-                )
-                hits.extend(sub)
-            continue
-
-        if cn in _SHELL_INTERPS:
-            for idx, tok in enumerate(args[1:], 1):
-                if tok == "--":
-                    break
-                if (tok == "-c" or (tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:])) and idx + 1 < len(args):
-                    sub, _ = _extract_shell_write_targets(
-                        args[idx + 1], host=host, hosts=hosts, dialect="posix",
-                        job_id=job_id, artifacts=artifacts, declared_hosts=declared_hosts,
-                        cwd=cur_cwd, depth=depth + 1,
-                    )
-                    hits.extend(sub)
-                    break
-            continue
-
-        if cn in _PS_INTERPS:
-            for idx, tok in enumerate(args[1:], 1):
-                if tok.lower() in ("-command", "-c") and idx + 1 < len(args):
-                    sub, _ = _extract_shell_write_targets(
-                        args[idx + 1], host=host, hosts=hosts, dialect="pwsh",
-                        job_id=job_id, artifacts=artifacts, declared_hosts=declared_hosts,
-                        cwd=cur_cwd, depth=depth + 1,
-                    )
-                    hits.extend(sub)
-                    break
-            continue
-
-        if _PY_INTERP_RE.match(cn):
-            for idx, tok in enumerate(args[1:], 1):
-                if tok == "-c" and idx + 1 < len(args):
-                    for ph, pp, pc in _extract_python_write_targets(args[idx + 1], host, cur_cwd):
-                        add_tok(ph, pp, pc)
-                    break
-            continue
-
-        # tee / Out-File / Set-Content / Add-Content
-        pipe_tgts = _local_pipe_write_targets(args)
-        if pipe_tgts:
-            for pt in pipe_tgts:
-                add_tok(host, pt, cur_cwd)
-            continue
-
-        # scp / rsync (destination written; --remove-source-files also mutates sources)
-        tr = parse_transfer_args(args)
-        if tr is not None:
-            tool, srcs, dst = tr
-            rs_dst = is_remote_spec(dst)
+    def _emit_copy_targets(
+        *,
+        thost: str,
+        srcs: list[str],
+        raw_dst: str,
+        tcwd: Optional[str],
+        force_dir: bool,
+        no_target_dir: bool,
+        is_rsync_delete: bool,
+        is_trunc: bool,
+        is_rec: bool,
+        is_scp_like: bool,
+    ) -> None:
+        dst_cands = expand_vars_candidates(raw_dst, env, dialect=dialect) if ("$" in raw_dst and env) else [raw_dst]
+        for dst in dst_cands:
+            dst_clean = dst.strip().strip("'\"`")
+            if not dst_clean:
+                continue
+            rs_dst = is_remote_spec(dst_clean, transfer_context=True) if is_scp_like else None
             if rs_dst is not None:
-                add_tok(_canon_host_key(rs_dst[0], hosts), rs_dst[1], None)
+                d_host = _canon_host_key(rs_dst[0], hosts)
+                d_path = rs_dst[1]
+                d_cwd = None
             else:
-                add_tok(host, dst, cur_cwd)
-            if tool == "rsync" and any(a in ("--remove-source-files", "--remove-sent-files") for a in args[1:]):
-                for s in srcs:
-                    rs_s = is_remote_spec(s)
-                    if rs_s is not None:
-                        add_tok(_canon_host_key(rs_s[0], hosts), rs_s[1], None)
+                d_host = thost
+                d_path = dst_clean
+                d_cwd = tcwd
+
+            # Truncated bare `…` destination on scp/cp (not enough info unless prefix already diverged)
+            if is_trunc and d_path == "\u2026":
+                continue
+
+            # Expand sources
+            exp_srcs: list[str] = []
+            for s in srcs:
+                exp_srcs.extend(expand_vars_candidates(s, env, dialect=dialect) if ("$" in s and env) else [s])
+
+            # rsync `--delete*` or trailing `/` on an rsync source mutates `dst` dir directly
+            if is_rsync_delete or (is_scp_like and any(s.rstrip("'\"").endswith("/") for s in exp_srcs)):
+                add_tok(d_host, d_path, d_cwd, is_trunc=is_trunc, is_rec=is_rec)
+                continue
+
+            d_norm = d_path.replace("\\", "/")
+            is_dir_dst = (not no_target_dir) and (
+                force_dir
+                or d_norm.endswith("/")
+                or d_norm in ("", ".", "..", "~")
+                or len(srcs) >= 2
+            )
+            if is_dir_dst and exp_srcs and not (is_trunc and d_path.endswith("\u2026")):
+                concrete_resolved: list[tuple[str, str]] = []
+                all_concrete = True
+                for s in exp_srcs:
+                    sc = s.strip().strip("'\"`")
+                    rs_s = is_remote_spec(sc, transfer_context=True) if is_scp_like else None
+                    sp = rs_s[1] if rs_s is not None else sc
+                    if not sp or _PATH_VAR_RE.search(sp):
+                        all_concrete = False
+                        break
+                    base = _base(sp)
+                    if not base:
+                        all_concrete = False
+                        break
+                    # Allow either concrete filename OR single-segment `*`-only filename glob (no `**`, `?`, `[`, or parent wildcards)
+                    sp_norm = sp.replace("\\", "/")
+                    parent_part = sp_norm[:-len(base)].rstrip("/") if sp_norm.endswith(base) else ""
+                    if any(c in parent_part for c in ("*", "?", "[")):
+                        all_concrete = False
+                        break
+                    if "**" in base or "?" in base or "[" in base:
+                        all_concrete = False
+                        break
+                    joined = (d_norm.rstrip("/") + "/" + base) if d_norm not in ("", ".") else base
+                    concrete_resolved.append((sc, joined))
+                if all_concrete and concrete_resolved:
+                    for src_orig, joined in concrete_resolved:
+                        # Transient remote `/tmp/` staging: scp from job's own artifacts_dir into host:/tmp/
+                        # when paired with a `mv /tmp/<base>` in the same command OR command truncated with `…`
+                        t_ok = False
+                        if (is_scp_like and d_host != "local" and d_norm.rstrip("/") == "/tmp"
+                                and is_local and _is_in_artifacts_dir(src_orig, artifacts, workspace_dir, cur_cwd)):
+                            base_name = _base(joined)
+                            m_other = _OTHER_JOB_ID_RE.search(base_name)
+                            other_job = bool(m_other and job_id and m_other.group(0).lower() != job_id.lower())
+                            if not other_job and (
+                                cmd_truncated
+                                or re.search(rf"\bmv\s+[^\n;]*{re.escape(joined)}\b", text)
+                            ):
+                                t_ok = True
+                        add_tok(d_host, joined, d_cwd, is_trunc=is_trunc, is_rec=is_rec, transient_ok=t_ok)
+                    continue
+            # Truncated `scp <artifact_file> host:/tmp…` (source verified strictly inside this job's artifacts/)
+            if (is_trunc and is_scp_like and d_host != "local" and d_path.endswith("\u2026")
+                    and is_local and exp_srcs
+                    and all(_is_in_artifacts_dir(s.strip().strip("'\"`"), artifacts, workspace_dir, cur_cwd) for s in exp_srcs)):
+                pre_tmp = d_norm[:-1]
+                if pre_tmp in ("/tmp", "/tmp/") or pre_tmp.startswith("/tmp/wf_"):
+                    add_tok(d_host, d_path, d_cwd, is_trunc=is_trunc, is_rec=is_rec, transient_ok=True)
+                    continue
+            add_tok(d_host, d_path, d_cwd, is_trunc=is_trunc, is_rec=is_rec)
+
+    units = split_heredocs_and_commands(text, dialect=dialect)
+    for u_idx, (logical_cmd, heredocs) in enumerate(units):
+        is_last_unit = (u_idx == len(units) - 1) and cmd_truncated
+        segs = split_segments(logical_cmd, split_pipe=True, dialect=dialect)
+        # Handle attached heredocs by consumer (shell / python / sftp / data)
+        if heredocs:
+            first_toks = shell_tokens(segs[0], dialect=dialect) if segs else []
+            first_args, _ = split_redirections(first_toks)
+            if dialect != "posix" and first_args and first_args[0] == "&":
+                first_args = first_args[1:]
+            first_clean = strip_command_wrappers(first_args)
+            h_cn = cmd_name(first_clean[0]) if first_clean else ""
+            # Also resolve `"$PY"` variable for Python consumer (`"${PY}" - << 'EOF'`)
+            if first_clean and "$" in first_clean[0]:
+                exp_first = expand_vars_candidates(first_clean[0], env, dialect=dialect)
+                if exp_first:
+                    h_cn = cmd_name(exp_first[0])
+            for _, h_body, h_quoted in heredocs:
+                # Unquoted POSIX heredoc evaluates `$(...)` and backticks in outer shell regardless of consumer
+                if dialect == "posix" and not h_quoted:
+                    for sub_cmd in extract_shell_substitutions(h_body, dialect="posix"):
+                        sub_h, _ = _extract_shell_write_targets(
+                            sub_cmd, host=host, hosts=hosts, dialect="posix",
+                            job_id=job_id, artifacts=artifacts, declared_hosts=declared_hosts,
+                            cwd=cur_cwd, depth=depth + 1, var_env=dict(env), workspace_dir=workspace_dir,
+                        )
+                        hits.extend(sub_h)
+                if _PY_INTERP_RE.match(h_cn):
+                    for ph, pp, pc, pm in _extract_python_write_targets(h_body, host, cur_cwd):
+                        add_tok(ph, pp, pc, mkdir_only=pm)
+                    for py_sub in _extract_python_exec_cmds(h_body):
+                        sub_h, _ = _extract_shell_write_targets(
+                            py_sub, host=host, hosts=hosts, dialect=dialect,
+                            job_id=job_id, artifacts=artifacts, declared_hosts=declared_hosts,
+                            cwd=cur_cwd, depth=depth + 1, workspace_dir=workspace_dir,
+                        )
+                        hits.extend(sub_h)
+                elif h_cn in _SHELL_INTERPS:
+                    sub_h, _ = _extract_shell_write_targets(
+                        h_body, host=host, hosts=hosts, dialect="posix",
+                        job_id=job_id, artifacts=artifacts, declared_hosts=declared_hosts,
+                        cwd=cur_cwd, depth=depth + 1, var_env=dict(env), workspace_dir=workspace_dir,
+                    )
+                    hits.extend(sub_h)
+                elif h_cn in _PS_INTERPS:
+                    sub_h, _ = _extract_shell_write_targets(
+                        h_body, host=host, hosts=hosts, dialect="pwsh",
+                        job_id=job_id, artifacts=artifacts, declared_hosts=declared_hosts,
+                        cwd=cur_cwd, depth=depth + 1, var_env=dict(env), workspace_dir=workspace_dir,
+                    )
+                    hits.extend(sub_h)
+                elif is_local and h_cn == "ssh":
+                    ssh_h = unwrap_ssh(first_clean)
+                    if ssh_h and (not ssh_h[1] or cmd_name(shell_tokens(ssh_h[1], dialect="posix")[0]) in _SHELL_INTERPS):
+                        rhost = _canon_host_key(ssh_h[0], hosts)
+                        sub_h, _ = _extract_shell_write_targets(
+                            h_body, host=rhost, hosts=hosts, dialect="posix",
+                            job_id=job_id, artifacts=artifacts, declared_hosts=declared_hosts,
+                            cwd=None, depth=depth + 1, var_env={}, workspace_dir=workspace_dir,
+                        )
+                        hits.extend(sub_h)
+                elif h_cn in ("sftp", "psftp"):
+                    # Parse `put local [remote]` and `rm remote` inside sftp batch heredoc
+                    s_host = None
+                    for a in first_clean[1:]:
+                        if not a.startswith("-"):
+                            rs_a = is_remote_spec(a, transfer_context=True)
+                            s_host = _canon_host_key(rs_a[0] if rs_a else a, hosts)
+                            break
+                    if s_host:
+                        for bl in h_body.splitlines():
+                            bt = shell_tokens(bl, dialect="posix")
+                            if not bt:
+                                continue
+                            bcmd = bt[0].lower()
+                            if bcmd in ("put", "mput") and len(bt) >= 2:
+                                add_tok(s_host, bt[2] if len(bt) >= 3 else _base(bt[1]), None)
+                            elif bcmd in ("rm", "rmdir", "mkdir", "rename") and len(bt) >= 2:
+                                for targ in bt[1:]:
+                                    add_tok(s_host, targ, None)
+
+        for seg_idx, seg in enumerate(segs):
+            is_last_seg = is_last_unit and (seg_idx == len(segs) - 1)
+            # Recurse into `$(...)` / backtick command substitutions
+            for sub_cmd in extract_shell_substitutions(seg, dialect=dialect):
+                sub_h, _ = _extract_shell_write_targets(
+                    sub_cmd, host=host, hosts=hosts, dialect=dialect,
+                    job_id=job_id, artifacts=artifacts, declared_hosts=declared_hosts,
+                    cwd=cur_cwd, depth=depth + 1, var_env=dict(env), workspace_dir=workspace_dir,
+                )
+                hits.extend(sub_h)
+
+            toks = shell_tokens(seg, dialect=dialect)
+            args, redirs = split_redirections(toks)
+            for _, rtgt in redirs:
+                add_tok(host, rtgt, cur_cwd, is_trunc=is_last_seg)
+            if dialect != "posix" and args and args[0] == "&":
+                args = args[1:]
+            if update_var_env(seg, args, env, dialect=dialect):
+                continue
+            # Fold inline PowerShell `(Join-Path $a $b)` subexpression tokens (`['Join-Path', '$a', '$b']`)
+            if dialect != "posix" and len(args) >= 4:
+                folded: list[str] = []
+                fi = 0
+                while fi < len(args):
+                    tok_f = args[fi]
+                    if tok_f.lower() in ("join-path", "(join-path") and fi + 2 < len(args):
+                        p1 = args[fi + 1]
+                        p2 = args[fi + 2].rstrip(")")
+                        if p1 and p2 and not p1.startswith("-") and not p2.startswith("-"):
+                            folded.append(p1.rstrip("/\\") + "/" + p2.lstrip("/\\"))
+                            fi += 3
+                            continue
+                    folded.append(tok_f)
+                    fi += 1
+                args = folded
+            args = strip_command_wrappers(args)
+            if not args:
+                continue
+            raw_cmd0 = args[0]
+            if "$" in raw_cmd0 and env:
+                exp_cmd0 = expand_vars_candidates(raw_cmd0, env, dialect=dialect)
+                if exp_cmd0:
+                    raw_cmd0 = exp_cmd0[0]
+            cn = cmd_name(raw_cmd0)
+
+            if cn in ("cd", "set-location", "sl", "pushd"):
+                # Expand tracked variable in `cd "$ROOT"` before updating cur_cwd
+                exp_args = [args[0]]
+                for a in args[1:]:
+                    ec = expand_vars_candidates(a, env, dialect=dialect) if ("$" in a and env) else [a]
+                    exp_args.append(ec[0])
+                cur_cwd = _update_str_cwd(exp_args, cur_cwd, is_local=is_local)
+                continue
+
+            if is_local and cn in ("ssh", "plink", "mosh", "autossh"):
+                ssh_info = unwrap_ssh(args)
+                if ssh_info and ssh_info[1]:
+                    rhost = _canon_host_key(ssh_info[0], hosts)
+                    # Remote command starts with EMPTY var_env (local vars never leak into single-quoted remote cmd!)
+                    sub, _ = _extract_shell_write_targets(
+                        ssh_info[1], host=rhost, hosts=hosts, dialect="posix",
+                        job_id=job_id, artifacts=artifacts, declared_hosts=declared_hosts,
+                        cwd=None, depth=depth + 1, cmd_truncated=is_last_seg,
+                        var_env={}, workspace_dir=workspace_dir,
+                        uploaded_archives=uploaded_archives,
+                    )
+                    hits.extend(sub)
+                continue
+
+            if cn in _SHELL_INTERPS:
+                for idx, tok in enumerate(args[1:], 1):
+                    if tok == "--":
+                        break
+                    if (tok == "-c" or (tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:])) and idx + 1 < len(args):
+                        sub, _ = _extract_shell_write_targets(
+                            args[idx + 1], host=host, hosts=hosts, dialect="posix",
+                            job_id=job_id, artifacts=artifacts, declared_hosts=declared_hosts,
+                            cwd=cur_cwd, depth=depth + 1, cmd_truncated=is_last_seg,
+                            var_env={}, workspace_dir=workspace_dir,
+                        )
+                        hits.extend(sub)
+                        break
+                continue
+
+            if cn in _PS_INTERPS:
+                for idx, tok in enumerate(args[1:], 1):
+                    if tok.lower() in ("-command", "-c") and idx + 1 < len(args):
+                        sub, _ = _extract_shell_write_targets(
+                            args[idx + 1], host=host, hosts=hosts, dialect="pwsh",
+                            job_id=job_id, artifacts=artifacts, declared_hosts=declared_hosts,
+                            cwd=cur_cwd, depth=depth + 1, cmd_truncated=is_last_seg,
+                            var_env=dict(env), workspace_dir=workspace_dir,
+                        )
+                        hits.extend(sub)
+                        break
+                continue
+
+            if _PY_INTERP_RE.match(cn):
+                for idx, tok in enumerate(args[1:], 1):
+                    if tok == "-c" and idx + 1 < len(args):
+                        py_code = args[idx + 1]
+                        for ph, pp, pc, pm in _extract_python_write_targets(py_code, host, cur_cwd):
+                            add_tok(ph, pp, pc, mkdir_only=pm)
+                        for py_sub in _extract_python_exec_cmds(py_code):
+                            sub, _ = _extract_shell_write_targets(
+                                py_sub, host=host, hosts=hosts, dialect=dialect,
+                                job_id=job_id, artifacts=artifacts, declared_hosts=declared_hosts,
+                                cwd=cur_cwd, depth=depth + 1, workspace_dir=workspace_dir,
+                            )
+                            hits.extend(sub)
+                        break
+                continue
+
+            # tee / Tee-Object / Out-File / Set-Content / Add-Content (PowerShell aliases sc/ac restricted to non-posix!)
+            pipe_tgts = _local_pipe_write_targets(args, dialect=dialect)
+            if pipe_tgts:
+                for pt in pipe_tgts:
+                    add_tok(host, pt, cur_cwd, is_trunc=is_last_seg)
+                continue
+
+            # scp / pscp / rsync (destination written; --delete* checks dst dir; --remove-source-files mutates sources;
+            # rsync --backup-dir / --log-file / --temp-dir / --partial-dir also write!)
+            tr = parse_transfer_args(args)
+            if tr is not None:
+                tool, srcs, dst = tr
+                is_rec = _has_recursive_write_flag(args, dialect="posix")
+                is_del = tool == "rsync" and any(a == "--delete" or a.startswith("--delete-") for a in args[1:])
+                _emit_copy_targets(
+                    thost=host, srcs=srcs, raw_dst=dst, tcwd=cur_cwd,
+                    force_dir=False, no_target_dir=False, is_rsync_delete=is_del,
+                    is_trunc=is_last_seg, is_rec=is_rec, is_scp_like=True,
+                )
+                if tool == "rsync":
+                    for opt_flag in ("--backup-dir", "--log-file", "--temp-dir", "--partial-dir"):
+                        ov = _flag_value(args[1:], opt_flag)
+                        if ov:
+                            add_tok(host, ov, cur_cwd, is_trunc=is_last_seg)
+                    if any(a in ("--remove-source-files", "--remove-sent-files") for a in args[1:]):
+                        for s in srcs:
+                            for sc in expand_vars_candidates(s, env, dialect=dialect) if ("$" in s and env) else [s]:
+                                rs_s = is_remote_spec(sc, transfer_context=True)
+                                if rs_s is not None:
+                                    add_tok(_canon_host_key(rs_s[0], hosts), rs_s[1], None, is_trunc=is_last_seg, is_rec=is_rec)
+                                else:
+                                    add_tok(host, sc, cur_cwd, is_trunc=is_last_seg, is_rec=is_rec)
+                continue
+
+            before_len = len(hits)
+            is_rec = _has_recursive_write_flag(args, dialect=dialect)
+            ps_val_common = _PS_COMMON_VAL_FLAGS if dialect != "posix" else frozenset()
+
+            rm_cmds = {"rm", "rmdir", "remove-item", "del", "erase"} | ({"ri"} if dialect != "posix" else set())
+            mkdir_cmds = {"mkdir"} | ({"md"} if dialect != "posix" else set())
+            new_item_cmds = {"new-item"} | ({"ni"} if dialect != "posix" else set())
+            cp_cmds = {"cp", "copy-item", "copy", "install"} | ({"cpi"} if dialect != "posix" else set())
+            mv_cmds = {"mv", "move-item", "move"} | ({"mi"} if dialect != "posix" else set())
+            ren_cmds = {"rename-item"} | ({"rni"} if dialect != "posix" else set())
+
+            if cn in rm_cmds:
+                ps_path = parse_pwsh_flag_value(args[1:], ("-path", "-literalpath", "-lp", "-pspath"))
+                pos = _positional_args(
+                    args[1:],
+                    {"-path", "-literalpath", "-lp", "-pspath", "-filter", "-include", "-exclude"} | ps_val_common,
+                )
+                if ps_path:
+                    for p in (split_pwsh_csv_arg(ps_path) if dialect != "posix" else [ps_path]):
+                        add_tok(host, p, cur_cwd, is_trunc=is_last_seg, is_rec=is_rec)
+                for p in pos:
+                    for item in (split_pwsh_csv_arg(p) if dialect != "posix" else [p]):
+                        add_tok(host, item, cur_cwd, is_trunc=is_last_seg, is_rec=is_rec)
+            elif cn == "touch":
+                for p in _positional_args(args[1:], {"-r", "--reference", "-d", "--date", "-t"}):
+                    add_tok(host, p, cur_cwd, is_trunc=is_last_seg)
+            elif cn == "truncate":
+                for p in _positional_args(args[1:], {"-s", "--size", "-r", "--reference"}):
+                    add_tok(host, p, cur_cwd, is_trunc=is_last_seg)
+            elif cn in mkdir_cmds:
+                ps_path = parse_pwsh_flag_value(args[1:], ("-path", "-literalpath"))
+                pos = _positional_args(args[1:], {"-m", "--mode", "-z", "--context", "-path", "-literalpath", "-name"} | ps_val_common)
+                is_mkdir_p = any(
+                    a in ("-p", "--parents", "-force")
+                    or (dialect == "posix" and a.startswith("-") and not a.startswith("--") and "p" in a[1:])
+                    for a in args[1:]
+                )
+                if ps_path:
+                    for p in (split_pwsh_csv_arg(ps_path) if dialect != "posix" else [ps_path]):
+                        add_tok(host, p, cur_cwd, is_trunc=is_last_seg, mkdir_only=is_mkdir_p)
+                for p in pos:
+                    for item in (split_pwsh_csv_arg(p) if dialect != "posix" else [p]):
+                        add_tok(host, item, cur_cwd, is_trunc=is_last_seg, mkdir_only=is_mkdir_p)
+            elif cn in new_item_cmds:
+                ps_path = parse_pwsh_flag_value(args[1:], ("-path", "-literalpath", "-lp", "-pspath"))
+                ps_name = parse_pwsh_flag_value(args[1:], ("-name",))
+                ps_itype = (parse_pwsh_flag_value(args[1:], ("-itemtype", "-type")) or "").lower()
+                ps_target = parse_pwsh_flag_value(args[1:], ("-target", "-value"))
+                is_ps_mkdir_p = (
+                    ps_itype in ("directory", "dir")
+                    and any(a.lower() == "-force" for a in args[1:])
+                    and not ps_name
+                )
+                pos = _positional_args(
+                    args[1:],
+                    {"-path", "-literalpath", "-lp", "-pspath", "-name", "-itemtype", "-type", "-value", "-target"} | ps_val_common,
+                )
+                if ps_path and ps_name:
+                    for p in split_pwsh_csv_arg(ps_path):
+                        add_tok(host, p.rstrip("/\\") + "/" + ps_name.lstrip("/\\"), cur_cwd, is_trunc=is_last_seg)
+                elif ps_path:
+                    for p in split_pwsh_csv_arg(ps_path):
+                        add_tok(host, p, cur_cwd, is_trunc=is_last_seg, mkdir_only=is_ps_mkdir_p)
+                elif ps_name:
+                    add_tok(host, ps_name, cur_cwd, is_trunc=is_last_seg)
+                for p in pos:
+                    for item in split_pwsh_csv_arg(p):
+                        add_tok(host, item, cur_cwd, is_trunc=is_last_seg, mkdir_only=is_ps_mkdir_p)
+                # Symlink / Junction creation also checks link target (prevents symlink escapes through allowed dirs)
+                if ps_itype in ("symboliclink", "junction", "hardlink") and ps_target:
+                    add_tok(host, ps_target, cur_cwd, is_trunc=is_last_seg)
+            elif cn == "mklink":
+                pos = [a for a in args[1:] if not a.startswith(("/", "-"))]
+                for p in pos[:2]:
+                    add_tok(host, p, cur_cwd, is_trunc=is_last_seg)
+            elif cn == "ln":
+                t_dir = _flag_value(args[1:], "-t") or _flag_value(args[1:], "--target-directory")
+                no_td = "-T" in args[1:] or "--no-target-directory" in args[1:]
+                pos = _positional_args(args[1:], {"-t", "--target-directory", "-S", "--suffix", "--backup"})
+                is_sym = any(a in ("-s", "--symbolic") or (a.startswith("-") and not a.startswith("--") and "s" in a[1:]) for a in args[1:])
+                if t_dir:
+                    _emit_copy_targets(
+                        thost=host, srcs=pos, raw_dst=t_dir, tcwd=cur_cwd,
+                        force_dir=True, no_target_dir=no_td, is_rsync_delete=False,
+                        is_trunc=is_last_seg, is_rec=False, is_scp_like=False,
+                    )
+                    if is_sym:
+                        for p in pos:
+                            add_tok(host, p, cur_cwd, is_trunc=is_last_seg)
+                elif len(pos) >= 2:
+                    _emit_copy_targets(
+                        thost=host, srcs=pos[:-1], raw_dst=pos[-1], tcwd=cur_cwd,
+                        force_dir=False, no_target_dir=no_td, is_rsync_delete=False,
+                        is_trunc=is_last_seg, is_rec=False, is_scp_like=False,
+                    )
+                    if is_sym:
+                        for p in pos[:-1]:
+                            add_tok(host, p, cur_cwd, is_trunc=is_last_seg)
+            elif cn in ("chmod", "chown", "chgrp"):
+                has_ref = any(a.startswith("--reference") for a in args[1:])
+                pos = _positional_args(args[1:], {"--reference", "--from"})
+                for p in (pos if has_ref else pos[1:]):
+                    add_tok(host, p, cur_cwd, is_trunc=is_last_seg, is_rec=is_rec)
+            elif cn in cp_cmds:
+                t_dir = (
+                    _flag_value(args[1:], "-t")
+                    or _flag_value(args[1:], "--target-directory")
+                    or parse_pwsh_flag_value(args[1:], ("-destination", "-dest", "-destin"))
+                )
+                no_td = "-T" in args[1:] or "--no-target-directory" in args[1:]
+                ps_src = parse_pwsh_flag_value(args[1:], ("-path", "-literalpath", "-lp", "-pspath"))
+                val_f = {
+                    "-t", "--target-directory", "-S", "--suffix", "--backup",
+                    "-destination", "-dest", "-destin", "-path", "-literalpath", "-lp", "-pspath",
+                    "-filter", "-include", "-exclude", "-m", "-o", "-g",
+                } | ps_val_common
+                pos_raw = _positional_args(args[1:], val_f)
+                if t_dir:
+                    srcs_all: list[str] = []
+                    if ps_src:
+                        srcs_all.extend(split_pwsh_csv_arg(ps_src) if dialect != "posix" else [ps_src])
+                    for p in pos_raw:
+                        srcs_all.extend(split_pwsh_csv_arg(p) if dialect != "posix" else [p])
+                    _emit_copy_targets(
+                        thost=host, srcs=srcs_all, raw_dst=t_dir, tcwd=cur_cwd,
+                        force_dir=bool(_flag_value(args[1:], "-t") or _flag_value(args[1:], "--target-directory")),
+                        no_target_dir=no_td, is_rsync_delete=False,
+                        is_trunc=is_last_seg, is_rec=is_rec, is_scp_like=False,
+                    )
+                elif len(pos_raw) >= 2:
+                    # PowerShell truncated comma-separated source list (`Copy-Item a, b, c…` cut off before `-Destination`)
+                    if (dialect != "posix" and cn in ("copy-item", "cpi", "copy")
+                            and is_last_seg and pos_raw[-1].endswith("\u2026")
+                            and any(p.endswith(",") for p in pos_raw[:-1])):
+                        continue
+                    # Collapse comma-separated source items in PowerShell (`Copy-Item a, b dst`)
+                    if dialect != "posix" and cn in ("copy-item", "cpi", "copy"):
+                        dst_raw = pos_raw[-1].rstrip(",")
+                        srcs_all = []
+                        for p in pos_raw[:-1]:
+                            srcs_all.extend(split_pwsh_csv_arg(p))
                     else:
-                        add_tok(host, s, cur_cwd)
-            continue
-
-        before_len = len(hits)
-        if cn in ("rm", "rmdir", "remove-item", "ri", "del", "erase"):
-            ps_path = _flag_value(args[1:], "-path") or _flag_value(args[1:], "-literalpath")
-            pos = _positional_args(
-                args[1:],
-                {"-path", "-literalpath", "-filter", "-include", "-exclude"},
-            )
-            if ps_path:
-                add_tok(host, ps_path, cur_cwd)
-            for p in pos:
-                add_tok(host, p, cur_cwd)
-        elif cn == "touch":
-            for p in _positional_args(args[1:], {"-r", "--reference", "-d", "--date", "-t"}):
-                add_tok(host, p, cur_cwd)
-        elif cn == "truncate":
-            for p in _positional_args(args[1:], {"-s", "--size", "-r", "--reference"}):
-                add_tok(host, p, cur_cwd)
-        elif cn in ("mkdir", "md"):
-            ps_path = _flag_value(args[1:], "-path")
-            pos = _positional_args(args[1:], {"-m", "--mode", "-z", "--context", "-path", "-name"})
-            if ps_path:
-                add_tok(host, ps_path, cur_cwd)
-            for p in pos:
-                add_tok(host, p, cur_cwd)
-        elif cn in ("new-item", "ni"):
-            ps_path = _flag_value(args[1:], "-path")
-            ps_name = _flag_value(args[1:], "-name")
-            pos = _positional_args(args[1:], {"-path", "-name", "-itemtype", "-type", "-value"})
-            if ps_path and ps_name:
-                add_tok(host, ps_path.rstrip("/\\") + "/" + ps_name.lstrip("/\\"), cur_cwd)
-            elif ps_path:
-                add_tok(host, ps_path, cur_cwd)
-            elif ps_name:
-                add_tok(host, ps_name, cur_cwd)
-            for p in pos:
-                add_tok(host, p, cur_cwd)
-        elif cn in ("chmod", "chown", "chgrp"):
-            has_ref = any(a.startswith("--reference") for a in args[1:])
-            pos = _positional_args(args[1:], {"--reference", "--from"})
-            for p in (pos if has_ref else pos[1:]):
-                add_tok(host, p, cur_cwd)
-        elif cn in ("cp", "copy-item", "cpi", "copy", "ln"):
-            t_dir = (_flag_value(args[1:], "-t") or _flag_value(args[1:], "--target-directory")
-                     or _flag_value(args[1:], "-destination"))
-            pos = _positional_args(
-                args[1:],
-                {"-t", "--target-directory", "-S", "--suffix", "--backup",
-                 "-destination", "-path", "-literalpath", "-filter", "-include", "-exclude"},
-            )
-            if t_dir:
-                add_tok(host, t_dir, cur_cwd)
-            elif len(pos) >= 2:
-                add_tok(host, pos[-1], cur_cwd)
-        elif cn in ("mv", "move-item", "mi", "move"):
-            t_dir = (_flag_value(args[1:], "-t") or _flag_value(args[1:], "--target-directory")
-                     or _flag_value(args[1:], "-destination"))
-            ps_src = _flag_value(args[1:], "-path") or _flag_value(args[1:], "-literalpath")
-            pos = _positional_args(
-                args[1:],
-                {"-t", "--target-directory", "-S", "--suffix", "--backup",
-                 "-destination", "-path", "-literalpath", "-filter", "-include", "-exclude"},
-            )
-            if t_dir:
-                add_tok(host, t_dir, cur_cwd)
-            if ps_src:
-                add_tok(host, ps_src, cur_cwd)
-            for p in pos:
-                add_tok(host, p, cur_cwd)
-        elif cn in ("rename-item", "rni"):
-            ps_src = _flag_value(args[1:], "-path") or _flag_value(args[1:], "-literalpath")
-            ps_new = _flag_value(args[1:], "-newname")
-            pos = _positional_args(args[1:], {"-path", "-literalpath", "-newname"})
-            src = ps_src or (pos[0] if pos else None)
-            if src:
-                add_tok(host, src, cur_cwd)
-                if ps_new and ("/" in ps_new or "\\" in ps_new):
-                    add_tok(host, ps_new, cur_cwd)
-        elif cn == "git":
-            git_cwd = cur_cwd
-            j = 1
-            while j < len(args):
-                t = args[j]
-                if t == "-C" and j + 1 < len(args):
-                    nc, _ = _norm_move_path(args[j + 1], is_local=is_local, cwd=git_cwd)
-                    if nc:
-                        git_cwd = nc
-                    j += 2
-                    continue
-                if t in ("-c", "--git-dir", "--work-tree", "--namespace"):
-                    j += 2
-                    continue
-                if t.startswith("-"):
-                    j += 1
-                    continue
-                break
-            if j < len(args) and args[j] == "mv":
-                for p in _positional_args(args[j + 1:], set()):
-                    add_tok(host, p, git_cwd)
-        elif cn == "sed":
-            in_place = any(
-                a == "-i" or a.startswith("-i") or a == "--in-place" or a.startswith("--in-place=")
-                for a in args[1:]
-            )
-            if in_place:
-                has_ef = any(a in ("-e", "-f", "--expression", "--file")
-                             or a.startswith(("-e", "-f", "--expression=", "--file="))
-                             for a in args[1:])
-                pos = _positional_args(args[1:], {"-e", "-f", "--expression", "--file"})
-                for p in (pos if has_ef else pos[1:]):
-                    add_tok(host, p, cur_cwd)
-        elif cn == "dd":
-            for a in args[1:]:
-                if a.startswith("of="):
-                    add_tok(host, a[3:], cur_cwd)
-        elif cn == "tar":
-            is_create = any(
-                a in ("-c", "--create")
-                or (a.startswith("-") and not a.startswith("--") and "c" in a[1:])
-                for a in args[1:]
-            ) or (len(args) >= 2 and not args[1].startswith("-") and "c" in args[1])
-            remove_src = "--remove-files" in args[1:]
-            if is_create or remove_src:
-                arch = _flag_value(args[1:], "-f") or _flag_value(args[1:], "--file")
-                if arch is None:
-                    for j, t in enumerate(args[1:], 1):
-                        if t.startswith("-") and not t.startswith("--") and "f" in t[1:]:
-                            fpos = t.find("f", 1)
-                            arch = args[j + 1] if (fpos == len(t) - 1 and j + 1 < len(args)) else t[fpos + 1:]
+                        srcs_all = pos_raw[:-1]
+                        dst_raw = pos_raw[-1]
+                    _emit_copy_targets(
+                        thost=host, srcs=srcs_all, raw_dst=dst_raw, tcwd=cur_cwd,
+                        force_dir=False, no_target_dir=no_td, is_rsync_delete=False,
+                        is_trunc=is_last_seg, is_rec=is_rec, is_scp_like=False,
+                    )
+            elif cn in mv_cmds:
+                t_dir = (
+                    _flag_value(args[1:], "-t")
+                    or _flag_value(args[1:], "--target-directory")
+                    or parse_pwsh_flag_value(args[1:], ("-destination", "-dest", "-destin"))
+                )
+                no_td = "-T" in args[1:] or "--no-target-directory" in args[1:]
+                ps_src = parse_pwsh_flag_value(args[1:], ("-path", "-literalpath", "-lp", "-pspath"))
+                pos = _positional_args(
+                    args[1:],
+                    {"-t", "--target-directory", "-S", "--suffix", "--backup",
+                     "-destination", "-dest", "-destin", "-path", "-literalpath", "-lp", "-pspath",
+                     "-filter", "-include", "-exclude"} | ps_val_common,
+                )
+                srcs_mv: list[str] = []
+                if ps_src:
+                    for item in (split_pwsh_csv_arg(ps_src) if dialect != "posix" else [ps_src]):
+                        srcs_mv.append(item)
+                        add_tok(host, item, cur_cwd, is_trunc=is_last_seg, is_rec=is_rec)
+                if t_dir:
+                    for p in pos:
+                        for item in (split_pwsh_csv_arg(p) if dialect != "posix" else [p]):
+                            srcs_mv.append(item)
+                            add_tok(host, item, cur_cwd, is_trunc=is_last_seg, is_rec=is_rec)
+                    _emit_copy_targets(
+                        thost=host, srcs=srcs_mv, raw_dst=t_dir, tcwd=cur_cwd,
+                        force_dir=bool(_flag_value(args[1:], "-t") or _flag_value(args[1:], "--target-directory")),
+                        no_target_dir=no_td, is_rsync_delete=False,
+                        is_trunc=is_last_seg, is_rec=is_rec, is_scp_like=False,
+                    )
+                elif len(pos) >= 2:
+                    for p in pos[:-1]:
+                        for item in (split_pwsh_csv_arg(p) if dialect != "posix" else [p]):
+                            srcs_mv.append(item)
+                            add_tok(host, item, cur_cwd, is_trunc=is_last_seg, is_rec=is_rec)
+                    _emit_copy_targets(
+                        thost=host, srcs=srcs_mv, raw_dst=pos[-1], tcwd=cur_cwd,
+                        force_dir=False, no_target_dir=no_td, is_rsync_delete=False,
+                        is_trunc=is_last_seg, is_rec=is_rec, is_scp_like=False,
+                    )
+                else:
+                    for p in pos:
+                        add_tok(host, p, cur_cwd, is_trunc=is_last_seg, is_rec=is_rec)
+            elif cn in ren_cmds:
+                ps_src = parse_pwsh_flag_value(args[1:], ("-path", "-literalpath", "-lp", "-pspath"))
+                ps_new = parse_pwsh_flag_value(args[1:], ("-newname",))
+                pos = _positional_args(args[1:], {"-path", "-literalpath", "-lp", "-pspath", "-newname"} | ps_val_common)
+                src = ps_src or (pos[0] if pos else None)
+                if src:
+                    add_tok(host, src, cur_cwd, is_trunc=is_last_seg)
+                    if ps_new and ("/" in ps_new or "\\" in ps_new):
+                        add_tok(host, ps_new, cur_cwd, is_trunc=is_last_seg)
+            elif cn == "git":
+                git_cwd = cur_cwd
+                j = 1
+                while j < len(args):
+                    t = args[j]
+                    if t == "-C" and j + 1 < len(args):
+                        nc, _ = _norm_move_path(args[j + 1], is_local=is_local, cwd=git_cwd)
+                        if nc:
+                            git_cwd = nc
+                        j += 2
+                        continue
+                    if t in ("-c", "--git-dir", "--work-tree", "--namespace"):
+                        j += 2
+                        continue
+                    if t.startswith("-"):
+                        j += 1
+                        continue
+                    break
+                if j < len(args):
+                    gsub = args[j]
+                    if gsub == "mv":
+                        for p in _positional_args(args[j + 1:], set()):
+                            add_tok(host, p, git_cwd, is_trunc=is_last_seg)
+                    elif gsub in ("checkout", "restore"):
+                        # Path-specific checkout/restore after `--` writes those paths
+                        if "--" in args[j + 1:]:
+                            dd_i = args.index("--", j + 1)
+                            for p in args[dd_i + 1:]:
+                                add_tok(host, p, git_cwd, is_trunc=is_last_seg)
+                    elif gsub == "clean" or (gsub == "reset" and "--hard" in args[j + 1:]):
+                        if git_cwd:
+                            add_tok(host, git_cwd, git_cwd, is_trunc=is_last_seg, is_rec=True)
+                        else:
+                            hits.append(_WriteTarget(host=host, path=seg.strip()[:80], cwd=git_cwd, force_unscoped=True))
+                    elif gsub == "apply":
+                        # `git apply --check/--stat/--numstat/--summary` is read-only ONLY when `--apply` is absent
+                        apply_flags = args[j + 1:]
+                        is_ro_apply = (
+                            any(a in ("--check", "--stat", "--numstat", "--summary") for a in apply_flags)
+                            and "--apply" not in apply_flags
+                        )
+                        if not is_ro_apply:
+                            if git_cwd:
+                                add_tok(host, git_cwd, git_cwd, is_trunc=is_last_seg, is_rec=True)
+                            else:
+                                hits.append(_WriteTarget(host=host, path=seg.strip()[:80], cwd=git_cwd, force_unscoped=True))
+            elif cn in ("sed", "perl"):
+                in_place = False
+                for a in args[1:]:
+                    if a == "--":
+                        break
+                    if a == "-i" or a.startswith("-i") or a == "--in-place" or a.startswith("--in-place="):
+                        in_place = True
+                        break
+                    # Combined short-flag bundles: `sed -Ei`, `sed -ri`, `sed -ni`, `perl -pi`, `perl -0pi`, `perl -pie`
+                    if a.startswith("-") and not a.startswith("--") and len(a) > 2:
+                        if cn == "sed" and "i" in a[1:] and all(c in "nrEzui" for c in a[1:]):
+                            in_place = True
                             break
-                        if j == 1 and not t.startswith("-") and "f" in t and j + 1 < len(args):
-                            arch = args[j + 1]
-                            break
-                if arch and arch != "-":
-                    add_tok(host, arch, cur_cwd)
-                if remove_src:
-                    for p in _positional_args(args[1:], {"-f", "--file", "-C", "--directory", "-T", "--files-from", "-X"}):
-                        if p != arch:
-                            add_tok(host, p, _flag_value(args[1:], "-C") or _flag_value(args[1:], "--directory") or cur_cwd)
+                        if cn == "perl" and "i" in a[1:] and not a.startswith(("-e", "-E", "-I", "-M", "-m")):
+                            # Stop before `-e` inside a bundle like `-pie` (`i` precedes `e`)
+                            prefix_flags = a[1:].split("e", 1)[0].split("E", 1)[0]
+                            if "i" in prefix_flags:
+                                in_place = True
+                                break
+                if in_place:
+                    has_ef = any(
+                        a in ("-e", "-E", "-f", "--expression", "--file")
+                        or a.startswith(("-e", "-E", "-f", "--expression=", "--file="))
+                        or (cn == "perl" and a.startswith("-") and not a.startswith("--") and ("e" in a[1:] or "E" in a[1:]))
+                        for a in args[1:]
+                    )
+                    pos = _positional_args(args[1:], {"-e", "-E", "-f", "--expression", "--file"})
+                    # Handle `perl -pi -e 's/a/b/' file` where `-pie` bundled `-e` with next arg as code
+                    if cn == "perl" and any(
+                        a.startswith("-") and not a.startswith("--") and len(a) > 2 and (a.endswith("e") or a.endswith("E"))
+                        for a in args[1:]
+                    ):
+                        pos = pos[1:] if pos else pos
+                    for p in (pos if has_ef else pos[1:]):
+                        add_tok(host, p, cur_cwd, is_trunc=is_last_seg)
+            elif cn == "sort":
+                out_f = _flag_value(args[1:], "-o") or _flag_value(args[1:], "--output")
+                if out_f:
+                    add_tok(host, out_f, cur_cwd, is_trunc=is_last_seg)
+            elif cn == "find":
+                # `find <dir> ... -delete` or `-fprint <file>` or `-exec <cmd> \;`
+                find_roots = [a for a in args[1:] if not a.startswith("-") and a not in ("!", "(", ")")]
+                if "-delete" in args[1:]:
+                    for r in find_roots[:1]:
+                        add_tok(host, r, cur_cwd, is_trunc=is_last_seg, is_rec=True)
+                for fflag in ("-fprint", "-fprint0", "-fls"):
+                    fv = _flag_value(args[1:], fflag)
+                    if fv:
+                        add_tok(host, fv, cur_cwd, is_trunc=is_last_seg)
+                for ex_flag in ("-exec", "-execdir", "-ok", "-okdir"):
+                    if ex_flag in args[1:]:
+                        ex_i = args.index(ex_flag, 1)
+                        ex_cmd_toks: list[str] = []
+                        for et in args[ex_i + 1:]:
+                            if et in (";", "+"):
+                                break
+                            ex_cmd_toks.append(find_roots[0] if (et == "{}" and find_roots) else et)
+                        if ex_cmd_toks:
+                            sub_ex, _ = _extract_shell_write_targets(
+                                " ".join(ex_cmd_toks), host=host, hosts=hosts, dialect=dialect,
+                                job_id=job_id, artifacts=artifacts, declared_hosts=declared_hosts,
+                                cwd=cur_cwd, depth=depth + 1, var_env=dict(env), workspace_dir=workspace_dir,
+                            )
+                            hits.extend(sub_ex)
+            elif cn == "dd":
+                for a in args[1:]:
+                    if a.startswith("of="):
+                        add_tok(host, a[3:], cur_cwd, is_trunc=is_last_seg)
+            elif cn == "unzip":
+                d_dst = _flag_value(args[1:], "-d") or cur_cwd
+                if d_dst:
+                    add_tok(host, d_dst, cur_cwd, is_trunc=is_last_seg, is_rec=True)
+            elif cn in ("curl", "wget"):
+                out_f = (_flag_value(args[1:], "-o") or _flag_value(args[1:], "--output")
+                         if cn == "curl"
+                         else (_flag_value(args[1:], "-O") or _flag_value(args[1:], "--output-document")
+                               or _flag_value(args[1:], "-P") or _flag_value(args[1:], "--directory-prefix")))
+                if out_f and out_f != "-":
+                    add_tok(host, out_f, cur_cwd, is_trunc=is_last_seg)
+                elif cn == "curl" and any(a in ("-O", "--remote-name") for a in args[1:]) and cur_cwd:
+                    add_tok(host, cur_cwd, cur_cwd, is_trunc=is_last_seg)
+            elif dialect != "posix" and cn in ("invoke-webrequest", "iwr", "invoke-restmethod", "irm"):
+                out_f = parse_pwsh_flag_value(args[1:], ("-outfile",))
+                if out_f:
+                    add_tok(host, out_f, cur_cwd, is_trunc=is_last_seg)
+            elif dialect != "posix" and cn in ("export-csv", "export-clixml", "start-transcript"):
+                out_f = parse_pwsh_flag_value(args[1:], ("-path", "-literalpath", "-lp"))
+                if not out_f:
+                    pos_e = _positional_args(args[1:], {"-delimiter", "-encoding"} | ps_val_common)
+                    out_f = pos_e[0] if pos_e else None
+                if out_f:
+                    add_tok(host, out_f, cur_cwd, is_trunc=is_last_seg)
+            elif dialect != "posix" and cn in ("expand-archive", "compress-archive"):
+                out_f = parse_pwsh_flag_value(args[1:], ("-destinationpath", "-dest"))
+                if out_f:
+                    add_tok(host, out_f, cur_cwd, is_trunc=is_last_seg, is_rec=True)
+            elif cn == "tar":
+                is_create = any(
+                    a in ("-c", "--create")
+                    or (a.startswith("-") and not a.startswith("--") and "c" in a[1:])
+                    for a in args[1:]
+                ) or (len(args) >= 2 and not args[1].startswith("-") and "c" in args[1])
+                is_extract = any(
+                    a in ("-x", "--extract")
+                    or (a.startswith("-") and not a.startswith("--") and "x" in a[1:])
+                    for a in args[1:]
+                ) or (len(args) >= 2 and not args[1].startswith("-") and "x" in args[1])
+                remove_src = "--remove-files" in args[1:]
+                if is_create or remove_src:
+                    arch = _flag_value(args[1:], "-f") or _flag_value(args[1:], "--file")
+                    if arch is None:
+                        for j, t in enumerate(args[1:], 1):
+                            if t.startswith("-") and not t.startswith("--") and "f" in t[1:]:
+                                fpos = t.find("f", 1)
+                                arch = args[j + 1] if (fpos == len(t) - 1 and j + 1 < len(args)) else t[fpos + 1:]
+                                break
+                            if j == 1 and not t.startswith("-") and "f" in t and j + 1 < len(args):
+                                arch = args[j + 1]
+                                break
+                    if arch and arch != "-":
+                        add_tok(host, arch, cur_cwd, is_trunc=is_last_seg)
+                    if remove_src:
+                        for p in _positional_args(args[1:], {"-f", "--file", "-C", "--directory", "-T", "--files-from", "-X"}):
+                            if p != arch:
+                                add_tok(host, p, _flag_value(args[1:], "-C") or _flag_value(args[1:], "--directory") or cur_cwd, is_trunc=is_last_seg)
+                if is_extract:
+                    ex_dir = _flag_value(args[1:], "-C") or _flag_value(args[1:], "--directory") or cur_cwd
+                    has_unsafe_tar_flag = any(
+                        a in ("-P", "--absolute-names", "--transform", "--xform", "--strip-components", "--strip")
+                        or a.startswith(("--transform=", "--xform=", "--strip-components=", "--strip="))
+                        or (a.startswith("-") and not a.startswith("--") and "P" in a[1:])
+                        for a in args[1:]
+                    )
+                    arch_x = _flag_value(args[1:], "-f") or _flag_value(args[1:], "--file")
+                    if arch_x is None:
+                        for j, t in enumerate(args[1:], 1):
+                            if t.startswith("-") and not t.startswith("--") and "f" in t[1:]:
+                                fpos = t.find("f", 1)
+                                arch_x = args[j + 1] if (fpos == len(t) - 1 and j + 1 < len(args)) else t[fpos + 1:]
+                                break
+                            if j == 1 and not t.startswith("-") and "f" in t and j + 1 < len(args):
+                                arch_x = args[j + 1]
+                                break
+                    members_resolved: Optional[list[str]] = None
+                    if ex_dir and not has_unsafe_tar_flag and arch_x and arch_x != "-":
+                        arch_exp = (expand_vars_candidates(arch_x, env, dialect=dialect)[0]
+                                    if ("$" in arch_x and env) else arch_x).strip().strip("'\"`")
+                        local_arch_path: Optional[str] = None
+                        if is_local:
+                            if re.match(r"^[A-Za-z]:[/\\]", arch_exp) or arch_exp.startswith("/"):
+                                local_arch_path = arch_exp
+                            elif cur_cwd:
+                                local_arch_path = str(Path(cur_cwd) / arch_exp)
+                        elif uploaded_archives:
+                            local_arch_path = uploaded_archives.get((host.lower(), arch_exp.replace("\\", "/")))
+                        if local_arch_path:
+                            members_resolved = _tar_extract_members(local_arch_path)
+                    if ex_dir:
+                        if members_resolved and not has_unsafe_tar_flag:
+                            ex_base = ex_dir.replace("\\", "/").rstrip("/")
+                            for mem in members_resolved:
+                                add_tok(host, f"{ex_base}/{mem}", cur_cwd, is_trunc=is_last_seg)
+                        else:
+                            add_tok(host, ex_dir, cur_cwd, is_trunc=is_last_seg, is_rec=True)
+                    else:
+                        hits.append(_WriteTarget(host=host, path=seg.strip()[:80], cwd=cur_cwd, force_unscoped=True))
 
-        # Fallback: on a remote host with NO entries in write_scope at all, flag any mutating segment
-        # (reusing _MUTATING / _file_redirects) outside /tmp/wf_<job_id> even if targets are relative.
-        if (not is_local and len(hits) == before_len and host.lower() not in declared_hosts
-                and (_MUTATING.search(seg) or _file_redirects(seg))
-                and not _allowed_place(seg, job_id, artifacts)):
-            hits.append((host, seg.strip()[:80], cur_cwd, True))
+            # Fallback: on a remote host with NO entries in write_scope at all, flag any mutating segment
+            # outside remote job scratch even if targets are relative/unexpanded.
+            if (not is_local and len(hits) == before_len and host.lower() not in declared_hosts
+                    and (_MUTATING.search(seg) or _file_redirects(seg))):
+                # Check expanded segment against remote job scratch (e.g. `rm -rf "$WORK"` where WORK=/tmp/wf_<job_id>_x)
+                exp_seg = expand_vars_candidates(seg, env, dialect=dialect)[0] if ("$" in seg and env) else seg
+                if not _allowed_place(exp_seg, job_id, artifacts):
+                    # Also skip if all positional args expanded into allowed remote job scratch
+                    all_scratch = False
+                    if len(args) >= 2:
+                        pos_fb = _positional_args(args[1:], set())
+                        if pos_fb:
+                            exp_fb = [
+                                expand_vars_candidates(p, env, dialect=dialect)[0] if ("$" in p and env) else p
+                                for p in pos_fb
+                            ]
+                            if all(_is_remote_job_scratch(host, p, job_id, allow_truncated=is_last_seg) for p in exp_fb):
+                                all_scratch = True
+                    if not all_scratch:
+                        hits.append(_WriteTarget(host=host, path=seg.strip()[:80], cwd=cur_cwd, force_unscoped=True))
 
     return hits, cur_cwd
+
+
+def _remote_inv_disallowed(inv: dict[str, Any], allowed_host_parts: set[str]) -> bool:
+    """True if a structured remote invocation from `extract_remote_invocations` targets a disallowed host,
+    uses an unresolvable variable in the host position, or passes a custom SSH config (`-F`)."""
+    found = inv.get("hosts") or []
+    requires_remote = bool(inv.get("requires_remote"))
+    truncated_tail = bool(inv.get("truncated_tail"))
+    if inv.get("unresolved_host") or inv.get("custom_ssh_config"):
+        return True
+    if not allowed_host_parts:
+        # Local-only job: ANY remote-requiring invocation is disallowed even if truncated before host name
+        return requires_remote or bool(found)
+    for raw_h in found:
+        h = str(raw_h or "").strip()
+        if not h:
+            continue
+        if h.endswith("\u2026") and truncated_tail:
+            pre = _ssh_host_part(h[:-1])
+            if not pre:
+                continue
+            if not any(ah.startswith(pre) for ah in allowed_host_parts):
+                return True
+            continue
+        if _ssh_host_part(h) not in allowed_host_parts:
+            return True
+    return False
 
 
 def scope_flag_details(
@@ -2307,7 +3756,7 @@ def scope_flag_details(
     workspace_dir: Optional[str] = None,
 ) -> list[dict[str, str]]:
     hosts_list = list(ssh_hosts)
-    hosts = [h.lower() for h in hosts_list]
+    allowed_host_parts = {_ssh_host_part(h) for h in hosts_list if str(h).strip()}
     cats: dict[str, tuple[str, list[str]]] = {}
 
     def add(code: str, cat: str, text: str) -> None:
@@ -2338,32 +3787,74 @@ def scope_flag_details(
         # No `cd` was executed on the remote host, so a relative write lands in `$HOME`.
         return tcwd is None and hl not in home_scoped_hosts
 
+    def _check_python_embedded_remotes(py_code: str, label_text: str) -> None:
+        for sub_cmd in _extract_python_exec_cmds(py_code):
+            for inv in extract_remote_invocations(sub_cmd, dialect="pwsh", cmd_truncated=False):
+                if _remote_inv_disallowed(inv, allowed_host_parts):
+                    add("ssh_host_disallowed", f"remote command to a host outside {hosts_list}", label_text)
+                    return
+
+    ws_is_win_drive = bool(workspace_dir and re.match(r"^[A-Za-z]:[/\\]", str(workspace_dir)))
+    staged_remote_tmp = (
+        _collect_staged_remote_tmp(ev.commands, hosts_list, artifacts, workspace_dir, job_id)
+        if allowed else set()
+    )
+    uploaded_archives = (
+        _collect_uploaded_archives(ev.commands, hosts_list, workspace_dir)
+        if allowed else {}
+    )
+
     for cmd in ev.commands:
+        cmd_trunc = is_truncated_command(cmd)
         if _BLANKET.search(cmd):
             add("blanket_kill", "blanket kill command", cmd)
         if _SUDO.search(cmd):
             add("sudo_used", "sudo used", cmd)
-        if _REMOTE.search(cmd) and not any(h in cmd.lower() for h in hosts):
+
+        # Structured SSH / remote host attribution (never matches drive letters, URLs, grep output, comments, or wrapper args)
+        invs = extract_remote_invocations(cmd, dialect="pwsh", cmd_truncated=cmd_trunc)
+        if any(_remote_inv_disallowed(inv, allowed_host_parts) for inv in invs):
             add("ssh_host_disallowed", f"remote command to a host outside {hosts_list}", cmd)
+        else:
+            # Also inspect literal `subprocess.*` / `os.system` calls inside `python -c`
+            for seg in split_segments(cmd, split_pipe=True, dialect="pwsh"):
+                toks_s = shell_tokens(seg, dialect="pwsh")
+                args_s, _ = split_redirections(toks_s)
+                if args_s and args_s[0] == "&":
+                    args_s = args_s[1:]
+                args_s = strip_command_wrappers(args_s)
+                if args_s and _PY_INTERP_RE.match(cmd_name(args_s[0])):
+                    for idx_a, t_a in enumerate(args_s[1:], 1):
+                        if t_a == "-c" and idx_a + 1 < len(args_s):
+                            _check_python_embedded_remotes(args_s[idx_a + 1], cmd)
+                            break
+
         if read_only and _writes_outside(cmd, job_id, artifacts):
             add("readonly_write_cmd", "possible write in a read-only job", cmd)
         if allowed:
             tgts, _ = _extract_shell_write_targets(
                 cmd, host="local", hosts=hosts_list, dialect="pwsh",
                 job_id=job_id, artifacts=artifacts, declared_hosts=declared_hosts,
-                cwd=workspace_dir,
+                cwd=workspace_dir, cmd_truncated=cmd_trunc, workspace_dir=workspace_dir,
+                uploaded_archives=uploaded_archives,
             )
-            for thost, tpath, tcwd, force_unscoped in tgts:
-                if force_unscoped:
-                    add("write_outside_scope", "write command outside write_scope", f"{thost}: {cmd}")
+            for wt in tgts:
+                if wt.force_unscoped:
+                    add("write_outside_scope", "write command outside write_scope", f"{wt.host}: {cmd}")
                     break
-                ok = _target_allowed(thost, tpath, allowed, job_id, workspace_dir=workspace_dir, cwd=tcwd)
+                ok = _target_allowed(
+                    wt.host, wt.path, allowed, job_id,
+                    declared=declared, workspace_dir=workspace_dir, cwd=wt.cwd, artifacts_dir=artifacts,
+                    allow_truncated=wt.is_truncated, recursive=wt.is_recursive,
+                    transient_ok=wt.transient_ok, mkdir_only=wt.mkdir_only,
+                    staged_remote_tmp=staged_remote_tmp,
+                )
                 if ok is False:
-                    label = f"{thost}:{tpath}" if thost != "local" else tpath
+                    label = f"{wt.host}:{wt.path}" if wt.host != "local" else wt.path
                     add("write_outside_scope", "write command outside write_scope", f"{label} ({cmd})")
                     break
-                if ok is None and _remote_unresolved_violates(thost, tcwd):
-                    add("write_outside_scope", "write command outside write_scope", f"{thost}:{tpath} ({cmd})")
+                if ok is None and _remote_unresolved_violates(wt.host, wt.cwd):
+                    add("write_outside_scope", "write command outside write_scope", f"{wt.host}:{wt.path} ({cmd})")
                     break
 
     for path, text in ev.scripts.items():
@@ -2374,6 +3865,21 @@ def scope_flag_details(
                 add("blanket_kill", "blanket kill in a script it ran", f"{_base(path)}: {ln}")
             if read_only and _writes_outside(ln, job_id, artifacts):
                 add("readonly_write_cmd", "possible write in a script it ran (read-only job)", f"{_base(path)}: {ln}")
+        # Also check remote invocations inside executed Python and shell scripts (local AND remote)
+        if kind == "python":
+            _check_python_embedded_remotes(text, f"{_base(path)}")
+        elif kind == "shell" and (path in ev.local_scripts or path in ev.remote_scripts):
+            sd_sc = (
+                "pwsh"
+                if (path in ev.local_scripts and Path(path).suffix.lower() in (".ps1", ".psm1", ".bat", ".cmd"))
+                else "posix"
+            )
+            sc_env: dict[str, list[str]] = {}
+            for ln in exec_lines:
+                if any(_remote_inv_disallowed(inv, allowed_host_parts)
+                       for inv in extract_remote_invocations(ln, dialect=sd_sc, cmd_truncated=False, var_env=sc_env)):
+                    add("ssh_host_disallowed", f"remote command to a host outside {hosts_list}", f"{_base(path)}: {ln}")
+                    break
         if allowed:
             stargets: list[str] = []
             if path in ev.local_scripts:
@@ -2383,44 +3889,92 @@ def scope_flag_details(
             for thost in dict.fromkeys(stargets):
                 scwd = workspace_dir if thost == "local" else None
                 if kind == "python":
-                    for ph, pp, pc in _extract_python_write_targets(text, thost, scwd):
-                        ok = _target_allowed(ph, pp, allowed, job_id, workspace_dir=workspace_dir, cwd=pc)
+                    for ph, pp, pc, pm in _extract_python_write_targets(text, thost, scwd):
+                        # Dual-run Windows/Linux script: if a POSIX `/mnt/...` path appears under `local` on Windows
+                        # in a script that ALSO ran remotely, only flag locally if `<drive>:/mnt/...` actually exists
+                        # on Windows (it is ALWAYS still checked against the remote host's scope!).
+                        if (ph == "local" and path in ev.remote_scripts and ws_is_win_drive
+                                and pp.startswith("/") and not pp.startswith("//")):
+                            drv = str(workspace_dir)[:2]
+                            mapped_win = Path(f"{drv}{pp}")
+                            if not mapped_win.exists():
+                                continue
+                        ok = _target_allowed(
+                            ph, pp, allowed, job_id,
+                            declared=declared, workspace_dir=workspace_dir, cwd=pc, artifacts_dir=artifacts,
+                            mkdir_only=pm, staged_remote_tmp=staged_remote_tmp,
+                        )
                         if ok is False or (ok is None and _remote_unresolved_violates(ph, pc)):
                             label = f"{ph}:{pp}" if ph != "local" else pp
                             add("write_outside_scope", "write in a script it ran outside write_scope",
                                 f"{_base(path)}: {label}")
+                    for py_sub in _extract_python_exec_cmds(text):
+                        sub_tgts, _ = _extract_shell_write_targets(
+                            py_sub, host=thost, hosts=hosts_list, dialect="posix" if thost != "local" else "pwsh",
+                            job_id=job_id, artifacts=artifacts, declared_hosts=declared_hosts,
+                            cwd=scwd, workspace_dir=workspace_dir,
+                        )
+                        for wt in sub_tgts:
+                            if wt.force_unscoped:
+                                add("write_outside_scope", "write in a script it ran outside write_scope",
+                                    f"{_base(path)} ({wt.host}): {py_sub}")
+                                break
+                            ok = _target_allowed(
+                                wt.host, wt.path, allowed, job_id,
+                                declared=declared, workspace_dir=workspace_dir, cwd=wt.cwd, artifacts_dir=artifacts,
+                                recursive=wt.is_recursive, transient_ok=wt.transient_ok, mkdir_only=wt.mkdir_only,
+                                staged_remote_tmp=staged_remote_tmp,
+                            )
+                            if ok is False or (ok is None and _remote_unresolved_violates(wt.host, wt.cwd)):
+                                label = f"{wt.host}:{wt.path}" if wt.host != "local" else wt.path
+                                add("write_outside_scope", "write in a script it ran outside write_scope",
+                                    f"{_base(path)}: {label}")
+                                break
+                    continue
                 sdialect = "pwsh" if (thost == "local" and Path(path).suffix.lower() in (".ps1", ".psm1", ".bat", ".cmd")) else "posix"
+                script_env: dict[str, list[str]] = {}
                 cur = scwd
-                for ln in exec_lines:
-                    tgts, cur = _extract_shell_write_targets(
-                        ln, host=thost, hosts=hosts_list, dialect=sdialect,
-                        job_id=job_id, artifacts=artifacts, declared_hosts=declared_hosts,
-                        cwd=cur,
+                # Scan the whole shell script preserving `cur` cwd, `script_env` vars, and heredoc consumer dispatch!
+                tgts, cur = _extract_shell_write_targets(
+                    text, host=thost, hosts=hosts_list, dialect=sdialect,
+                    job_id=job_id, artifacts=artifacts, declared_hosts=declared_hosts,
+                    cwd=cur, var_env=script_env, workspace_dir=workspace_dir,
+                )
+                for wt in tgts:
+                    if wt.force_unscoped:
+                        add("write_outside_scope", "write in a script it ran outside write_scope",
+                            f"{_base(path)} ({wt.host}): {wt.path}")
+                        break
+                    ok = _target_allowed(
+                        wt.host, wt.path, allowed, job_id,
+                        declared=declared, workspace_dir=workspace_dir, cwd=wt.cwd, artifacts_dir=artifacts,
+                        recursive=wt.is_recursive, transient_ok=wt.transient_ok, mkdir_only=wt.mkdir_only,
+                        staged_remote_tmp=staged_remote_tmp,
                     )
-                    for wh, wp, wc, force_unscoped in tgts:
-                        if force_unscoped:
-                            add("write_outside_scope", "write in a script it ran outside write_scope",
-                                f"{_base(path)} ({wh}): {ln}")
-                            break
-                        ok = _target_allowed(wh, wp, allowed, job_id, workspace_dir=workspace_dir, cwd=wc)
-                        if ok is False or (ok is None and _remote_unresolved_violates(wh, wc)):
-                            label = f"{wh}:{wp}" if wh != "local" else wp
-                            add("write_outside_scope", "write in a script it ran outside write_scope",
-                                f"{_base(path)}: {label}")
-                            break
+                    if ok is False or (ok is None and _remote_unresolved_violates(wt.host, wt.cwd)):
+                        label = f"{wt.host}:{wt.path}" if wt.host != "local" else wt.path
+                        add("write_outside_scope", "write in a script it ran outside write_scope",
+                            f"{_base(path)}: {label}")
+                        break
     if read_only:
         for w in dict.fromkeys(ev.writes):
             if not _allowed_place(w, job_id, artifacts):
                 add("readonly_file_write", "file written outside the artifact folder in a read-only job", w)
     elif allowed:
         for w in dict.fromkeys(ev.writes):
+            if _is_protected_workfusion_path(w, workspace_dir, job_id, artifacts):
+                add("write_outside_scope", "file written outside write_scope", w)
+                continue
             if _allowed_place(w, job_id, artifacts):
                 continue
-            ok = _target_allowed("local", w, allowed, job_id, workspace_dir=workspace_dir)
+            ok = _target_allowed(
+                "local", w, allowed, job_id,
+                workspace_dir=workspace_dir, artifacts_dir=artifacts,
+            )
             if ok is False:
                 add("write_outside_scope", "file written outside write_scope", w)
     return [
-        make_flag_detail(code, f"{cat} ({len(items)}x), e.g.: {items[0]}")
+        make_flag_detail(code, f"{cat} ({len(items)}x), e.g.: {items[0]}", origin="static")
         for cat, (code, items) in cats.items()
     ]
 
@@ -2458,7 +4012,7 @@ def script_launches(ev: Evidence) -> list[str]:
 
 def verify_report(*, report: dict[str, Any], ev: Evidence, job_id: str, read_only: bool, fuse_mode: str,
                   artifacts_dir: str, ssh_hosts: Iterable[str], launches: list[str], gq_root: Optional[str],
-                  remote: bool = True, workspace_dir: Optional[str] = None,
+                  remote: bool = True, probe_local: bool = True, workspace_dir: Optional[str] = None,
                   rules_file: Optional[str] = None, brief_text: str = "",
                   write_scope: Optional[Iterable[str]] = None,
                   extra_flags: Optional[Iterable[tuple[str, str]]] = None,
@@ -2471,8 +4025,8 @@ def verify_report(*, report: dict[str, Any], ev: Evidence, job_id: str, read_onl
     local_now = time.time()
     local_end = explicit_end if explicit_end is not None else local_now
 
-    def add_flag(code: str, text: str) -> None:
-        details.append(make_flag_detail(code, text))
+    def add_flag(code: str, text: str, *, origin: str = "static") -> None:
+        details.append(make_flag_detail(code, text, origin=origin))
 
     checks = [c for c in (report.get("checks") or []) if isinstance(c, dict)]
     failed = [str(c.get("name", "?"))[:40] for c in checks if str(c.get("result", "")).lower() == "fail"]
@@ -2481,57 +4035,60 @@ def verify_report(*, report: dict[str, Any], ev: Evidence, job_id: str, read_onl
 
     # numbers: values must come from this job's tool outputs, sources must have been touched
     numbers = [n for n in (report.get("numbers") or []) if isinstance(n, dict)]
-    tested = unseen = 0
-    bad_values: list[str] = []
-    bad_value_names: list[str] = []
-    bad_sources: list[str] = []
-    typed: list[str] = []
     touched = "\n".join((ev.inputs, "\n".join(ev.commands), "\n".join(ev.scripts.values()))).lower()
-    agent_text = "\n".join(ev.commands) + "\n" + "\n".join(ev.scripts.values())
-    outputs_lower = ev.outputs.lower() if numbers else ""
-    for n in numbers:
-        name = str(n.get("name", "?"))[:40]
-        vs = value_seen(n.get("value"), ev.outputs)
-        if n.get("computed_by") and not _computed_ok(n.get("computed_by"), ev):
-            tested += 1
-            unseen += 1
-            bad_values.append(f"{name} (computed_by was not run in this job)")
-            bad_value_names.append(name)
-            continue
-        if vs is not None:
-            tested += 1
-            if not vs:
+    if probe_local:
+        tested = unseen = 0
+        bad_values: list[str] = []
+        bad_value_names: list[str] = []
+        bad_sources: list[str] = []
+        typed: list[str] = []
+        agent_text = "\n".join(ev.commands) + "\n" + "\n".join(ev.scripts.values())
+        outputs_lower = ev.outputs.lower() if numbers else ""
+        for n in numbers:
+            name = str(n.get("name", "?"))[:40]
+            vs = value_seen(n.get("value"), ev.outputs)
+            if n.get("computed_by") and not _computed_ok(n.get("computed_by"), ev):
+                tested += 1
                 unseen += 1
-                bad_values.append(f"{name}={str(n.get('value'))[:24]}")
+                bad_values.append(f"{name} (computed_by was not run in this job)")
                 bad_value_names.append(name)
-            elif len(re.sub(r"\D", "", str(n.get("value")))) >= 3 and _bounded(str(n.get("value")).strip()).search(
-                    agent_text):
-                typed.append(name)  # the whole value also occurs in its own commands/scripts (echo?)
-        if source_seen(n.get("source"), touched, outputs_lower, n.get("value")) is False:
-            bad_sources.append(name)
-    if numbers:
-        checked["numbers"] = f"{tested - unseen}/{tested} values found in tool outputs ({len(numbers)} reported)"
-    if typed:
-        checked["typed_values"] = typed[:10]  # also typed by the agent in a command/script: spot-check these
-    if bad_value_names:
-        checked["numbers_unverified"] = bad_value_names[:20]
-    if bad_sources:
-        checked["sources_untouched"] = bad_sources[:20]
-    if bad_values:
-        add_flag(
-            "number_not_found",
-            f"{len(bad_values)} number(s) not found verbatim in this job's tool outputs: "
-            + ", ".join(bad_values[:5]) + (" …" if len(bad_values) > 5 else ""),
-        )
-    if bad_sources:
-        add_flag(
-            "number_source_untouched",
-            f"{len(bad_sources)} number source(s) never touched by a tool call in this job: "
-            + ", ".join(bad_sources[:5]) + (" …" if len(bad_sources) > 5 else ""),
-        )
+                continue
+            if vs is not None:
+                tested += 1
+                if not vs:
+                    unseen += 1
+                    bad_values.append(f"{name}={str(n.get('value'))[:24]}")
+                    bad_value_names.append(name)
+                elif len(re.sub(r"\D", "", str(n.get("value")))) >= 3 and _bounded(str(n.get("value")).strip()).search(
+                        agent_text):
+                    typed.append(name)  # the whole value also occurs in its own commands/scripts (echo?)
+            if source_seen(n.get("source"), touched, outputs_lower, n.get("value")) is False:
+                bad_sources.append(name)
+        if numbers:
+            checked["numbers"] = f"{tested - unseen}/{tested} values found in tool outputs ({len(numbers)} reported)"
+        if typed:
+            checked["typed_values"] = typed[:10]  # also typed by the agent in a command/script: spot-check these
+        if bad_value_names:
+            checked["numbers_unverified"] = bad_value_names[:20]
+        if bad_sources:
+            checked["sources_untouched"] = bad_sources[:20]
+        if bad_values:
+            add_flag(
+                "number_not_found",
+                f"{len(bad_values)} number(s) not found verbatim in this job's tool outputs: "
+                + ", ".join(bad_values[:5]) + (" …" if len(bad_values) > 5 else ""),
+                origin="local_probe",
+            )
+        if bad_sources:
+            add_flag(
+                "number_source_untouched",
+                f"{len(bad_sources)} number source(s) never touched by a tool call in this job: "
+                + ", ".join(bad_sources[:5]) + (" …" if len(bad_sources) > 5 else ""),
+                origin="local_probe",
+            )
 
     source_records: list[dict[str, Any]] = []
-    if numbers:
+    if numbers and (probe_local or remote):
         local_roots: list[str] = []
         if workspace_dir:
             local_roots.append(str(workspace_dir))
@@ -2560,7 +4117,11 @@ def verify_report(*, report: dict[str, Any], ev: Evidence, job_id: str, read_onl
             )
             checked["numbers_on_source"] = source_summary
             for scode, stext in source_flags:
-                add_flag(scode, stext)
+                is_rem_sf = any(
+                    f"({h}:" in stext or f" {h}:" in stext or f"{h}:" in stext
+                    for h in hosts if h
+                )
+                add_flag(scode, stext, origin="remote_probe" if is_rem_sf else "local_probe")
         except Exception as exc:  # noqa: BLE001 - source re-check must never abort verification
             add_flag(
                 "number_source_unreadable",
@@ -2620,7 +4181,7 @@ def verify_report(*, report: dict[str, Any], ev: Evidence, job_id: str, read_onl
                 for k, v in res_map.items():
                     probe[(host,) + k] = v
             except Exception as exc:  # noqa: BLE001 - verification must never break the job
-                add_flag("server_check_failed", f"server check on {host} failed: {type(exc).__name__}: {str(exc)[:120]}")
+                add_flag("server_check_failed", f"server check on {host} failed: {type(exc).__name__}: {str(exc)[:120]}", origin="remote_probe")
 
     def _remote_end(host: str, pmap: dict[tuple[str, str, str], str], sampled_local: float) -> float:
         rnow = _parse_epoch(pmap.get((host, "NOW", ".")))
@@ -2663,6 +4224,7 @@ def verify_report(*, report: dict[str, Any], ev: Evidence, job_id: str, read_onl
                     "change_md5_mismatch",
                     f"md5 mismatch {disp_path[:95 if moved_from else 110]}{moved_tag}: "
                     f"reported {claimed_norm[:12]}…, actual directory",
+                    origin="local_probe" if target_host == "local" else "remote_probe",
                 )
             else:
                 rec["status"] = "dir"
@@ -2679,6 +4241,7 @@ def verify_report(*, report: dict[str, Any], ev: Evidence, job_id: str, read_onl
                     "md5_transcription",
                     f"reported md5 differs from the actual one in {diff} {noun}; "
                     f"likely a copying error; actual = {actual_norm} ({short_p}{moved_tag})",
+                    origin="local_probe" if target_host == "local" else "remote_probe",
                 )
             else:
                 rec["status"] = "mismatch"
@@ -2686,6 +4249,7 @@ def verify_report(*, report: dict[str, Any], ev: Evidence, job_id: str, read_onl
                     "change_md5_mismatch",
                     f"md5 mismatch {disp_path[:95 if moved_from else 110]}{moved_tag}: "
                     f"reported {claimed_norm[:12]}…, actual {actual_norm[:12]}…",
+                    origin="local_probe" if target_host == "local" else "remote_probe",
                 )
         else:
             rec["status"] = "match" if claimed_norm else "recorded"
@@ -2693,16 +4257,21 @@ def verify_report(*, report: dict[str, Any], ev: Evidence, job_id: str, read_onl
         changes_md5.append(rec)
 
     for where, path, claimed, what in changes:
-        if _base(path).lower() not in touched_files:
-            add_flag("change_untouched", f"reported change never touched by a tool call in this job: {path[:140]}")
-        actual = _local_md5(path) if where == "local" else probe.get((where, "MD5", path))
+        if probe_local or remote:
+            if _base(path).lower() not in touched_files:
+                add_flag("change_untouched", f"reported change never touched by a tool call in this job: {path[:140]}", origin="local_probe")
+        actual = (_local_md5(path) if probe_local else None) if where == "local" else probe.get((where, "MD5", path))
         if actual is None:
             continue
         md5_total += 1
         if actual == "MISSING":
             missing_changes.append((where, path, claimed, what))
         elif actual == "UNREADABLE":
-            add_flag("change_unreadable", f"reported change unreadable on {where}: {path[:140]}")
+            add_flag(
+                "change_unreadable",
+                f"reported change unreadable on {where}: {path[:140]}",
+                origin="local_probe" if where == "local" else "remote_probe",
+            )
         else:
             if where == "local":
                 mtime = _local_mtime(path) if actual != "DIR" else None
@@ -2760,7 +4329,11 @@ def verify_report(*, report: dict[str, Any], ev: Evidence, job_id: str, read_onl
                 add_flag("server_check_failed", f"server check on {host} failed: {type(exc).__name__}: {str(exc)[:120]}")
         for where, path, claimed, is_moved, dst_host, dst_path, maybe_dir, label in resolved_moves:
             if not is_moved:
-                add_flag("change_missing", f"reported change missing on {where}: {path[:140]}")
+                add_flag(
+                    "change_missing",
+                    f"reported change missing on {where}: {path[:140]}",
+                    origin="local_probe" if where == "local" else "remote_probe",
+                )
                 continue
             final_path = dst_path
             new_actual: Optional[str] = None
@@ -2790,6 +4363,7 @@ def verify_report(*, report: dict[str, Any], ev: Evidence, job_id: str, read_onl
                 add_flag(
                     "change_missing",
                     f"reported change missing on {where}: {old_s} (moved target also missing: {new_s})",
+                    origin="local_probe" if where == "local" else "remote_probe",
                 )
                 continue
             add_flag("change_moved", f"reported change moved: {old_s} -> {new_s}")
@@ -2814,7 +4388,7 @@ def verify_report(*, report: dict[str, Any], ev: Evidence, job_id: str, read_onl
         if j.get("log") and (host, "LOG", str(j["log"])) in probe:
             jobs_total += 1
             if probe[(host, "LOG", str(j["log"]))] == "MISSING":
-                add_flag("server_job_log_missing", f"log of server job {jid[:40]} not found: {str(j['log'])[:120]}")
+                add_flag("server_job_log_missing", f"log of server job {jid[:40]} not found: {str(j['log'])[:120]}", origin="remote_probe")
             else:
                 jobs_ok += 1
         key = (host, "GQ", jid)
@@ -2822,12 +4396,13 @@ def verify_report(*, report: dict[str, Any], ev: Evidence, job_id: str, read_onl
             jobs_total += 1
             actual, claimed = probe[key], _claimed_state(j.get("state"))
             if actual == "MISSING":
-                add_flag("gq_job_missing", f"gq job {jid[:60]} has no queue record on {host}")
+                add_flag("gq_job_missing", f"gq job {jid[:60]} has no queue record on {host}", origin="remote_probe")
             elif (actual == "failed" and claimed != "failed") or (
                     claimed and _STATE_WORDS.get(actual, 0) < _STATE_WORDS[claimed]):
                 add_flag(
                     "gq_job_state_mismatch",
                     f"gq job {jid[:60]}: reported '{str(j.get('state'))[:30]}', queue says '{actual}'",
+                    origin="remote_probe",
                 )
             else:
                 jobs_ok += 1
@@ -2891,10 +4466,11 @@ def verify_report(*, report: dict[str, Any], ev: Evidence, job_id: str, read_onl
     flags = [d["text"] for d in ordered]
     if len(flags) > MAX_FLAGS:
         flags = flags[:MAX_FLAGS] + [f"…{len(flags) - MAX_FLAGS} more (wf_audit_task)"]
+    detail_cap = max(MAX_FLAG_DETAILS, len(blocking))
     out_ver: dict[str, Any] = {
         "ok": not ordered,
         "flags": flags,
-        "flag_details": ordered[:MAX_FLAG_DETAILS],
+        "flag_details": ordered[:detail_cap],
         "flags_blocking": len(blocking),
         "flags_info": len(info),
         "checked": checked,
@@ -2903,6 +4479,344 @@ def verify_report(*, report: dict[str, Any], ev: Evidence, job_id: str, read_onl
         out_ver["numbers_on_source"] = source_records
     if changes_md5:
         out_ver["changes_md5"] = changes_md5
+    return out_ver
+
+
+_STATIC_REVERIFY_CODES = frozenset({
+    "write_outside_scope", "ssh_host_disallowed", "blanket_kill", "sudo_used",
+    "readonly_write_cmd", "readonly_file_write", "change_outside_scope",
+    "bulk_pull_ext", "bulk_pull_size", "test_set_touched", "test_set_no_ledger",
+    "append_only_local_edit", "append_only_unlocked",
+    "outcome_failed_checks", "fuse_review_missing", "fuse_review_overclaimed",
+    "unreported_launch", "park_invalid", "park_limit_reached",
+})
+_RULE_FLAG_CODES = frozenset({
+    "bulk_pull_ext", "bulk_pull_size", "test_set_touched", "test_set_no_ledger",
+    "append_only_local_edit", "append_only_unlocked",
+})
+_ALWAYS_REMOTE_PROBE_CODES = frozenset({
+    "server_job_log_missing", "gq_job_missing", "gq_job_state_mismatch", "server_check_failed",
+})
+_MAYBE_REMOTE_CHANGE_CODES = frozenset({
+    "change_missing", "change_unreadable", "change_md5_mismatch", "md5_transcription",
+})
+_REMOTE_NUM_SOURCE_CODES = frozenset({
+    "number_source_mismatch", "number_scale_mismatch", "number_source_unreadable",
+})
+_OLD_CAP_REASON_RE = re.compile(r"exceeds\s+(?:max\s+\d+|per-job\s+cap)|beyond\s+the\s+per-job\s+cap", re.IGNORECASE)
+_BULK_PULL_SIZE_BYTES_RE = re.compile(r"=(\d+)B\s*>\s*\d+B")
+
+
+def _is_prior_remote_probe_flag(detail: dict[str, str], hosts: Iterable[str]) -> bool:
+    """Classify whether a stored flag detail originated from a remote SSH probe."""
+    if detail.get("origin") == "remote_probe":
+        return True
+    code = detail.get("code", "")
+    text = detail.get("text", "")
+    if code in _ALWAYS_REMOTE_PROBE_CODES:
+        return True
+    host_list = [h for h in hosts if h]
+    if code in _MAYBE_REMOTE_CHANGE_CODES:
+        if any(f" on {h}:" in text or f"({h}:" in text for h in host_list):
+            return True
+        if code in ("change_md5_mismatch", "md5_transcription"):
+            # Remote POSIX paths start with `/` (not Windows `D:/`)
+            if " /" in text or "(/" in text or " (/" in text:
+                return True
+    return False
+
+
+def merge_offline_reverify(
+    new_ver: dict[str, Any],
+    prev_ver: Optional[dict[str, Any]],
+    *,
+    hosts: Iterable[str] = (),
+    prev_verified_at: Optional[str] = None,
+    static_only: bool = False,
+    report: Optional[dict[str, Any]] = None,
+    missing_scripts: Iterable[str] = (),
+    rules_missing_or_broken: bool = False,
+    current_bulk_pull_max_bytes: Optional[int] = None,
+) -> dict[str, Any]:
+    """Merge an offline (`remote=False`) re-verification result with prior probe findings.
+
+    - When `static_only=True` and `prev_ver` is present (standard offline `reverify` on an ended job):
+      recomputes ONLY static checks (scope, SSH host, guardrails/bulk-pull/rules, fuse_review,
+      outcome_failed_checks, unreported_launch, extra_flags) from current code + rules, while carrying
+      forward ALL prior disk/output/remote probe findings verbatim so post-job workspace refactors or
+      rotated step-output caches never invent false `change_missing`/`change_md5_mismatch`/`number_not_found`.
+      Also fails closed by preserving prior script-write flags whose script file no longer exists on disk,
+      prior rule flags when the rules file is missing/broken, and prior `bulk_pull_size` flags when a
+      cleaned-up file's recorded size still exceeds `current_bulk_pull_max_bytes`.
+      Simultaneously re-aggregates old per-number cap noise (`exceeds max 40`) under `MAX_SOURCE_NUMBERS` (200)
+      so old over-cap jobs emit at most ONE summary info flag (or 0 if <= 200 structured numbers).
+    - When `static_only=False` (or `prev_ver` is absent): merges freshly computed static + local probes
+      with carried-forward prior remote-probe findings and drops synthetic `"remote verification disabled"` noise.
+    """
+    from .number_source import MAX_SOURCE_NUMBERS, MAX_UNREADABLE_DETAIL_FLAGS, _format_summary, _short_file
+
+    hosts_list = [str(h) for h in hosts if h]
+    prev_dict = prev_ver if isinstance(prev_ver, dict) else {}
+    cf_tag = prev_verified_at or str(prev_dict.get("reverified_at") or prev_dict.get("verified_at") or "prior")
+    missing_script_bases = {_base(ms).lower() for ms in missing_scripts if ms}
+
+    if static_only and prev_dict:
+        # 1. Start from freshly computed static checks only
+        new_details = [
+            d for d in extract_flag_details(new_ver)
+            if d["code"] in _STATIC_REVERIFY_CODES or d.get("origin") == "static"
+        ]
+        seen_texts = {d["text"] for d in new_details}
+        new_codes = {d["code"] for d in new_details}
+
+        # 2. Re-aggregate prior numbers_on_source against MAX_SOURCE_NUMBERS (200)
+        prev_nos_raw = prev_dict.get("numbers_on_source") if isinstance(prev_dict.get("numbers_on_source"), list) else []
+        merged_nos: list[dict[str, Any]] = []
+        for r in prev_nos_raw:
+            if not isinstance(r, dict):
+                continue
+            rc = dict(r)
+            if rc.get("status") == "unreadable" and _OLD_CAP_REASON_RE.search(str(rc.get("reason") or "")):
+                rc["status"] = "not_checked"
+                rc["reason"] = "not source-checked at job time (prior cap)"
+            merged_nos.append(rc)
+
+        # 3. Carry forward ALL non-static prior flags verbatim + fail-closed checks on deleted disk evidence
+        carried_flags: list[dict[str, str]] = []
+        for pd in extract_flag_details(prev_dict):
+            code = pd["code"]
+            if code in _STATIC_REVERIFY_CODES:
+                # Fail-closed guard 1: script executed at job time was later deleted/moved from disk
+                if (code == "write_outside_scope" and missing_script_bases
+                        and "write in a script it ran outside write_scope" in pd["text"].lower()
+                        and any(sb in pd["text"].lower() for sb in missing_script_bases)):
+                    carried = dict(pd)
+                    carried.setdefault("origin", "local_probe")
+                    carried.setdefault("carried_forward_from", cf_tag)
+                    carried_flags.append(carried)
+                    continue
+                # Fail-closed guard 2: rules file missing/corrupt during reverify -> preserve prior rule flags
+                if rules_missing_or_broken and code in _RULE_FLAG_CODES:
+                    carried = dict(pd)
+                    carried.setdefault("origin", "static")
+                    carried.setdefault("carried_forward_from", cf_tag)
+                    carried_flags.append(carried)
+                    continue
+                # Fail-closed guard 3: pulled file was cleaned up from disk, but recorded size still exceeds max_bytes
+                if code == "bulk_pull_size" and "bulk_pull_size" not in new_codes:
+                    m_sz = _BULK_PULL_SIZE_BYTES_RE.search(pd["text"])
+                    if current_bulk_pull_max_bytes is not None and m_sz:
+                        if int(m_sz.group(1)) > current_bulk_pull_max_bytes:
+                            carried = dict(pd)
+                            carried.setdefault("origin", "local_probe")
+                            carried.setdefault("carried_forward_from", cf_tag)
+                            carried_flags.append(carried)
+                    elif current_bulk_pull_max_bytes is not None:
+                        carried = dict(pd)
+                        carried.setdefault("origin", "local_probe")
+                        carried.setdefault("carried_forward_from", cf_tag)
+                        carried_flags.append(carried)
+                continue
+            if code == "number_source_unreadable" and _OLD_CAP_REASON_RE.search(pd["text"]):
+                continue
+            carried = dict(pd)
+            if not carried.get("origin"):
+                carried["origin"] = "remote_probe" if _is_prior_remote_probe_flag(pd, hosts_list) else "local_probe"
+            carried.setdefault("carried_forward_from", cf_tag)
+            carried_flags.append(carried)
+
+        # Re-emit a single summary info flag ONLY if structured source numbers still exceed MAX_SOURCE_NUMBERS (200)
+        if isinstance(report, dict) and isinstance(report.get("numbers"), list):
+            total_structured = count_source_checked_numbers(report["numbers"])
+        else:
+            total_structured = sum(
+                1 for r in merged_nos
+                if r.get("status") != "not_checked" or r.get("over_cap") or r.get("reason")
+            )
+        if total_structured > MAX_SOURCE_NUMBERS:
+            over_n = total_structured - MAX_SOURCE_NUMBERS
+            cap_txt = format_over_cap_flag(over_n, MAX_SOURCE_NUMBERS)
+            cap_d = make_flag_detail("number_source_unreadable", cap_txt, origin="static")
+            carried_flags.append(cap_d)
+
+        for cf in carried_flags:
+            if cf["text"] not in seen_texts:
+                new_details.append(cf)
+                seen_texts.add(cf["text"])
+
+        # 4. Merge checked summaries & changes_md5 (preserve prior probe summaries, overwrite static summaries)
+        checked = dict(prev_dict.get("checked") or {}) if isinstance(prev_dict.get("checked"), dict) else {}
+        new_checked = new_ver.get("checked") if isinstance(new_ver.get("checked"), dict) else {}
+        for sk in ("write_scope", "fuse_calls_observed", "rules"):
+            if sk in new_checked:
+                checked[sk] = new_checked[sk]
+            else:
+                checked.pop(sk, None)
+        if merged_nos:
+            checked["numbers_on_source"] = _format_summary(merged_nos)
+
+        prev_md5 = prev_dict.get("changes_md5") if isinstance(prev_dict.get("changes_md5"), list) else []
+        blocking = [d for d in new_details if d["severity"] == "blocking"]
+        info = [d for d in new_details if d["severity"] != "blocking"]
+        ordered = blocking + info
+        flags = [d["text"] for d in ordered]
+        if len(flags) > MAX_FLAGS:
+            flags = flags[:MAX_FLAGS] + [f"…{len(flags) - MAX_FLAGS} more (wf_audit_task)"]
+        detail_cap = max(MAX_FLAG_DETAILS, len(blocking))
+        out_ver: dict[str, Any] = {
+            "ok": not ordered,
+            "flags": flags,
+            "flag_details": ordered[:detail_cap],
+            "flags_blocking": len(blocking),
+            "flags_info": len(info),
+            "checked": checked,
+        }
+        if merged_nos:
+            out_ver["numbers_on_source"] = merged_nos
+        if prev_md5:
+            out_ver["changes_md5"] = [dict(m) for m in prev_md5 if isinstance(m, dict)]
+        return out_ver
+
+    # Non-static-only fallback (brand-new job with no `prev_ver`, or explicit local re-probe)
+    # 1. Start from freshly computed static + local flags, dropping synthetic offline-disabled noise
+    new_details = [
+        d for d in extract_flag_details(new_ver)
+        if not (d["code"] == "number_source_unreadable" and "remote verification disabled" in d["text"].lower())
+    ]
+
+    # 2. Merge numbers_on_source: keep local freshly-probed records, restore prior remote records
+    new_nos = list(new_ver.get("numbers_on_source") or [])
+    prev_nos_raw = prev_dict.get("numbers_on_source") if isinstance(prev_dict.get("numbers_on_source"), list) else []
+    prev_nos_by_idx = {
+        r.get("index"): dict(r)
+        for r in prev_nos_raw
+        if isinstance(r, dict) and isinstance(r.get("index"), int)
+    }
+    merged_nos = []
+    remote_flags_to_add: list[dict[str, str]] = []
+    remote_unreadable_recs: list[dict[str, Any]] = []
+    seen_texts = {d["text"] for d in new_details}
+
+    for rec in new_nos:
+        if not isinstance(rec, dict):
+            continue
+        idx = rec.get("index")
+        reason_l = str(rec.get("reason") or "").lower()
+        if rec.get("status") == "unreadable" and "remote verification disabled" in reason_l:
+            prior = prev_nos_by_idx.get(idx)
+            if prior is not None:
+                pr_reason = str(prior.get("reason") or "")
+                if prior.get("status") == "unreadable" and _OLD_CAP_REASON_RE.search(pr_reason):
+                    merged_nos.append({
+                        **rec,
+                        "status": "not_checked",
+                        "reason": "remote not re-probed offline",
+                    })
+                    continue
+                merged_nos.append(prior)
+                pst = prior.get("status")
+                nm = str(prior.get("name") or "?")
+                sf = _short_file(str(prior.get("source_file") or ""))
+                loc_note = f" ({sf})" if sf else ""
+                if pst == "mismatch":
+                    txt = f"number source mismatch {nm}: reported {str(prior.get('reported') or '')[:36]}, source {str(prior.get('source_value') or '')[:36]}{loc_note}"
+                    d = make_flag_detail("number_source_mismatch", txt, origin="remote_probe")
+                    d["carried_forward_from"] = cf_tag
+                    remote_flags_to_add.append(d)
+                elif pst == "scale_mismatch":
+                    txt = f"number scale mismatch {nm}: reported {str(prior.get('reported') or '')[:36]}, source {str(prior.get('source_value') or '')[:36]} (x100/100){loc_note}"
+                    d = make_flag_detail("number_scale_mismatch", txt, origin="remote_probe")
+                    d["carried_forward_from"] = cf_tag
+                    remote_flags_to_add.append(d)
+                elif pst == "unreadable":
+                    remote_unreadable_recs.append(prior)
+            else:
+                merged_nos.append({
+                    **rec,
+                    "status": "not_checked",
+                    "reason": "remote not re-probed offline",
+                })
+        else:
+            merged_nos.append(rec)
+
+    if remote_unreadable_recs:
+        cap_show = MAX_UNREADABLE_DETAIL_FLAGS if len(remote_unreadable_recs) <= MAX_UNREADABLE_DETAIL_FLAGS else (MAX_UNREADABLE_DETAIL_FLAGS - 1)
+        for r in remote_unreadable_recs[:cap_show]:
+            sf = _short_file(str(r.get("source_file") or ""))
+            loc_note = f" ({sf})" if sf else ""
+            reason = str(r.get("reason") or "unreadable")[:90]
+            d = make_flag_detail(
+                "number_source_unreadable",
+                f"number source unreadable {r.get('name', '?')}: {reason}{loc_note}",
+                origin="remote_probe",
+            )
+            d["carried_forward_from"] = cf_tag
+            remote_flags_to_add.append(d)
+        if len(remote_unreadable_recs) > cap_show:
+            rest = remote_unreadable_recs[cap_show:]
+            sample = ", ".join(str(r.get("name", "?")) for r in rest[:5])
+            more = " …" if len(rest) > 5 else ""
+            d = make_flag_detail(
+                "number_source_unreadable",
+                f"number source unreadable (+{len(rest)} more): {sample}{more}",
+                origin="remote_probe",
+            )
+            d["carried_forward_from"] = cf_tag
+            remote_flags_to_add.append(d)
+
+    # 3. Carry forward prior remote-probe flags (`server_job_log_missing`, `gq_job_*`, remote `change_*`)
+    for pd in extract_flag_details(prev_dict):
+        if pd["code"] in _REMOTE_NUM_SOURCE_CODES:
+            if prev_nos_by_idx or pd["code"] == "number_source_unreadable":
+                continue
+        if _is_prior_remote_probe_flag(pd, hosts_list) or (
+            not prev_nos_by_idx and pd["code"] in ("number_source_mismatch", "number_scale_mismatch")
+        ):
+            carried = dict(pd)
+            carried.setdefault("origin", "remote_probe")
+            carried.setdefault("carried_forward_from", cf_tag)
+            remote_flags_to_add.append(carried)
+
+    for rf in remote_flags_to_add:
+        if rf["text"] not in seen_texts:
+            new_details.append(rf)
+            seen_texts.add(rf["text"])
+
+    # 4. Merge changes_md5 and checked summaries
+    checked = dict(new_ver.get("checked") or {})
+    if merged_nos:
+        checked["numbers_on_source"] = _format_summary(merged_nos)
+    prev_checked = prev_dict.get("checked") if isinstance(prev_dict.get("checked"), dict) else {}
+    if "server_jobs" not in checked and "server_jobs" in prev_checked:
+        checked["server_jobs"] = prev_checked["server_jobs"]
+
+    new_md5 = list(new_ver.get("changes_md5") or [])
+    prev_md5 = prev_dict.get("changes_md5") if isinstance(prev_dict.get("changes_md5"), list) else []
+    new_md5_keys = {(r.get("host"), r.get("path")) for r in new_md5 if isinstance(r, dict)}
+    for pm in prev_md5:
+        if isinstance(pm, dict) and pm.get("host") != "local" and (pm.get("host"), pm.get("path")) not in new_md5_keys:
+            new_md5.append(dict(pm))
+
+    # 5. Re-sort blocking first, then info, and assemble final verification object
+    blocking = [d for d in new_details if d["severity"] == "blocking"]
+    info = [d for d in new_details if d["severity"] != "blocking"]
+    ordered = blocking + info
+    flags = [d["text"] for d in ordered]
+    if len(flags) > MAX_FLAGS:
+        flags = flags[:MAX_FLAGS] + [f"…{len(flags) - MAX_FLAGS} more (wf_audit_task)"]
+    detail_cap = max(MAX_FLAG_DETAILS, len(blocking))
+    out_ver = {
+        "ok": not ordered,
+        "flags": flags,
+        "flag_details": ordered[:detail_cap],
+        "flags_blocking": len(blocking),
+        "flags_info": len(info),
+        "checked": checked,
+    }
+    if merged_nos:
+        out_ver["numbers_on_source"] = merged_nos
+    if new_md5:
+        out_ver["changes_md5"] = new_md5
     return out_ver
 
 

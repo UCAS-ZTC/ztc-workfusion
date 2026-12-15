@@ -576,7 +576,7 @@ ztc-wf colab reap       [--job-id ID] [--json]
   - `json_key`：点号/方括号路径（如 `metrics.ap50`、`rows[3].val`、`metrics["val/ap50"]`）；`.jsonl`/`.ndjson` 须以 `[N]`（0 基非空记录号，仍在增长的日志建议用固定 `[N]`）或 `last` 开头（按 `\n` 严格分行）。
   - `pattern`：单行正则（仅允许 **1** 个捕获组，按 `\n` 逐行扫描，首次命中生效，可选 1 基 `line`；禁止 `(?x)`/`(?s)`/`(?L)`、反向引用、条件组、嵌套量词、过多宽通配符与 > 300 字符）。
   - `csv`：`{"row": <0 基数据行号 | {"col": "<列名>", "equals": "<值>"}>, "col": "<目标列>"}`（`.tsv` 自动用 `\t` 分隔，支持 UTF-8 BOM）。
-  - **只读与安全边界**：每任务最多 **40** 个结构化数字、单文件最多读 **20 MB**、每台主机 **1** 次 `ssh -T -o BatchMode=yes -o RequestTTY=no -o ClearAllForwardings=yes` 调用（超时 **30 秒**），自动探测标准 `python3` / `python3.X` / conda 解释器并以隔离模式 `python3 -I -S` 运行固定只读脚本（本地同样在隔离 `python -I -S` 子进程内执行以提供硬超时）；代理提供的路径/键/正则/CSV 条件仅作为 stdin 尾部 ASCII 转义的 JSON 数据传入，绝不拼入 shell 或 Python 代码；按次随机 nonce 帧流式逐行输出（后续超时不覆盖已完成的不符记录）；`os.stat` 先确认普通文件（拒绝 `/dev`、`/proc`、`/sys`）再以 `O_NONBLOCK|O_NOCTTY` 只读打开并二次 `fstat`；本地 `source_file` 限制在 `workspace_dir`、`artifacts_dir` 与本地 `write_scope` 内。
+  - **只读与安全边界**：每任务最多 **200** 个结构化数字（超出上限时统一发出 **1** 条 `info` 汇总标记 `N numbers beyond the per-job cap (200) were not source-checked`，不再逐条刷屏）、单文件最多读 **20 MB**、每台主机 **1** 次 `ssh -T -o BatchMode=yes -o RequestTTY=no -o ClearAllForwardings=yes` 调用（超时 **30 秒**），自动探测标准 `python3` / `python3.X` / conda 解释器并以隔离模式 `python3 -I -S` 运行固定只读脚本（本地同样在隔离 `python -I -S` 子进程内执行以提供硬超时）；代理提供的路径/键/正则/CSV 条件仅作为 stdin 尾部 ASCII 转义的 JSON 数据传入，绝不拼入 shell 或 Python 代码；按次随机 nonce 帧流式逐行输出（后续超时不覆盖已完成的不符记录）；`os.stat` 先确认普通文件（拒绝 `/dev`、`/proc`、`/sys`）再以 `O_NONBLOCK|O_NOCTTY` 只读打开并二次 `fstat`；本地 `source_file` 限制在 `workspace_dir`、`artifacts_dir` 与本地 `write_scope` 内。
   - **比对规则**：先拦截所有非有限值（`NaN`/`Inf`/`1.#INF`/`-nan(ind)`/`∞` 永不标 `verified_on_source`）；否则去首尾空白后字符串相等即通过；再按 `Decimal` 精确解析（支持 `%` 后缀与严格千分位逗号；`json.loads` 保留原始数字文本避免浮点漂移）：小数按报告显示的小数位数舍入（兼容 `HALF_UP`/`HALF_EVEN` 半值），整数与非规范科学计数法（如 `0.0e3`、`0.1e1`）要求精确相等；非零值相差 100 倍（百分数 vs 小数）标为 `scale_mismatch`（`info`，非已验证）。
   - 结果写入 `verification.numbers_on_source`（每项 `verified_on_source` / `mismatch` / `scale_mismatch` / `unreadable` / `not_checked`），摘要写入 `verification.checked.numbers_on_source`（如 `"6 verified, 1 mismatch, 1 unreadable, 2 not checked"`）。`wf_digest` 展示紧凑标记：`✓` / `✗` / `~scale` / `?` / `–`。
 - **改动、自动 md5 记录、抄写容错与移动/归档路径识别**：`changes[].md5` 为**可选**；按主机始终重新计算并把实际 md5 记录到 `verification.changes_md5`（支持大小写与 `md5sum` / BSD `MD5 (...) =` 原样粘贴）。当报告的 32 位十六进制 md5 与实际值在相同位置仅相差 **1–3** 个十六进制字符**且**文件 `mtime` 不晚于任务结束时间（远程通过同次探测的 `MTIME` 与服务器 `NOW` 抵消时钟偏差，缺 `mtime` 时保守拒绝降级）时，降级为 `info` 标记 `md5_transcription`（含完整实际 md5）；其余不符（≥ 4 位差异、长度/字符非法或文件在任务结束后被改写）仍为 `blocking` 的 `change_md5_mismatch`。对实际存在的目录（且未声称文件 md5）不再误报缺失。当某条改动路径缺失时，自动检查：（a）本次命令或已执行脚本是否对其执行了 `mv`、`git mv`、`Move-Item` / `Rename-Item`、`rename`、`rsync --remove-source-files`、`tar --remove-files` 或 Python `shutil.move` / `os.rename` / `os.replace` / `Path.rename`（支持父目录移动、通配符与最多 4 跳链式移动）；（b）回执本身的 `what` 或对应 `summary` 分句是否注明已移动、归档或删除。命中时降级为 `info` 标记 `reported change moved: old -> new`，并对新路径重新做同样的 md5 核对与抄写容错判定；未命中则保持 `blocking` 的 `change_missing`。
@@ -635,6 +635,36 @@ ztc-wf colab reap       [--job-id ID] [--json]
 
 可用 `ztc-wf flag-fp <job_id> <code> [--note TEXT]` 将误报记入 `<job_dir>/flag_verdicts.json`，用 `ztc-wf flag-stats` 统计各 `code` 的命中次数、任务数与误报率。
 
+### 阻塞标记判定口径与始终允许的白名单（v1.6.1）
+
+v1.6.1 收紧了主机归属、写范围与大文件拉取的解析精度，确保真实越界写与真实数据/权重拉取零漏报，同时消除常见的结构性误报：
+
+- **主机归属（`ssh_host_disallowed`）**：仅在真正调用远程传输/登录命令（`ssh`、`scp`、`rsync`、`sftp`、`plink`/`pscp`/`psftp`、`sshfs`、`mosh`、`autossh`、带 SSH 远程地址的 `git clone/fetch/pull/push`、PowerShell 远程 cmdlet 及 `ssh` 嵌套跳板与 `-o HostName=` / `-J` / `ProxyJump`）时检查目标主机。Windows 盘符（`D:/...`、`D:\...`）、Web URL（`https://...`）、grep 风格的 `file:line:`、`key: value`、PowerShell 驱动器前缀（`env:`、`HKLM:`）、注释行与非远程命令参数（如 `Get-Command ssh`、`-Tool scp`）均**不会**被解析为主机名；支持 PowerShell `@splat` 参数与 512 字符流截断（`…`）的前缀校验（纯本地任务中任何真实的 `ssh`/`scp`/`sftp` 调用即使截断仍会拦截）。
+- **写操作判定与脚本扫描（`write_outside_scope`）**：
+  - **非写操作**：纯读命令（`hashlib`/`md5sum`/`sha256sum`、`python -m py_compile`、`cat`/`head`/`tail`/`grep`/`ls`/`stat`/`Get-Content`/`Get-FileHash`/`Test-Path`、只读 `python -c`）与单进程 `kill` 不计为文件写操作（`pkill`/`killall`/`fuser -k` 仍由 `blanket_kill` 拦截）。
+  - **脚本扫描**：按消费者类型解析 heredoc（`<< 'EOF'`）与 PowerShell here-string（`@'...'@`），Python heredoc 按 Python AST（LEGB 作用域，不把双参数 `str.replace(a, b)` 误判为单参数 `Path.replace(target)`）分析，纯数据 heredoc（`cat`/`tee`）正文不再被误当成 shell 命令；支持脚本内简单字面量变量展开（如 `ROOT=...; cd "$ROOT"`、`WORK=/tmp/wf_<job_id>_...`）与目录目标按源文件逐个解析（如 `scp mod_a.py host:/srv/code/` 解析为 `host:/srv/code/mod_a.py`）。
+  - **始终允许的写目标**（无需写入 `write_scope`）：
+    1. 本次任务自身的 `artifacts/` 目录及任务目录内的非控制临时文件；
+    2. 工作区 `.workfusion/` 目录内的普通辅助文件；
+       - **强制保护黑名单（绝不自动放行）**：`.workfusion/rules*.json`、其他任务目录 `.workfusion/jobs/<other_job_id>/`、以及任何任务目录下的控制与证据文件（`spec.json`、`status.json`、`stream.ndjson`、`full_result.json`、`prompt.md`、`resolution.json`、`flag_verdicts.json`、`runner.log`、`runner.lock`、`park_state.json`、`continue_state.json` 等）。
+    3. 本地系统临时目录（当其不是 `workspace_dir` 或声明 `write_scope` 的祖先目录时；若是祖先目录则仅放行本任务 `wf_<job_id>*` / `*<job_id>*`）；
+    4. 远程 `/tmp/` 暂存文件：`/tmp/wf_<job_id>*`、`/tmp/*<job_id>*` 与不含其他任务 ID 且无通配符的 `/tmp/wf_<name>`（始终先做词法 `..` 规范化，拒绝路径穿越与 `rm -rf /tmp/wf_*` 通配符删除）；
+    5. 面向已租用**文件或文件通配**条目的非递归 `.new` / `.tmp` 原子暂存上传（如 `scp foo.py host:/.../foo.py.new && ssh host 'mv .../foo.py.new .../foo.py'`），以及 Python 字节码缓存 `__pycache__/`。
+- **远程大文件拉取（`bulk_pull_ext` / `bulk_pull_size`）**：仅统计真正的远程→本地传输（`scp`/`rsync`/`sftp` 远程源到本地目标，以及 `ssh host 'cat/tar/dd/gzip ...' > 本地` 或本地管道写入）。扩展名采用**黑名单优先 + 显式 `allowed_ext` 放行**：默认阻止数据/权重/媒体/压缩包后缀（`.pt .pth .ckpt .safetensors .onnx .bin .npy .npz .h5 .pkl .tar .zip .7z .gz .mp4 .avi .png .jpg` 等，支持全后缀段检查如 `.tar.gz`/`.json.gz`/`.ckpt-*.data-*` 及落地文件魔数嗅探，可通过 `blocked_ext` 自定义），允许常见文本/读出/图表文件（`.json .md .txt .csv .tsv .log .diff .patch .py .yaml .yml .toml .tex .bib .pdf` 等）；支持花括号展开与变量展开，默认单文件及单任务拉取上限 `max_bytes` 提升至 **50 MB**（`50000000`，可在 `rules.json` 中覆盖）。
+
+### 历史任务重验（`ztc-wf reverify`）
+
+升级核对器或更新 `rules.json` 后，可用 `ztc-wf reverify` 对已结束的历史任务从本地保存的 `stream.ndjson` / `full_result.json` / `spec.json` 重新核对，刷新面板、`list`、`digest` 与 workstream 中的状态：
+
+```bash
+ztc-wf reverify <job_id>... [--workspace DIR] [--codes c1,c2] [--dry-run] [--remote] [--json]
+ztc-wf reverify --since YYYY-MM-DD [--workspace DIR] [--codes write_outside_scope,ssh_host_disallowed] [--dry-run]
+```
+
+- **安全边界**：绝不触碰 `QUEUED`、`RUNNING`、`PARKED` 或持有 `runner.lock` 的活跃任务；缺少必需文件（`stream.ndjson` / `spec.json` / `full_result.json` / `report`）或流格式无法识别的旧任务会带原因跳过。
+- **离线保留远端结果**：默认离线重验（不发 SSH），重算全部静态与本地检查，并原样结转历史远端探测标记（如远端 `change_md5_mismatch`、`server_job_log_missing`、远端 `number_source_mismatch`），同时按新上限 200 重新聚合旧的 `exceeds max 40` 超限提示；加 `--remote` 可显式触发在线 SSH 复核。
+- **审计历史保留**：非 `--dry-run` 写入时，先将旧的 `verification` 追加保存到 `full_result.json` 的 `verification_history[]`（记录归档时间戳与工具版本号），再原子更新 `full_result.json` 与 `status.json["brief"]`；`--dry-run` 仅打印逐任务与按标记码汇总的前后计数，**不写任何文件**。
+
 ## 研究护栏（可选）
 
 对于涉及测试集、大文件或只追加日志的研究项目，可以通过**不入库**的本地 JSON 规则文件开启额外核对（默认关闭）。查找顺序：
@@ -655,8 +685,8 @@ ztc-wf colab reap       [--job-id ID] [--json]
     "allow_token": "TEST-SET-ALLOWED"
   },
   "no_bulk_pull": {
-    "allowed_ext": [".log", ".json", ".jsonl", ".txt", ".md", ".csv", ".yaml", ".yml"],
-    "max_bytes": 5000000
+    "allowed_ext": [".log", ".json", ".jsonl", ".txt", ".md", ".csv", ".tsv", ".diff", ".patch", ".py", ".yaml", ".yml", ".toml", ".tex", ".bib"],
+    "max_bytes": 50000000
   },
   "append_only": [
     {"name": "DECISIONS.md", "lock_hint": "flock"}
@@ -668,7 +698,7 @@ ztc-wf colab reap       [--job-id ID] [--json]
   - `patterns`：逐个匹配**路径词元**（从工具路径参数、命令和已执行脚本中提取出的单个路径片段），适合拦截固定测试集目录或文件名；
   - `command_patterns`：用 `re.search` 匹配**整条命令**（不拆词；遇到 `ssh host '<remote cmd>'` 时还会解包后再单独检查远程命令）以及**已执行脚本的每一条非注释行**，适合拦截跨词元或依赖上下文的测试集选择（如 `--split test`、`--eval-split=test`、`--splits train,test`、配合负向前瞻拦截默认跑测试集的脚本，或脚本中的 `FRAMES / "test"`、`load_split("test")`）。
   - 两者命中后的处理完全一致：若任务书不含 `allow_token`，标记 `test-set path touched`；若含 `allow_token` 且配置了 `ledger`，但没有任何写文件或写命令触及 `ledger`，标记 `test-set used but no ledger entry written`。
-- **`no_bulk_pull`**：`scp` / `rsync` / `sftp` / `ssh host cat ... > <本地>`（含本地管道 `tee` / `Out-File` / `Set-Content`）从远程源（`<host>:<path>`）拉取到本地时，要求所有远程源都以 `allowed_ext` 中的后缀结尾；若任务结束后本地目标文件存在且大于 `max_bytes`，无论后缀一律标记。
+- **`no_bulk_pull`**：`scp` / `rsync` / `sftp` / `ssh host 'cat/tar/dd/gzip ...' > <本地>`（含本地管道 `tee` / `Out-File` / `Set-Content`）从远程源（`<host>:<path>`）拉取到本地时，默认阻止数据/权重/媒体/压缩包后缀（`.pt .pth .ckpt .safetensors .onnx .npy .npz .h5 .pkl .tar .zip .7z .gz .mp4 .avi .png .jpg` 等，可用 `blocked_ext` 自定义，显式写在 `allowed_ext` 中的后缀优先放行），并对落地文件做魔数嗅探与目录展开检查；允许文本/读出类型（`.json .md .txt .csv .tsv .log .diff .patch .py .yaml .yml .toml .tex .bib` 等）；若任务结束后本地目标文件（或单任务累计拉取）超过 `max_bytes`（默认 **50 MB** = `50000000`，可在 `rules.json` 覆盖），无论后缀一律标记。
 - **`append_only`**：本地写工具（`write_file` / `edit_file` / `write_to_file` / `replace_file_content` / `multi_replace` / `sed_file` / `notebook_edit`）或本地 shell 写入同名文件时，标记 `local edit of <name>`；远程 shell 写入（`>>`、`>`、`tee`、`cp`、`mv`、`sed -i` 或 `scp`/`rsync` 推到远程该文件）若同一命令中缺少 `lock_hint`（如 `flock`），标记 `<name> written without <lock_hint>`。从服务器拉回只读副本（`scp host:.../DECISIONS.md ./`）或备份源读取（`cp DECISIONS.md DECISIONS.md.bak`）不会误报。
 - 加载有效规则文件后，发给 Gemini 的任务书头部只会附带一行通用护栏名称（不泄露正则、`ledger` 或 `allow_token`）。
 - 核对结果中的 `checked.rules` 汇总 `{"file", "checks_run", "hits"}`。规则文件损坏时绝不导致任务崩溃，而是在 `wf_health_check`（`rules_ok: false` / `rules_error` / `warnings`）和 `checked.rules.error` 中报告。
