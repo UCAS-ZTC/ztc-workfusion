@@ -95,6 +95,9 @@ MAX_GPU_POLL_SEC: int = 86400
 # Continue-in-place and automatic quota-wait settings (v1.3.0+).
 DEFAULT_MAX_CONTINUES: int = 5
 MAX_CONTINUES_CAP: int = 50
+DEFAULT_AGY_404_RETRIES: int = 1
+MAX_AGY_404_RETRIES: int = 2
+DEFAULT_AGY_404_RETRY_DELAY_S: float = 60.0
 DEFAULT_QUOTA_POLL_SEC: int = 300
 MIN_QUOTA_POLL_SEC: int = 10
 MAX_QUOTA_POLL_SEC: int = 3600
@@ -706,6 +709,7 @@ class WorkfusionConfig:
     drive_cache_gb: float = DEFAULT_DRIVE_CACHE_GB
     # Continue-in-place & automatic quota-wait settings (v1.3.0+).
     max_continues: int = DEFAULT_MAX_CONTINUES
+    agy_404_retries: int = DEFAULT_AGY_404_RETRIES
     quota_poll_seconds: float = float(DEFAULT_QUOTA_POLL_SEC)
     quota_max_hours: float = DEFAULT_QUOTA_MAX_HOURS
     quota_resume_gap_seconds: float = DEFAULT_QUOTA_RESUME_GAP_SEC
@@ -790,6 +794,12 @@ class WorkfusionConfig:
         if mc < 0:
             raise ValueError(f"max_continues must be a non-negative integer, got {self.max_continues!r}.")
         object.__setattr__(self, "max_continues", min(mc, MAX_CONTINUES_CAP))
+        if isinstance(self.agy_404_retries, bool):
+            raise ValueError(f"agy_404_retries must be a non-negative integer, got {self.agy_404_retries!r}.")
+        r404 = int(self.agy_404_retries)
+        if r404 < 0:
+            raise ValueError(f"agy_404_retries must be a non-negative integer, got {self.agy_404_retries!r}.")
+        object.__setattr__(self, "agy_404_retries", min(r404, MAX_AGY_404_RETRIES))
         qp = float(self.quota_poll_seconds)
         if isinstance(self.quota_poll_seconds, bool) or not math.isfinite(qp) or qp <= 0.0:
             raise ValueError(
@@ -1105,6 +1115,9 @@ class WorkfusionConfig:
             allow_loopback_colab_url=_env_bool("ZTC_WF_COLAB_ALLOW_LOOPBACK", False),
             drive_cache_gb=_env_float("ZTC_WF_DRIVE_CACHE_GB", DEFAULT_DRIVE_CACHE_GB, 0.0, MAX_DRIVE_CACHE_GB),
             max_continues=_env_int("ZTC_WF_MAX_CONTINUES", DEFAULT_MAX_CONTINUES, 0, MAX_CONTINUES_CAP),
+            agy_404_retries=_env_int(
+                "ZTC_WF_AGY_404_RETRIES", DEFAULT_AGY_404_RETRIES, 0, MAX_AGY_404_RETRIES,
+            ),
             quota_poll_seconds=float(_env_int(
                 "ZTC_WF_QUOTA_POLL_SEC", DEFAULT_QUOTA_POLL_SEC, MIN_QUOTA_POLL_SEC, MAX_QUOTA_POLL_SEC,
             )),

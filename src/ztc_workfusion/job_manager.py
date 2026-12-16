@@ -65,7 +65,7 @@ from .server_registry import (OUTDATED_SERVER_HINT, is_version_older,
                               list_servers as list_server_heartbeats)
 from .session_store import SessionStore
 from .verify import (FLAG_SEVERITIES, KNOWN_FLAG_CODES, extract_flag_details, load_evidence,
-                     merge_offline_reverify, number_evidence, verify_report)
+                     merge_offline_reverify, merge_remote_reverify, number_evidence, verify_report)
 from .workstreams import (DEFAULT_WORKSTREAMS_MAX_BYTES, DEFAULT_WORKSTREAMS_SINCE_DAYS,
                           filter_workstreams_by_age, format_workstreams_overview,
                           load_all_workstreams, read_workstream_detail, rebuild_all_workstreams,
@@ -527,6 +527,8 @@ class JobManager:
             if updated is None:
                 return False
             updated["parked"] = None
+            updated["slot"] = None
+            updated["waiting"] = None
             spec = read_json(files.spec, default=None)
             new_status = str(updated.get("status") or JobStatus.FAILED.value)
             self._update_session_on_external_terminal(
@@ -580,6 +582,9 @@ class JobManager:
             "total": total,
             "waiting_for": summarize_wait_for(copy.get("wait_for"), states, max_items=4, max_chars=180),
         }
+        for qk in ("kind", "reason", "quota_group"):
+            if copy.get(qk):
+                compact[qk] = copy[qk]
         if copy.get("wake_reason"):
             compact["wake_reason"] = copy["wake_reason"]
         if copy.get("host_errors"):
@@ -797,6 +802,8 @@ class JobManager:
             "verify_remote": c.verify_remote,
             "rules_file": str(c.rules_file) if c.rules_file else None,
             "fuse_mcp_name": c.fuse_mcp_name,
+            "max_continues": c.max_continues,
+            "agy_404_retries": c.agy_404_retries,
             "quota_poll_seconds": c.quota_poll_seconds,
             "quota_max_hours": c.quota_max_hours,
             "quota_resume_gap_seconds": c.quota_resume_gap_seconds,
@@ -1097,6 +1104,8 @@ class JobManager:
                     "created_at": now, "resumes": 0, "claude_session": claude_session,
                     "stall_minutes": job_stall_minutes,
                     "park_policy": policy,
+                    "slot": None,
+                    "waiting": None,
                     "job_dir": str(jfiles.dir),
                 }
                 if colab_enabled:
@@ -1337,7 +1346,7 @@ class JobManager:
                     full["tool_version"] = tv
             for pk in ("park_count", "park_resumes", "parked_seconds_total", "park_rejection",
                        "park_resume_model", "park_resume_models", "quota_resumes", "quota_seconds_total",
-                       "colab", "colab_budget_cu", "colab_cu_spent"):
+                       "auto_retries", "colab", "colab_budget_cu", "colab_cu_spent"):
                 if pk not in full and st.get(pk) is not None:
                     full[pk] = st[pk]
             if st.get("colab") is True or full.get("colab") is True:
@@ -1348,8 +1357,9 @@ class JobManager:
             if cs is not None:
                 full["claude_session"] = cs
             res_info = read_resolution(files, current_attempt=cur_att)
-            # Lazy auto-resolution repair if runner died between write_status and write_resolution.
-            if res_info is None and cur_att > 1 and is_clean_success(files, st, full):
+            # Lazy auto-resolution repair if runner died between write_status and write_resolution
+            # (only for jobs reopened via manual continue, never in-runner 404 auto-retries).
+            if res_info is None and cur_att > 1 and st.get("reopened_at") is not None and is_clean_success(files, st, full):
                 atts = st.get("attempts") if isinstance(st.get("attempts"), list) else []
                 prior_nums = [
                     int(a["attempt"]) for a in atts[:-1]
@@ -1382,6 +1392,7 @@ class JobManager:
             "status": disp_status,
             "attempt": cur_att,
             "continues": int(st["continues"]) if st.get("continues") else None,
+            "auto_retries": int(st["auto_retries"]) if st.get("auto_retries") else None,
             "title": st.get("title"),
             "model": prog_model,
             "submitted_model": prog_sub if prog_sub and prog_sub != prog_model else None,
@@ -1408,6 +1419,8 @@ class JobManager:
             "quota_seconds_total": st.get("quota_seconds_total") if st.get("quota_seconds_total") else None,
             "last_stall": st.get("last_stall"),
             "waiting_for": st.get("waiting_for"),
+            "slot": st.get("slot"),
+            "waiting": st.get("waiting"),
             "tool_calls": st.get("tool_calls", 0),
             "tool_errors": st.get("tool_errors", 0),
             "active_tool": None if eff_parked else st.get("active_tool"),
@@ -1515,7 +1528,7 @@ class JobManager:
                 if st and not is_terminal_value(st.get("status")):
                     st.update(
                         status=JobStatus.CANCELLED.value, finished_at=round(time.time(), 2),
-                        active_tool=None, parked=None,
+                        active_tool=None, parked=None, slot=None, waiting=None,
                         error=f"Cancelled: {reason} (forced; runner did not respond).",
                     )
                     self._update_session_on_external_terminal(files, job_id, JobStatus.CANCELLED.value)
@@ -2525,6 +2538,8 @@ class JobManager:
                             "next_alert_id": next_aid,
                             "stall_minutes": sup_snap["stall_minutes"],
                             "park_policy": st.get("park_policy") or spec.get("park_policy") or "auto",
+                            "slot": None,
+                            "waiting": None,
                             "job_dir": str(files.dir),
                             "waiting_for": f"queued to continue (attempt {new_attempt})",
                         }
@@ -2540,7 +2555,7 @@ class JobManager:
                             "write_scope", "brief_template", "server_version", "colab",
                             "colab_budget_cu", "colab_cu_spent", "supervisor_log", "last_stall",
                             "park_count", "park_resumes", "parked_seconds_total", "park_resume_models",
-                            "quota_resumes", "quota_seconds_total",
+                            "quota_resumes", "quota_seconds_total", "auto_retries",
                             "engine", "conversations", "engine_switches", "handovers", "token_usage",
                         ):
                             val = st.get(carry_k)
@@ -3286,7 +3301,7 @@ class JobManager:
             ssh_hosts_list = list(spec.get("ssh_hosts") or [])
             gq_root = rt["gq_root"] if "gq_root" in rt else self.config.gq_root
 
-            use_static_only = (not remote) and (prev_ver is not None)
+            use_static_only = prev_ver is not None
             raw_new_ver = verify_report(
                 report=report,
                 ev=ev,
@@ -3298,7 +3313,7 @@ class JobManager:
                 ssh_hosts=ssh_hosts_list,
                 launches=[x for x in (full_raw.get("launch_commands") or []) if not str(x).startswith("[script ")],
                 gq_root=gq_root,
-                remote=remote,
+                remote=(remote and prev_ver is None),
                 probe_local=not use_static_only,
                 workspace_dir=eff_ws,
                 rules_file=eff_rules_file,
@@ -3322,10 +3337,22 @@ class JobManager:
                 if (rules_loaded.rules and rules_loaded.rules.no_bulk_pull)
                 else None
             )
-            new_ver = (
-                raw_new_ver
-                if remote
-                else merge_offline_reverify(
+            if remote and prev_ver is not None:
+                new_ver = merge_remote_reverify(
+                    raw_new_ver,
+                    prev_ver,
+                    report=report,
+                    hosts=ssh_hosts_list,
+                    gq_root=gq_root,
+                    prev_verified_at=prev_ver_ts,
+                    missing_scripts=ev.missing_scripts,
+                    rules_missing_or_broken=rules_missing_or_broken,
+                    current_bulk_pull_max_bytes=cur_bp_max,
+                )
+            elif remote:
+                new_ver = raw_new_ver
+            else:
+                new_ver = merge_offline_reverify(
                     raw_new_ver, prev_ver,
                     hosts=ssh_hosts_list, prev_verified_at=prev_ver_ts,
                     static_only=use_static_only, report=report,
@@ -3333,7 +3360,6 @@ class JobManager:
                     rules_missing_or_broken=rules_missing_or_broken,
                     current_bulk_pull_max_bytes=cur_bp_max,
                 )
-            )
             new_ver["reverified_at"] = now_iso
             new_ver["tool_version"] = ztc_workfusion.__version__
             new_ver["reverify_mode"] = "remote" if remote else "offline"
@@ -3342,7 +3368,13 @@ class JobManager:
 
             after_details = extract_flag_details(new_ver)
             new_brief = result_brief(report, new_ver)
-            is_changed = (_ver_signature(prev_ver) != _ver_signature(new_ver)) or (st.get("brief") != new_brief)
+            reverify_meta_keys = ("reverified_at", "flags_blocking_before", "cleared_codes")
+            raw_st_brief = st.get("brief")
+            st_brief_base = (
+                {k: v for k, v in raw_st_brief.items() if k not in reverify_meta_keys}
+                if isinstance(raw_st_brief, dict) else raw_st_brief
+            )
+            is_changed = (_ver_signature(prev_ver) != _ver_signature(new_ver)) or (st_brief_base != new_brief)
 
             after_codes = [d["code"] for d in after_details]
             prev_texts = {(d["code"], d["text"]) for d in prev_details}
@@ -3404,7 +3436,19 @@ class JobManager:
                     full_locked["verification"] = new_ver
                     # Write full_result.json first, then status.json (atomic commit order)
                     atomic_write_json(files.full_result, full_locked)
-                    st_locked["brief"] = new_brief
+                    prev_locked_brief = st_locked.get("brief") if isinstance(st_locked.get("brief"), dict) else {}
+                    raw_prev_bb = prev_locked_brief.get("flags_blocking")
+                    if isinstance(raw_prev_bb, int) and not isinstance(raw_prev_bb, bool) and raw_prev_bb >= 0:
+                        flags_blocking_before = raw_prev_bb
+                    else:
+                        flags_blocking_before = sum(1 for d in prev_details if d["severity"] == "blocking")
+                    after_code_set = set(after_codes)
+                    cleared_codes_list = [c for c in dict.fromkeys(prev_codes) if c not in after_code_set]
+                    written_brief = dict(new_brief)
+                    written_brief["reverified_at"] = now_iso
+                    written_brief["flags_blocking_before"] = flags_blocking_before
+                    written_brief["cleared_codes"] = cleared_codes_list
+                    st_locked["brief"] = written_brief
                     write_status(files, st_locked)
                     wrote = True
                     written_count += 1

@@ -85,10 +85,10 @@ _KNOWN_REASON_MAP = {
 # Forward lifecycle order: prevents false `missing` on forward moves (pending -> running -> done/failed)
 # and prioritizes active directories over stale copies in archive/ if a job id is resubmitted.
 GQ_SCAN_DIRS: tuple[str, ...] = (
-    "pending", "held", "hold", "blocked", "running",
+    "pending", "ready", "held", "hold", "blocked", "running",
     "done", "failed", "cancelled", "canceled", "archive",
 )
-GQ_NON_TERMINAL_DIRS = frozenset({"pending", "held", "hold", "blocked", "running"})
+GQ_NON_TERMINAL_DIRS = frozenset({"pending", "ready", "held", "hold", "blocked", "running"})
 GQ_TERMINAL_DIRS = frozenset({"done", "failed", "cancelled", "canceled", "archive"})
 
 TickCallback = Callable[[], bool]
@@ -766,7 +766,7 @@ def classify_gq_state(
         return "archived", True
     if d in ("held", "hold"):
         return "held", False
-    if d in ("pending", "blocked", "running"):
+    if d in ("pending", "ready", "blocked", "running"):
         return d, False
     return "missing", False
 

@@ -519,6 +519,33 @@ def build_stall_resume_prompt(
     )
 
 
+def default_agy_prompt(prompt_file: Path) -> str:
+    """Default short pointer prompt sent to `agy -p` for the initial turn."""
+    return (
+        f"Read the complete task brief in the local UTF-8 file `{prompt_file.as_posix()}` and carry it out. "
+        "Follow its hard rules and the project rules in GEMINI.md. Your final answer must match the "
+        "enforced JSON schema."
+    )
+
+
+AGY_404_RETRY_NOTE: str = (
+    "Note: the previous attempt failed with an Antigravity 404 transport error "
+    "(NOT_FOUND (code 404): Requested entity was not found.); retry the previous instruction."
+)
+
+_AGY_404_NOT_FOUND_RE = re.compile(
+    r"(?:NOT_FOUND\s*\(\s*code\s+404\s*\)|404\s+NOT_FOUND|\bcode\s+404\b)\s*:\s*Requested\s+entity\s+was\s+not\s+found\.?",
+    re.IGNORECASE,
+)
+
+
+def is_agy_404_not_found(text: Optional[str]) -> bool:
+    """True iff `text` matches agy's transient `NOT_FOUND (code 404): Requested entity was not found.` error."""
+    if not isinstance(text, str) or not text:
+        return False
+    return bool(_AGY_404_NOT_FOUND_RE.search(text))
+
+
 def build_agy_command(
     *,
     agy_argv: list[str],
@@ -533,11 +560,7 @@ def build_agy_command(
     resume_conversation_id: Optional[str],
     prompt_text: Optional[str] = None,
 ) -> list[str]:
-    short_prompt = prompt_text or (
-        f"Read the complete task brief in the local UTF-8 file `{prompt_file.as_posix()}` and carry it out. "
-        "Follow its hard rules and the project rules in GEMINI.md. Your final answer must match the "
-        "enforced JSON schema."
-    )
+    short_prompt = prompt_text or default_agy_prompt(prompt_file)
     cmd = list(agy_argv) + [
         "-p", short_prompt,
         "--model", model,
@@ -698,6 +721,21 @@ class StreamTracker:
         self.init_model = None
         self.turn_init_seen = False
         self.config_problem = None
+
+    def reset_for_new_attempt(self) -> None:
+        """Reset per-attempt counters/traces before an in-place auto-retry attempt while keeping
+        `conversation_id` and accumulated `launches`."""
+        self.tool_calls = 0
+        self.tool_errors = 0
+        self.consecutive_failures = 0
+        self.tokens = 0
+        self.last_text = ""
+        self.trace.clear()
+        self.history.clear()
+        self.step_errors.clear()
+        self.fuse_calls = 0
+        self.fuse_failed = 0
+        self.begin_attempt()
 
     def to_snapshot(self) -> dict[str, Any]:
         """Serialize accumulated cross-turn counters/traces for PARKED crash recovery (email-redacted)."""

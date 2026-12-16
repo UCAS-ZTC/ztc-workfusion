@@ -606,7 +606,7 @@ ztc-wf colab reap       [--job-id ID] [--json]
 | `change_outside_scope` | `blocking` | `report.changes` 中的路径超出声明的 `write_scope` |
 | `write_outside_scope` | `blocking` | 写工具、写命令或已执行脚本写入了 `write_scope` 之外的路径 |
 | `readonly_file_write` | `blocking` | 只读任务中通过写工具修改了 `artifacts/` 之外的文件 |
-| `server_job_log_missing` | `blocking` | 报告的服务器作业日志文件不存在 |
+| `server_job_log_missing` | `blocking` | 报告的服务器作业日志文件不存在，且 `gq` 队列状态为终态（`done`/`failed`/`cancelled`/`archived`）、未知或非 `gq` 作业 |
 | `gq_job_missing` | `blocking` | 报告的 `gq` 作业在队列目录中无记录 |
 | `gq_job_state_mismatch` | `blocking` | 报告的 `gq` 作业状态与队列实际状态矛盾 |
 | `fuse_review_missing` | `blocking` | `fuse_review="required"` 但未观测到成功的 `ztc-fuse` 调用 |
@@ -632,6 +632,7 @@ ztc-wf colab reap       [--job-id ID] [--json]
 | `number_source_untouched` | `info` | 低置信度启发式：数字出处文件 basename 未出现在已触及路径或邻近输出中 |
 | `unreported_launch` | `info` | 启发式：检测到启动长作业命令但 `server_jobs` 为空 |
 | `readonly_write_cmd` | `info` | 启发式：只读任务命令/脚本中出现疑似写操作关键词或重定向 |
+| `server_job_log_pending` | `info` | 报告的 `gq` 作业日志文件尚未写出，但队列状态仍为未结束（`pending`/`ready`/`blocked`/`held`/`running`） |
 
 可用 `ztc-wf flag-fp <job_id> <code> [--note TEXT]` 将误报记入 `<job_dir>/flag_verdicts.json`，用 `ztc-wf flag-stats` 统计各 `code` 的命中次数、任务数与误报率。
 
@@ -662,8 +663,8 @@ ztc-wf reverify --since YYYY-MM-DD [--workspace DIR] [--codes write_outside_scop
 ```
 
 - **安全边界**：绝不触碰 `QUEUED`、`RUNNING`、`PARKED` 或持有 `runner.lock` 的活跃任务；缺少必需文件（`stream.ndjson` / `spec.json` / `full_result.json` / `report`）或流格式无法识别的旧任务会带原因跳过。
-- **离线保留远端结果**：默认离线重验（不发 SSH），重算全部静态与本地检查，并原样结转历史远端探测标记（如远端 `change_md5_mismatch`、`server_job_log_missing`、远端 `number_source_mismatch`），同时按新上限 200 重新聚合旧的 `exceeds max 40` 超限提示；加 `--remote` 可显式触发在线 SSH 复核。
-- **审计历史保留**：非 `--dry-run` 写入时，先将旧的 `verification` 追加保存到 `full_result.json` 的 `verification_history[]`（记录归档时间戳与工具版本号），再原子更新 `full_result.json` 与 `status.json["brief"]`；`--dry-run` 仅打印逐任务与按标记码汇总的前后计数，**不写任何文件**。
+- **离线保留远端结果与在线精准复核（v1.6.2）**：默认离线重验（不发 SSH），重算全部静态检查，并原样结转历史本地与远端探测标记（如 `change_md5_mismatch`、`server_job_log_missing`、`server_job_log_pending`、`number_source_mismatch`），同时按新上限 200 重新聚合旧的 `exceeds max 40` 超限提示；加 `--remote` 时，对已有历史核对记录的任务仅重探曾命中的远端服务器作业/队列标记（如 `server_job_log_missing` / `server_job_log_pending` / `gq_job_*` / `server_check_failed`），避免事后工作区整理或文件更新引入伪 `change_missing` / `change_md5_mismatch` / `number_not_found`。
+- **审计历史与重验痕迹保留（v1.6.2）**：非 `--dry-run` 写入时，先将旧的 `verification` 追加保存到 `full_result.json` 的 `verification_history[]`（记录归档时间戳与工具版本号），再原子更新 `full_result.json` 与 `status.json["brief"]`（并在 `brief` 中记录 `reverified_at`、`flags_blocking_before`、`cleared_codes` 供面板展示）；`--dry-run` 仅打印逐任务与按标记码汇总的前后计数，**不写任何文件**。
 
 ## 研究护栏（可选）
 
@@ -734,7 +735,8 @@ ztc-wf reverify --since YYYY-MM-DD [--workspace DIR] [--codes write_outside_scop
 | `ZTC_WF_RESERVED_SLOTS` | 1 | **叠加在 `ZTC_WF_MAX_CONCURRENT` 之上**的额外 `priority="high"` 专属槽数（**默认 1**，硬上限 `MAX_RESERVED_SLOTS = 1`，自动截断到 `0..1`，`0` 关闭；总 `agy` 进程数 `≤ cap + reserved ≤ 5`）。`normal` 始终保留完整 `0..cap-1` 槽位，`high` 优先占用 `cap..cap+reserved-1`，其次可用 `0..cap-1`。**升级说明（v1.0.1）**：v1.0.0 曾将 `reserved_slots` 从 `cap` 内切出（且线上默认 `0`）；v1.0.1 改为外加在 `cap` 之上并默认开启为 `1`（4 普通 + 1 额外高优 = 最多 5 并发，保留 `runtime.reserved_slots` 键名）。向后兼容：此前已写入的所有 `spec.json` 均省略 `reserved_slots` 或值为 `0`，在新旧语义下含义完全一致（仅 `cap` 个普通槽，旧 `spec` 即便带 `priority="high"` 也不会占用 `slot_4`）。如需关闭额外高优槽，设 `ZTC_WF_RESERVED_SLOTS=0`。另因 `high` 也可占用普通槽且不做老化排队，持续提交 `≥ cap + reserved` 个 `high` 任务时会延迟等待中的 `normal` 任务 |
 | `ZTC_WF_STALL_MIN` | 30 | 默认停滞告警阈值（分钟，允许 3–720；无进展达阈值时发 `open` 告警，不自动停止 `agy`；单任务可在 `wf_submit_task(stall_minutes=...)` 或运行中 `set_stall` 覆盖） |
 | `ZTC_WF_UNATTENDED_MIN` | 120 | 无人值守兜底时长（分钟，允许 0–10080；`0` 表示永不擅自行动；单任务实际生效值为 `max(ZTC_WF_UNATTENDED_MIN, 2 × stall_minutes)`；告警保持 `open` 超时且非 `agy` 进程近 30 分钟 CPU < 1 秒时自动 `nudge`，2 次无进展后标 `STALLED`） |
-| `ZTC_WF_MAX_CONTINUES` | 5 | 单个 `job_id` 允许通过 `supervise continue` 原地续跑的最大次数（0–50，默认 5；未真正拉起 `agy` 即失败不消耗次数） |
+| `ZTC_WF_MAX_CONTINUES` | 5 | 单个 `job_id` 允许通过 `supervise continue` 原地续跑的最大次数（0–50，默认 5；未真正拉起 `agy` 即失败不消耗次数；v1.6.2 起 agy 404 自动重试也计入此上限） |
+| `ZTC_WF_AGY_404_RETRIES` | 1 | `agy` 遇到瞬态 `NOT_FOUND (code 404): Requested entity was not found.` 时每轮自动原地重试次数（0–2，默认 1，设为 `0` 关闭；重试前暂停 60 秒、归档失败轮次并在同 `job_id` 与同对话中续发原提示，连续 404 时以带明确指引的 `FAILED` 结束） |
 | `ZTC_WF_QUOTA_POLL_SEC` | 300 | 自动额度恢复（`PARKED` `reason="quota"`）期间只读轮询 `agy usage` 的间隔秒数（10–3600，默认 300 秒；跨任务共享 `<state_dir>/quota_probe.json` 缓存，绝不记录邮箱） |
 | `ZTC_WF_QUOTA_MAX_HOURS` | 24 | 单次尝试自动额度等待的累计最长小时数（0–168，默认 24；设为 `0` 关闭自动额度等待，直接终态 `QUOTA_EXCEEDED`） |
 | `ZTC_WF_QUOTA_RESUME_GAP_SEC` | 60 | 全局自动额度唤醒防踩踏最小间隔秒数（0–600，默认 60 秒，即每分钟至多唤醒 1 个额度等待任务） |

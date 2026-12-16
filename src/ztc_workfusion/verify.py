@@ -63,6 +63,7 @@ from .guardrails import (
     update_var_env,
 )
 from .number_source import count_source_checked_numbers, format_over_cap_flag, recheck_numbers_on_source
+from .park import GQ_ID_RE, GQ_NON_TERMINAL_DIRS, GQ_SCAN_DIRS, classify_gq_state
 from .scope import (
     ScopeEntry,
     _seg_matches_literal,
@@ -127,6 +128,7 @@ FLAG_SEVERITIES: dict[str, str] = {
     "md5_transcription": "info",
     "change_outside_scope": "blocking",
     "server_job_log_missing": "blocking",
+    "server_job_log_pending": "info",
     "gq_job_missing": "blocking",
     "gq_job_state_mismatch": "blocking",
     "unreported_launch": "info",
@@ -166,6 +168,7 @@ _LEGACY_FLAG_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"^reported change outside write_scope"), "change_outside_scope"),
     (re.compile(r"^md5 mismatch "), "change_md5_mismatch"),
     (re.compile(r"^reported md5 differs from the actual one in "), "md5_transcription"),
+    (re.compile(r"^log of server job .+ not yet written\b"), "server_job_log_pending"),
     (re.compile(r"^log of server job .+ not found:"), "server_job_log_missing"),
     (re.compile(r"^gq job .+ has no queue record"), "gq_job_missing"),
     (re.compile(r"^gq job .+: reported "), "gq_job_state_mismatch"),
@@ -1150,13 +1153,32 @@ def remote_probe(host: str, md5_paths: Iterable[str], log_paths: Iterable[str], 
             f"elif [ -d {qp} ]; then printf 'MD5\\t%s\\tDIR\\n' {sp}; "
             f"else printf 'MD5\\t%s\\tMISSING\\n' {sp}; fi"
         )
+    valid_gq_ids: list[str] = []
+    for raw_j in dict.fromkeys(gq_ids):
+        if isinstance(raw_j, bool) or not isinstance(raw_j, (str, int)):
+            continue
+        js = str(raw_j)
+        if GQ_ID_RE.fullmatch(js) and ".." not in js:
+            valid_gq_ids.append(js)
+    # Probe GQ queue state BEFORE statting logs so forward lifecycle transitions (pending -> running -> done)
+    # during the round trip cannot produce a false (LOG=MISSING, GQ=done) pair. Re-scan once on MISSING to
+    # tolerate a concurrent backward move (e.g. running -> pending).
+    if gq_root and valid_gq_ids:
+        scan_dirs = " ".join(GQ_SCAN_DIRS)
+        lines.append(f"_gq_root={_q_remote(gq_root)}")
+        for j in valid_gq_ids:
+            qj = shlex.quote(j)
+            qjf = shlex.quote(j + ".json")
+            lines.append(
+                f"s=MISSING; for _pass in 1 2; do "
+                f"for d in {scan_dirs}; do "
+                f"if [ -e \"$_gq_root/$d/\"{qjf} ]; then s=\"$d\"; break; fi; "
+                f"done; [ \"$s\" != MISSING ] && break; done; "
+                f"printf 'GQ\\t%s\\t%s\\n' {qj} \"$s\""
+            )
     for p in log_paths:
         lines.append(f"if [ -e {_q_remote(p)} ]; then printf 'LOG\\t%s\\tOK\\n' {shlex.quote(p)}; "
                      f"else printf 'LOG\\t%s\\tMISSING\\n' {shlex.quote(p)}; fi")
-    for j in gq_ids:
-        lines.append(f"s=MISSING; for d in pending running done failed archive; do "
-                     f"[ -e {shlex.quote(gq_root)}/$d/{shlex.quote(j + '.json')} ] && s=$d; done; "
-                     f"printf 'GQ\\t%s\\t%s\\n' {shlex.quote(j)} \"$s\"")
     if len(lines) == 1:
         return {}
     if not host or str(host).strip().startswith("-"):
@@ -1178,7 +1200,11 @@ def remote_probe(host: str, md5_paths: Iterable[str], log_paths: Iterable[str], 
     for raw in out.decode("utf-8", "replace").splitlines():
         parts = raw.split("\t")
         if len(parts) == 3:
-            res[(parts[0], parts[1])] = parts[2].strip()
+            k_kind, k_id, val = parts[0], parts[1], parts[2].strip()
+            if k_kind == "GQ" and val and val != "MISSING":
+                norm_st, _ = classify_gq_state(val, None, None)
+                val = norm_st if norm_st != "missing" else val
+            res[(k_kind, k_id)] = val
     if not res and proc.returncode != 0:
         raise RuntimeError(f"ssh {host} failed (exit {proc.returncode}): "
                            f"{err.decode('utf-8', 'replace').strip()[-200:]}")
@@ -1187,7 +1213,25 @@ def remote_probe(host: str, md5_paths: Iterable[str], log_paths: Iterable[str], 
 
 _STATE_WORDS = {"pending": 0, "queued": 0, "submitted": 0, "waiting": 0, "running": 1, "started": 1,
                 "done": 2, "finished": 2, "completed": 2, "success": 2, "succeeded": 2, "failed": 2, "archive": 2}
+# Rank table for normalized queue states returned by `remote_probe` (kept separate from `_STATE_WORDS` so
+# prose matching in `_claimed_state` never matches substrings like "already" -> "ready").
+_GQ_ACTUAL_RANK: dict[str, int] = {
+    "pending": 0, "ready": 0, "blocked": 0, "held": 0, "hold": 0,
+    "running": 1,
+    "done": 2, "failed": 2, "cancelled": 2, "canceled": 2, "archived": 2, "archive": 2,
+}
+_GQ_LOG_PENDING_STATES: frozenset[str] = GQ_NON_TERMINAL_DIRS
 _FINISHED_OK = ("done", "finished", "completed", "success", "succeeded")
+
+
+def _gq_state_mismatch(actual: str, claimed: Optional[str]) -> bool:
+    """True when observed queue state contradicts the agent's claimed state (unknown states never mismatch)."""
+    actual_l = actual.lower()
+    if actual_l == "failed" and claimed != "failed":
+        return True
+    if claimed and claimed in _STATE_WORDS and actual_l in _GQ_ACTUAL_RANK:
+        return _GQ_ACTUAL_RANK[actual_l] < _STATE_WORDS[claimed]
+    return False
 
 
 def _claimed_state(text: Any) -> Optional[str]:
@@ -4385,20 +4429,27 @@ def verify_report(*, report: dict[str, Any], ev: Evidence, job_id: str, read_onl
     jobs_ok = jobs_total = 0
     for host, j in jobs:
         jid = str(j.get("id"))
+        key = (host, "GQ", jid)
+        gq_state = probe.get(key)
         if j.get("log") and (host, "LOG", str(j["log"])) in probe:
             jobs_total += 1
             if probe[(host, "LOG", str(j["log"]))] == "MISSING":
-                add_flag("server_job_log_missing", f"log of server job {jid[:40]} not found: {str(j['log'])[:120]}", origin="remote_probe")
+                if gq_state is not None and gq_state.lower() in _GQ_LOG_PENDING_STATES:
+                    add_flag(
+                        "server_job_log_pending",
+                        f"log of server job {jid[:40]} not yet written (gq state={gq_state.lower()}): {str(j['log'])[:100]}",
+                        origin="remote_probe",
+                    )
+                else:
+                    add_flag("server_job_log_missing", f"log of server job {jid[:40]} not found: {str(j['log'])[:120]}", origin="remote_probe")
             else:
                 jobs_ok += 1
-        key = (host, "GQ", jid)
         if key in probe:
             jobs_total += 1
             actual, claimed = probe[key], _claimed_state(j.get("state"))
             if actual == "MISSING":
                 add_flag("gq_job_missing", f"gq job {jid[:60]} has no queue record on {host}", origin="remote_probe")
-            elif (actual == "failed" and claimed != "failed") or (
-                    claimed and _STATE_WORDS.get(actual, 0) < _STATE_WORDS[claimed]):
+            elif _gq_state_mismatch(actual, claimed):
                 add_flag(
                     "gq_job_state_mismatch",
                     f"gq job {jid[:60]}: reported '{str(j.get('state'))[:30]}', queue says '{actual}'",
@@ -4466,7 +4517,7 @@ def verify_report(*, report: dict[str, Any], ev: Evidence, job_id: str, read_onl
     flags = [d["text"] for d in ordered]
     if len(flags) > MAX_FLAGS:
         flags = flags[:MAX_FLAGS] + [f"…{len(flags) - MAX_FLAGS} more (wf_audit_task)"]
-    detail_cap = max(MAX_FLAG_DETAILS, len(blocking))
+    detail_cap = max(MAX_FLAG_DETAILS, len(blocking) + min(len(info), MAX_FLAG_DETAILS))
     out_ver: dict[str, Any] = {
         "ok": not ordered,
         "flags": flags,
@@ -4495,7 +4546,7 @@ _RULE_FLAG_CODES = frozenset({
     "append_only_local_edit", "append_only_unlocked",
 })
 _ALWAYS_REMOTE_PROBE_CODES = frozenset({
-    "server_job_log_missing", "gq_job_missing", "gq_job_state_mismatch", "server_check_failed",
+    "server_job_log_missing", "server_job_log_pending", "gq_job_missing", "gq_job_state_mismatch", "server_check_failed",
 })
 _MAYBE_REMOTE_CHANGE_CODES = frozenset({
     "change_missing", "change_unreadable", "change_md5_mismatch", "md5_transcription",
@@ -4662,7 +4713,7 @@ def merge_offline_reverify(
         flags = [d["text"] for d in ordered]
         if len(flags) > MAX_FLAGS:
             flags = flags[:MAX_FLAGS] + [f"…{len(flags) - MAX_FLAGS} more (wf_audit_task)"]
-        detail_cap = max(MAX_FLAG_DETAILS, len(blocking))
+        detail_cap = max(MAX_FLAG_DETAILS, len(blocking) + min(len(info), MAX_FLAG_DETAILS))
         out_ver: dict[str, Any] = {
             "ok": not ordered,
             "flags": flags,
@@ -4804,7 +4855,7 @@ def merge_offline_reverify(
     flags = [d["text"] for d in ordered]
     if len(flags) > MAX_FLAGS:
         flags = flags[:MAX_FLAGS] + [f"…{len(flags) - MAX_FLAGS} more (wf_audit_task)"]
-    detail_cap = max(MAX_FLAG_DETAILS, len(blocking))
+    detail_cap = max(MAX_FLAG_DETAILS, len(blocking) + min(len(info), MAX_FLAG_DETAILS))
     out_ver = {
         "ok": not ordered,
         "flags": flags,
@@ -4817,6 +4868,271 @@ def merge_offline_reverify(
         out_ver["numbers_on_source"] = merged_nos
     if new_md5:
         out_ver["changes_md5"] = new_md5
+    return out_ver
+
+
+def _match_server_job_for_flag(
+    detail: dict[str, str],
+    jobs: list[tuple[str, dict[str, Any]]],
+) -> Optional[tuple[str, dict[str, Any]]]:
+    """Match a stored server-job flag detail back to its `(host, job_dict)` entry in `report['server_jobs']`."""
+    code = detail.get("code", "")
+    text = detail.get("text", "")
+    if code in ("server_job_log_missing", "server_job_log_pending"):
+        id_matches: list[tuple[str, dict[str, Any]]] = []
+        for host, j in jobs:
+            jid = str(j.get("id") or "")
+            log_p = str(j.get("log") or "")
+            if not jid or not log_p:
+                continue
+            prefix = f"log of server job {jid[:40]} "
+            if text.startswith(prefix):
+                if log_p[:80] in text:
+                    return host, j
+                id_matches.append((host, j))
+        if len(id_matches) == 1:
+            return id_matches[0]
+    elif code in ("gq_job_missing", "gq_job_state_mismatch"):
+        for host, j in jobs:
+            jid = str(j.get("id") or "")
+            if not jid:
+                continue
+            if text.startswith(f"gq job {jid[:60]} ") or text.startswith(f"gq job {jid[:60]}:"):
+                return host, j
+    return None
+
+
+def merge_remote_reverify(
+    static_new_ver: dict[str, Any],
+    prev_ver: dict[str, Any],
+    *,
+    report: dict[str, Any],
+    hosts: Iterable[str] = (),
+    gq_root: Optional[str] = None,
+    prev_verified_at: Optional[str] = None,
+    missing_scripts: Iterable[str] = (),
+    rules_missing_or_broken: bool = False,
+    current_bulk_pull_max_bytes: Optional[int] = None,
+) -> dict[str, Any]:
+    """Remote re-verification for an already-verified ended job (`prev_ver` present).
+
+    Recomputes static checks via `merge_offline_reverify(..., static_only=True)` and re-probes ONLY the
+    `_ALWAYS_REMOTE_PROBE_CODES` findings that were previously flagged (so post-job workspace refactors,
+    rotated logs/caches, or later edits to `changes` never invent spurious `change_missing`,
+    `change_md5_mismatch`, `number_not_found`, or `gq_job_state_mismatch` on jobs that were clean at end).
+    On SSH failure, emits `server_check_failed` and fails closed by preserving the prior flags on that host.
+    """
+    base_ver = merge_offline_reverify(
+        static_new_ver,
+        prev_ver,
+        hosts=hosts,
+        prev_verified_at=prev_verified_at,
+        static_only=True,
+        report=report,
+        missing_scripts=missing_scripts,
+        rules_missing_or_broken=rules_missing_or_broken,
+        current_bulk_pull_max_bytes=current_bulk_pull_max_bytes,
+    )
+    base_details = extract_flag_details(base_ver)
+    prior_remote = [d for d in base_details if d["code"] in _ALWAYS_REMOTE_PROBE_CODES]
+    if not prior_remote:
+        return base_ver
+
+    hosts_list = [str(h) for h in hosts if h]
+    jobs: list[tuple[str, dict[str, Any]]] = []
+    for j in (report.get("server_jobs") or []):
+        if not isinstance(j, dict):
+            continue
+        host = next((h for h in hosts_list if h.lower() == str(j.get("host") or "").lower()), None) or (
+            hosts_list[0] if hosts_list and not j.get("host") else None
+        )
+        if host is not None:
+            jobs.append((host, j))
+
+    # Group prior remote flags that can be re-probed vs those kept conservatively if unmatched.
+    per_host_want: dict[str, dict[str, list[str]]] = {}
+    matched_flags: list[tuple[dict[str, str], str, dict[str, Any]]] = []
+    failed_check_hosts: set[str] = set()
+    kept_details: list[dict[str, str]] = [d for d in base_details if d["code"] not in _ALWAYS_REMOTE_PROBE_CODES]
+
+    for pd in prior_remote:
+        code = pd["code"]
+        if code == "server_check_failed":
+            matched_h = next((h for h in hosts_list if f"server check on {h} failed:" in pd["text"]), None)
+            if matched_h is not None:
+                h_logs: list[str] = []
+                h_gqs: list[str] = []
+                for h_j, j in jobs:
+                    if h_j != matched_h:
+                        continue
+                    if j.get("log") and not _CTRL.search(str(j["log"])):
+                        lp = str(j["log"])
+                        if lp not in h_logs:
+                            h_logs.append(lp)
+                    if gq_root and j.get("id") and "gq" in str(j.get("kind") or "gq").lower() and not _CTRL.search(str(j["id"])):
+                        ji = str(j["id"])
+                        if ji not in h_gqs:
+                            h_gqs.append(ji)
+                if h_logs or h_gqs:
+                    failed_check_hosts.add(matched_h)
+                    slot = per_host_want.setdefault(matched_h, {"log": [], "gq": []})
+                    for lp in h_logs:
+                        if lp not in slot["log"]:
+                            slot["log"].append(lp)
+                    for ji in h_gqs:
+                        if ji not in slot["gq"]:
+                            slot["gq"].append(ji)
+                else:
+                    kept_details.append(pd)
+            else:
+                kept_details.append(pd)
+            continue
+
+        m = _match_server_job_for_flag(pd, jobs)
+        if m is None:
+            kept_details.append(pd)
+            continue
+        m_host, m_job = m
+        matched_flags.append((pd, m_host, m_job))
+        slot = per_host_want.setdefault(m_host, {"log": [], "gq": []})
+        if code in ("server_job_log_missing", "server_job_log_pending"):
+            lp = str(m_job.get("log") or "")
+            if lp and not _CTRL.search(lp) and lp not in slot["log"]:
+                slot["log"].append(lp)
+            if gq_root and m_job.get("id") and "gq" in str(m_job.get("kind") or "gq").lower() and not _CTRL.search(str(m_job["id"])):
+                ji = str(m_job["id"])
+                if ji not in slot["gq"]:
+                    slot["gq"].append(ji)
+        elif code in ("gq_job_missing", "gq_job_state_mismatch"):
+            if gq_root and m_job.get("id") and not _CTRL.search(str(m_job["id"])):
+                ji = str(m_job["id"])
+                if ji not in slot["gq"]:
+                    slot["gq"].append(ji)
+
+    probe: dict[tuple[str, str, str], str] = {}
+    host_err: dict[str, str] = {}
+    for host, want in per_host_want.items():
+        if not want["log"] and not want["gq"]:
+            continue
+        try:
+            res_map = remote_probe(host, [], want["log"], want["gq"], gq_root or "")
+            for k, v in res_map.items():
+                probe[(host,) + k] = v
+        except Exception as exc:  # noqa: BLE001
+            host_err[host] = f"server check on {host} failed: {type(exc).__name__}: {str(exc)[:120]}"
+
+    new_remote_details: list[dict[str, str]] = []
+    for host, msg in host_err.items():
+        new_remote_details.append(make_flag_detail("server_check_failed", msg, origin="remote_probe"))
+
+    # Re-evaluate prior matched server-job flags.
+    for pd, host, j in matched_flags:
+        if host in host_err:
+            # Fail closed: preserve prior flag when SSH failed.
+            new_remote_details.append(pd)
+            continue
+        code = pd["code"]
+        jid = str(j.get("id") or "")
+        if code in ("server_job_log_missing", "server_job_log_pending"):
+            lp = str(j.get("log") or "")
+            l_res = probe.get((host, "LOG", lp))
+            if l_res is None:
+                new_remote_details.append(pd)
+            elif l_res == "MISSING":
+                gq_state = probe.get((host, "GQ", jid))
+                if gq_state is not None and gq_state.lower() in _GQ_LOG_PENDING_STATES:
+                    new_remote_details.append(make_flag_detail(
+                        "server_job_log_pending",
+                        f"log of server job {jid[:40]} not yet written (gq state={gq_state.lower()}): {lp[:100]}",
+                        origin="remote_probe",
+                    ))
+                else:
+                    new_remote_details.append(make_flag_detail(
+                        "server_job_log_missing",
+                        f"log of server job {jid[:40]} not found: {lp[:120]}",
+                        origin="remote_probe",
+                    ))
+            # else l_res == "OK" -> cleared!
+        elif code in ("gq_job_missing", "gq_job_state_mismatch"):
+            actual = probe.get((host, "GQ", jid))
+            if actual is None:
+                new_remote_details.append(pd)
+            elif actual == "MISSING":
+                new_remote_details.append(make_flag_detail(
+                    "gq_job_missing",
+                    f"gq job {jid[:60]} has no queue record on {host}",
+                    origin="remote_probe",
+                ))
+            else:
+                claimed = _claimed_state(j.get("state"))
+                if _gq_state_mismatch(actual, claimed):
+                    new_remote_details.append(make_flag_detail(
+                        "gq_job_state_mismatch",
+                        f"gq job {jid[:60]}: reported '{str(j.get('state'))[:30]}', queue says '{actual}'",
+                        origin="remote_probe",
+                    ))
+
+    # Re-evaluate all server_jobs on hosts whose previous check failed completely and now succeeded.
+    for host in failed_check_hosts:
+        if host in host_err:
+            continue
+        for h_j, j in jobs:
+            if h_j != host:
+                continue
+            jid = str(j.get("id") or "")
+            lp = str(j.get("log") or "")
+            gq_state = probe.get((host, "GQ", jid))
+            if lp and probe.get((host, "LOG", lp)) == "MISSING":
+                if gq_state is not None and gq_state.lower() in _GQ_LOG_PENDING_STATES:
+                    new_remote_details.append(make_flag_detail(
+                        "server_job_log_pending",
+                        f"log of server job {jid[:40]} not yet written (gq state={gq_state.lower()}): {lp[:100]}",
+                        origin="remote_probe",
+                    ))
+                else:
+                    new_remote_details.append(make_flag_detail(
+                        "server_job_log_missing",
+                        f"log of server job {jid[:40]} not found: {lp[:120]}",
+                        origin="remote_probe",
+                    ))
+            if gq_state is not None:
+                claimed = _claimed_state(j.get("state"))
+                actual_l = gq_state.lower()
+                if gq_state == "MISSING":
+                    new_remote_details.append(make_flag_detail(
+                        "gq_job_missing",
+                        f"gq job {jid[:60]} has no queue record on {host}",
+                        origin="remote_probe",
+                    ))
+                elif _gq_state_mismatch(gq_state, claimed):
+                    new_remote_details.append(make_flag_detail(
+                        "gq_job_state_mismatch",
+                        f"gq job {jid[:60]}: reported '{str(j.get('state'))[:30]}', queue says '{gq_state}'",
+                        origin="remote_probe",
+                    ))
+
+    seen_texts = {d["text"] for d in kept_details}
+    final_details = list(kept_details)
+    for nd in new_remote_details:
+        if nd["text"] not in seen_texts:
+            final_details.append(nd)
+            seen_texts.add(nd["text"])
+
+    blocking = [d for d in final_details if d["severity"] == "blocking"]
+    info = [d for d in final_details if d["severity"] != "blocking"]
+    ordered = blocking + info
+    flags = [d["text"] for d in ordered]
+    if len(flags) > MAX_FLAGS:
+        flags = flags[:MAX_FLAGS] + [f"…{len(flags) - MAX_FLAGS} more (wf_audit_task)"]
+    detail_cap = max(MAX_FLAG_DETAILS, len(blocking) + min(len(info), MAX_FLAG_DETAILS))
+    out_ver = dict(base_ver)
+    out_ver.update(
+        ok=not ordered,
+        flags=flags,
+        flag_details=ordered[:detail_cap],
+        flags_blocking=len(blocking),
+        flags_info=len(info),
+    )
     return out_ver
 
 

@@ -205,6 +205,136 @@ def main() -> int:
         sys.stderr.write(f"Error: conversation not found: {conv_in}\n")
         return 1
 
+    if mode in (
+        "err_404_once_then_success",
+        "err_404_stderr_only_then_success",
+        "err_404_always",
+        "err_404_after_park",
+        "err_404_then_park_then_404",
+        "err_500_always",
+        "err_404_in_step_then_500",
+    ):
+        cnum = _record_call()
+        err404 = "NOT_FOUND (code 404): Requested entity was not found."
+        fail_n = int(os.environ.get("FAKE_AGY_404_FAILS", "1"))
+        _emit({"event": "init", "conversation_id": conv,
+               "init": {"model": model, "cwd": os.getcwd(), "tools": ["run_command"], "permission_mode": "always-proceed"}})
+        _step(conv, 0, "DONE", "user_input")
+        if mode == "err_404_stderr_only_then_success" and cnum <= fail_n:
+            sys.stderr.write(f"Error: {err404}\n")
+            _emit({"event": "result", "result": {
+                "conversation_id": conv, "status": "ERROR", "response": "",
+                "error": "", "duration_seconds": delay,
+            }})
+            return 1
+        if mode == "err_500_always":
+            _emit({"event": "result", "result": {
+                "conversation_id": conv, "status": "ERROR", "response": "",
+                "error": "INTERNAL (code 500): temporary backend error.", "duration_seconds": delay,
+            }})
+            return 1
+        if mode == "err_404_in_step_then_500":
+            _step(conv, 1, "ERROR", "agent_response", error={"type": "API", "message": err404})
+            _emit({"event": "result", "result": {
+                "conversation_id": conv, "status": "ERROR", "response": "",
+                "error": "INTERNAL (code 500): final error is 500 not 404.", "duration_seconds": delay,
+            }})
+            return 1
+        if mode == "err_404_always" or (mode == "err_404_once_then_success" and cnum <= fail_n):
+            _emit({"event": "result", "result": {
+                "conversation_id": conv, "status": "ERROR", "response": "",
+                "error": err404, "duration_seconds": delay,
+            }})
+            return 1
+        if mode == "err_404_after_park":
+            if cnum == 1:
+                _tool(conv, 2, "echo launch_remote", output_text='{"launch": 1}')
+                raw_park = os.environ.get("FAKE_AGY_PARK_JSON", "")
+                park_obj = json.loads(raw_park) if raw_park else {
+                    "wait_for": [{"host": "gpu-box", "gq_ids": ["j1"]}],
+                    "resume_prompt": "Inspect results after park.",
+                    "max_hours": 2,
+                    "poll_seconds": 60,
+                }
+                report = {
+                    "outcome": "parked",
+                    "summary": "Parked waiting on remote job.",
+                    "park": park_obj,
+                    "changes": [],
+                    "checks": [{"name": "launch", "result": "pass"}],
+                    "numbers": [{"name": "launch", "value": "1", "source": "local:echo launch_remote"}],
+                    "fuse_review": {"used": False, "calls": 0},
+                }
+                text = json.dumps(report, ensure_ascii=False)
+                _step(conv, 3, "DONE", "agent_response", text_delta=text + "\n")
+                _step(conv, 4, "DONE", "finish")
+                _emit({"event": "result", "result": {
+                    "conversation_id": conv, "status": "SUCCESS", "response": text + "\n",
+                    "structured_output": report, "duration_seconds": delay, "num_turns": 1,
+                }})
+                return 0
+            if cnum == 2:
+                _emit({"event": "result", "result": {
+                    "conversation_id": conv, "status": "ERROR", "response": "",
+                    "error": err404, "duration_seconds": delay,
+                }})
+                return 1
+        if mode == "err_404_then_park_then_404":
+            # Call 1: 404 -> auto-retry #1
+            # Call 2: park
+            # Call 3: 404 on post-park turn -> auto-retry #2 (per-turn budget reset!)
+            # Call 4: success
+            if cnum in (1, 3):
+                _emit({"event": "result", "result": {
+                    "conversation_id": conv, "status": "ERROR", "response": "",
+                    "error": err404, "duration_seconds": delay,
+                }})
+                return 1
+            if cnum == 2:
+                _tool(conv, 2, "echo launch_remote", output_text='{"launch": 1}')
+                raw_park = os.environ.get("FAKE_AGY_PARK_JSON", "")
+                park_obj = json.loads(raw_park) if raw_park else {
+                    "wait_for": [{"host": "gpu-box", "gq_ids": ["j1"]}],
+                    "resume_prompt": "Resume after park.",
+                    "max_hours": 2,
+                    "poll_seconds": 60,
+                }
+                report = {
+                    "outcome": "parked",
+                    "summary": "Parked on call 2.",
+                    "park": park_obj,
+                    "changes": [],
+                    "checks": [{"name": "launch", "result": "pass"}],
+                    "numbers": [{"name": "launch", "value": "1", "source": "local:echo launch_remote"}],
+                    "fuse_review": {"used": False, "calls": 0},
+                }
+                text = json.dumps(report, ensure_ascii=False)
+                _step(conv, 3, "DONE", "agent_response", text_delta=text + "\n")
+                _step(conv, 4, "DONE", "finish")
+                _emit({"event": "result", "result": {
+                    "conversation_id": conv, "status": "SUCCESS", "response": text + "\n",
+                    "structured_output": report, "duration_seconds": delay, "num_turns": 1,
+                }})
+                return 0
+        _tool(conv, 2, "echo ok_after_404", output_text='{"metric": 42.0}')
+        report = {
+            "outcome": "success",
+            "summary": f"Succeeded on call {cnum} conv={conv}.",
+            "changes": [],
+            "checks": [{"name": "ok", "result": "pass"}],
+            "numbers": [{"name": "metric", "value": "42.0", "source": "local:echo ok_after_404"}],
+            "fuse_review": {"used": False, "calls": 0},
+        }
+        text = json.dumps(report, ensure_ascii=False)
+        _step(conv, 3, "DONE", "agent_response", text_delta=text + "\n")
+        _step(conv, 4, "DONE", "finish")
+        _emit({"event": "result", "result": {
+            "conversation_id": conv, "status": "SUCCESS", "response": text + "\n",
+            "structured_output": report, "duration_seconds": delay, "num_turns": 1,
+            "usage": {"input_tokens": 200, "output_tokens": 50, "total_tokens": 250},
+        }})
+        return 0
+
     perm = "request-review" if mode == "no_permission" else "always-proceed"
     if conv_in and os.environ.get("FAKE_AGY_REJECT_MODEL_SWITCH") == "1":
         orig_m = os.environ.get("FAKE_AGY_ORIG_MODEL", "gemini-4-neon-xhigh")

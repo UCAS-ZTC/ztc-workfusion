@@ -20,6 +20,7 @@ import os
 import queue
 import random
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -30,9 +31,9 @@ from typing import Any, Iterable, Optional
 
 import ztc_workfusion
 from . import claude_origin
-from .agy_runner import (StreamTracker, build_agy_command, build_clean_worker_env,
-                         build_stall_resume_prompt, classify_failure, extract_report,
-                         probe_agy_version)
+from .agy_runner import (AGY_404_RETRY_NOTE, StreamTracker, build_agy_command, build_clean_worker_env,
+                         build_stall_resume_prompt, classify_failure, default_agy_prompt, extract_report,
+                         is_agy_404_not_found, probe_agy_version)
 from .codex_exec import account_lock_path, describe_lock_owner, try_account_lock
 from .codex_runner import (CODEX_SCRUBBED_ENV_NAMES, CodexEventTranslator, build_codex_command,
                            build_fuse_overrides, build_handover_document, codex_extra_env,
@@ -44,9 +45,11 @@ from .colab import (ColabWatchdog, config_from_runner_rt, fetch_colab_wake_snaps
                     remaining_budget_hours_for_job, touch_job_runtimes_activity)
 from .config import (AGY_DEFAULT_MCP_TIMEOUT_S, ALLOWED_MODELS, BACKSTOP_CPU_THRESHOLD_S,
                      BACKSTOP_CPU_WINDOW_S, BACKSTOP_MAX_NUDGES, COLAB_WORKER_STRIP_PREFIXES,
-                     DEFAULT_AGY_MCP_CONFIG, DEFAULT_QUOTA_MAX_HOURS, DEFAULT_QUOTA_POLL_SEC,
+                     DEFAULT_AGY_404_RETRIES, DEFAULT_AGY_404_RETRY_DELAY_S, DEFAULT_AGY_MCP_CONFIG,
+                     DEFAULT_MAX_CONTINUES, DEFAULT_QUOTA_MAX_HOURS, DEFAULT_QUOTA_POLL_SEC,
                      DEFAULT_QUOTA_RESUME_GAP_SEC, DEFAULT_STALL_SECONDS,
-                     DEFAULT_UNATTENDED_SECONDS, MAX_CONCURRENT_CAP, MAX_QUOTA_MAX_HOURS,
+                     DEFAULT_UNATTENDED_SECONDS, MAX_AGY_404_RETRIES, MAX_CONCURRENT_CAP,
+                     MAX_CONTINUES_CAP, MAX_QUOTA_MAX_HOURS,
                      MAX_STALL_MINUTES, MCP_STALL_GRACE_S, allowed_slot_indices,
                      effective_reserved_slots, effective_unattended_seconds,
                      mcp_timeout_from_servers, normalize_priority_safe, read_mcp_servers)
@@ -98,8 +101,10 @@ _probe_park_colab = probe_colab_session_conditions
 _probe_agy_usage = probe_agy_usage
 _probe_codex_version = probe_codex_version
 _SAFE_PROMPT_FILENAME_RE = re.compile(
-    r"^(?:prompt\.md|continue_\d+\.md|quota_resume_\d+\.md|conv_lost_recovery\.md|handover_\d+\.md)$"
+    r"^(?:prompt\.md|continue_\d+\.md|park_resume_\d+\.md|quota_resume_\d+\.md|conv_lost_recovery\.md|handover_\d+\.md)$"
 )
+# Pause before automatic in-place retry on agy's transient 404 NOT_FOUND transport error (monkeypatchable in tests).
+_AGY_404_RETRY_DELAY_S: float = DEFAULT_AGY_404_RETRY_DELAY_S
 # A codex turn that fails with an auth error is retried once after this jittered delay (a ChatGPT token refresh
 # by another codex process on the shared login can briefly invalidate the token this process read).
 _CODEX_AUTH_RETRY_DELAY_S: tuple[float, float] = (30.0, 90.0)
@@ -407,7 +412,9 @@ class StatusWriter:
                 self._data["error"] = redact_emails(self._data["error"])
             if isinstance(self._data.get("recent_trace"), list) and self._data["recent_trace"]:
                 self._data["recent_trace"] = [redact_emails(x) for x in self._data["recent_trace"]]
-            self._data.update(finished_at=_now(), waiting_for=None, active_tool=None, parked=None)
+            self._data.update(
+                finished_at=_now(), waiting_for=None, waiting=None, slot=None, active_tool=None, parked=None,
+            )
             write_full_result(self._files, spec, self._data, tracker, report, stderr_text, verification)
             write_status(self._files, self._data)
             if isinstance(resolution_kwargs, dict):
@@ -636,14 +643,26 @@ def _codex_account_path(rt: dict[str, Any]) -> Path:
 class _LockHolder:
     """Idempotent owner of a job's session lock and concurrency slot lock."""
 
-    def __init__(self, session: Optional[FileLock] = None, slot: Optional[FileLock] = None) -> None:
+    def __init__(
+        self,
+        session: Optional[FileLock] = None,
+        slot: Optional[FileLock] = None,
+        sw: Optional[StatusWriter] = None,
+    ) -> None:
         self.session = session
         self.slot = slot
+        self.sw = sw
 
     def release_slot(self) -> None:
         sl, self.slot = self.slot, None
         if sl is not None:
-            sl.release()
+            try:
+                if self.sw is not None:
+                    _safe_sw_update(self.sw, force=True, slot=None)
+            except Exception:  # noqa: BLE001 - never skip lock release on status write error
+                pass
+            finally:
+                sl.release()
 
     def release_session(self) -> None:
         se, self.session = self.session, None
@@ -651,8 +670,10 @@ class _LockHolder:
             se.release()
 
     def release_all(self) -> None:
-        self.release_slot()
-        self.release_session()
+        try:
+            self.release_slot()
+        finally:
+            self.release_session()
 
 
 def _unlink_quiet(path: Path) -> None:
@@ -811,19 +832,26 @@ def _acquire_slot_lock(
     reserved = effective_reserved_slots(rt.get("reserved_slots", 0))
     priority = normalize_priority_safe(spec.get("priority"))
     acct_path: Optional[Path] = None
+    pool_name = "codex" if engine == ENGINE_CODEX else "agy"
     if engine == ENGINE_CODEX:
         c_cap = _codex_cap(rt)
-        slots = [FileLock(locks_dir / f"codex_slot_{i}.lock") for i in range(c_cap)]
+        slots: list[tuple[int, bool, FileLock]] = [
+            (i, False, FileLock(locks_dir / f"codex_slot_{i}.lock")) for i in range(c_cap)
+        ]
         msg = wait_label or f"a free codex slot (max {c_cap} concurrent codex jobs)"
         acct_path = _codex_account_path(rt)
     else:
         slot_indices = allowed_slot_indices(cap, reserved, priority)
-        slots = [FileLock(locks_dir / f"slot_{i}.lock") for i in slot_indices]
+        slots = [
+            (i, i >= cap, FileLock(locks_dir / f"slot_{i}.lock")) for i in slot_indices
+        ]
         msg = wait_label or _slot_wait_message(cap, reserved, priority)
     base_msg = msg
     last_title_refresh = time.monotonic()
     last_hb = 0.0
     announced_wait = False
+    last_wait_kind: Optional[str] = None
+    pending_wait_flip = False
 
     while True:
         if sw.externally_terminated or is_terminal_value(read_status(files).get("status")):
@@ -852,31 +880,57 @@ def _acquire_slot_lock(
         if files.cancel.exists():
             return None, True, False, None
         acct_wait: Optional[str] = None
-        for slot in slots:
+        for slot_idx, is_extra, slot in slots:
             if slot.try_acquire():
+                slot_fact: dict[str, Any] = {"pool": pool_name, "index": slot_idx, "extra": is_extra}
                 if acct_path is None:
+                    upd_ok = _safe_sw_update(sw, force=True, slot=slot_fact, waiting=None)
+                    if not upd_ok and sw.externally_terminated:
+                        slot.release()
+                        return None, False, True, None
+                    if not upd_ok:
+                        _append_runner_log(files, f"warning: status.json write failed after acquiring slot {slot_fact}")
                     return slot, False, False, None
                 acct = try_account_lock(acct_path, {"tool": "ztc-workfusion", "job_id": spec.get("job_id")})
                 if acct is not None:
-                    return _CodexSlot(slot, acct, acct_path), False, False, None  # type: ignore[return-value]
+                    codex_slot = _CodexSlot(slot, acct, acct_path)
+                    upd_ok = _safe_sw_update(sw, force=True, slot=slot_fact, waiting=None)
+                    if not upd_ok and sw.externally_terminated:
+                        codex_slot.release()
+                        return None, False, True, None
+                    if not upd_ok:
+                        _append_runner_log(files, f"warning: status.json write failed after acquiring slot {slot_fact}")
+                    return codex_slot, False, False, None  # type: ignore[return-value]
                 slot.release()  # the ChatGPT account is busy (another tool or instance): keep waiting
                 acct_wait = (f"the ChatGPT account lock (held by {describe_lock_owner(acct_path)}; codex never "
                              "runs concurrently)")
                 break
         new_msg = acct_wait or base_msg
-        if new_msg != msg:
+        wait_obj: dict[str, Any] = (
+            {"kind": "account_lock"} if acct_wait is not None else {"kind": "slot", "pool": pool_name}
+        )
+        wait_kind = str(wait_obj["kind"])
+        if new_msg != msg or wait_kind != last_wait_kind:
             msg = new_msg
-            announced_wait = False
+            if announced_wait:
+                pending_wait_flip = True
         now_m = time.monotonic()
         if now_m - last_title_refresh >= _TITLE_REFRESH_S:
             last_title_refresh = now_m
             updated_cs = _refresh_claude_session_title(sw, spec, jobs_index_dir)
             if updated_cs is not None:
                 _safe_sw_update(sw, force=True, claude_session=updated_cs)
-        need_force = (not announced_wait) or ((now_m - last_hb) >= 10.0)
+        # First wait writes immediately; subsequent kind flips rate-limited to >= 5s; heartbeat every 10s.
+        need_force = (
+            (not announced_wait)
+            or (pending_wait_flip and (now_m - last_hb) >= 5.0)
+            or ((now_m - last_hb) >= 10.0)
+        )
         if need_force:
-            _safe_sw_update(sw, force=True, waiting_for=msg)
+            _safe_sw_update(sw, force=True, waiting_for=msg, waiting=wait_obj)
             announced_wait = True
+            last_wait_kind = wait_kind
+            pending_wait_flip = False
             last_hb = now_m
         time.sleep(0.5)
 
@@ -1193,13 +1247,15 @@ def run_job(job_dir: Path, *, expected_attempt: Optional[int] = None) -> None:
         init_fields["active_tool"] = None
         init_fields["agy_pid"] = None
         init_fields["agy_identity"] = None
+        init_fields["slot"] = None
+        init_fields["waiting"] = None
     _safe_sw_update(sw, force=True, **init_fields)
     if sw.externally_terminated:
         for qe in _all_queue_entries(spec, base):
             _unlink_quiet(qe)
         return
 
-    locks = _LockHolder()
+    locks = _LockHolder(sw=sw)
     colab_watchdog: Optional[ColabWatchdog] = None
     if spec.get("colab") is True:
         try:
@@ -1676,6 +1732,7 @@ def _run_attempt(
             start_fields: dict[str, Any] = {
                 "status": JobStatus.RUNNING.value,
                 "waiting_for": None,
+                "waiting": None,
                 "parked": None,
                 "agy_pid": proc.pid,
                 "agy_identity": process_identity(proc.pid),
@@ -2855,6 +2912,17 @@ def _build_status_parked(pstate: dict[str, Any]) -> dict[str, Any]:
     if pstate.get("kind") == "quota":
         out["kind"] = "quota"
         out["reason"] = "quota"
+        raw_qg = pstate.get("quota_group")
+        if not (isinstance(raw_qg, str) and raw_qg.strip()):
+            q_obj = pstate.get("quota")
+            if isinstance(q_obj, dict) and isinstance(q_obj.get("group"), str) and q_obj["group"].strip():
+                raw_qg = q_obj["group"]
+        if isinstance(raw_qg, str) and raw_qg.strip():
+            out["quota_group"] = raw_qg.strip().lower()
+        elif pstate.get("engine") == ENGINE_CODEX:
+            out["quota_group"] = "codex"
+        elif pstate.get("engine") == ENGINE_AGY:
+            out["quota_group"] = "gemini"
         if isinstance(pstate.get("quota"), dict):
             out["quota"] = dict(pstate["quota"])
         if pstate.get("quota_error_reset_at") is not None:
@@ -3567,6 +3635,227 @@ def _poll_while_quota_parked(
         time.sleep(sleep_for)
 
 
+def _parse_nonneg_int_clamped(raw: Any, default: int, maximum: int) -> int:
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        val = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return max(0, min(val, maximum))
+
+
+def _archive_failed_attempt_for_retry(
+    files: JobFiles,
+    spec: dict[str, Any],
+    sw: StatusWriter,
+    tracker: StreamTracker,
+    *,
+    prev_attempt: int,
+    err_text: str,
+    stderr_text: str,
+    engine_now: str,
+    failed_at: float,
+) -> bool:
+    """Archive a failed attempt into `<job_dir>/attempts/<prev_attempt>/` before an in-place auto-retry.
+
+    Matches the manual `continue` archive layout (`status.json`, `full_result.json`, `result_summary.json`).
+    Returns False on filesystem error after cleaning any `.tmp` directory so the caller never mutates state.
+    """
+    att_dir = files.attempts_dir / str(prev_attempt)
+    tmp_att_dir = files.attempts_dir / f"{prev_attempt}.tmp"
+    old_att_dir = files.attempts_dir / f"{prev_attempt}.old"
+    clean_err = redact_emails(err_text)
+    moved_old = False
+    try:
+        if tmp_att_dir.exists():
+            shutil.rmtree(tmp_att_dir, ignore_errors=True)
+        if old_att_dir.exists():
+            shutil.rmtree(old_att_dir, ignore_errors=True)
+        tmp_att_dir.mkdir(parents=True, exist_ok=True)
+        if files.status.is_file():
+            shutil.copy2(files.status, tmp_att_dir / "status.json")
+        snap_status = dict(sw.data)
+        snap_status.update(
+            status=JobStatus.FAILED.value,
+            attempt=prev_attempt,
+            error=clean_err,
+            finished_at=failed_at,
+            tool_calls=tracker.tool_calls,
+            tool_errors=tracker.tool_errors,
+            tokens=tracker.tokens,
+            recent_trace=list(tracker.trace),
+            launch_commands=tracker.launches[-10:],
+            active_tool=None,
+            waiting_for=None,
+            waiting=None,
+            slot=None,
+        )
+        write_full_result(
+            files, spec, snap_status, tracker, None, stderr_text,
+            output_path=tmp_att_dir / "full_result.json",
+        )
+        res_summary: dict[str, Any] = {
+            "job_id": spec.get("job_id") or snap_status.get("job_id"),
+            "attempt": prev_attempt,
+            "status": JobStatus.FAILED.value,
+            "outcome": None,
+            "summary": None,
+            "error": clean_err[:300] if clean_err else None,
+            "tool_calls": int(tracker.tool_calls),
+            "tokens": int(tracker.tokens),
+            "finished_at": failed_at,
+            "engine": engine_now,
+            "auto_retry": True,
+        }
+        atomic_write_json(tmp_att_dir / "result_summary.json", res_summary)
+        if att_dir.exists():
+            att_dir.rename(old_att_dir)
+            moved_old = True
+        tmp_att_dir.rename(att_dir)
+        if moved_old:
+            shutil.rmtree(old_att_dir, ignore_errors=True)
+        return True
+    except OSError as exc:
+        if moved_old and old_att_dir.exists() and not att_dir.exists():
+            try:
+                old_att_dir.rename(att_dir)
+            except OSError:
+                pass
+        shutil.rmtree(tmp_att_dir, ignore_errors=True)
+        _append_runner_log(files, f"agy 404 auto-retry aborted: could not archive attempt {prev_attempt}: {exc}")
+        return False
+
+
+def _sleep_agy_404_retry_pause(
+    files: JobFiles,
+    sw: StatusWriter,
+    sup_state: dict[str, Any],
+    *,
+    delay_s: float,
+    turn_retry_num: int,
+    max_retries: int,
+    err_404_text: str,
+) -> tuple[str, Optional[str]]:
+    """Interruptible pause before an agy 404 auto-retry (keeps heartbeats fresh and processes supervisor.json).
+
+    Returns `("proceed", nudge_msg_or_none)`, `("cancel", reason)`, or `("external", None)`.
+    """
+    delay = max(0.0, float(delay_s))
+    short_404 = redact_emails(" ".join(err_404_text.split()))[:160]
+    _safe_sw_update(
+        sw,
+        force=True,
+        active_tool=None,
+        agy_pid=None,
+        agy_identity=None,
+        waiting=None,
+        waiting_for=(
+            f"agy 404 NOT_FOUND; auto-retrying in {int(round(delay))}s "
+            f"(retry {turn_retry_num}/{max_retries})"
+        ),
+    )
+    if sw.externally_terminated:
+        return "external", None
+
+    wait_end = time.monotonic() + delay
+    last_hb = time.monotonic()
+    applied: set[str] = sup_state["applied_ids"]
+
+    while True:
+        if sw.externally_terminated or is_terminal_value(read_status(files).get("status")):
+            return "external", None
+        # Check supervisor.json decisions (cancel > set_stall / nudge; ignore wait / unpark).
+        decisions = read_supervisor_decisions(files)
+        cancel_note: Optional[str] = None
+        nudge_msg: Optional[str] = None
+        saw_nudge = False
+        sup_changed = False
+        for d in decisions:
+            if not isinstance(d, dict):
+                continue
+            did = d.get("id")
+            if did is None or isinstance(did, bool):
+                continue
+            key = str(did)
+            if key in applied:
+                continue
+            act = str(d.get("action") or "").strip().lower()
+            if act not in SUPERVISOR_ACTIONS:
+                continue
+            if act == "continue":
+                applied.add(key)
+                continue
+            applied.add(key)
+            by = str(d.get("by") or "coordinator")
+            note = str(d.get("note") or "").strip()
+            now_ep = _now()
+            if act == "cancel":
+                _record_supervisor_log(sup_state, decision_id=did, action="cancel", by=by, note=note, at=now_ep)
+                cancel_note = note or cancel_note
+                sup_changed = True
+            elif act == "set_stall":
+                raw_m = d.get("minutes")
+                try:
+                    m_val = float(raw_m) if raw_m is not None and not isinstance(raw_m, bool) else None
+                except (TypeError, ValueError):
+                    m_val = None
+                if m_val is not None and math.isfinite(m_val) and m_val > 0:
+                    m_clamped = min(m_val, float(MAX_STALL_MINUTES))
+                    sup_state["stall_minutes"] = round(m_clamped, 2)
+                    sup_state["stall_seconds"] = m_clamped * 60.0
+                    sup_state["stall_minutes_changed_at"] = now_ep
+                    _record_supervisor_log(
+                        sup_state, decision_id=did, action="set_stall", by=by,
+                        note=note, at=now_ep, minutes=sup_state["stall_minutes"],
+                    )
+                    sup_changed = True
+            elif act == "nudge":
+                saw_nudge = True
+                raw_msg = d.get("message")
+                if isinstance(raw_msg, str) and raw_msg.strip():
+                    nudge_msg = raw_msg.strip()
+                _record_supervisor_log(sup_state, decision_id=did, action="nudge", by=by, note=note, at=now_ep)
+                sup_changed = True
+            else:
+                ig_note = f"{note} [ignored: agy 404 retry pause]".strip()
+                _record_supervisor_log(sup_state, decision_id=did, action=act, by=by, note=ig_note, at=now_ep)
+                sup_changed = True
+
+        if cancel_note is not None or files.cancel.exists():
+            base_c = _cancel_reason(files) or (f"Cancelled: {cancel_note}" if cancel_note else "Cancelled.")
+            return "cancel", f"{base_c} (during agy 404 retry pause; prior error: {short_404})"
+        if sup_changed:
+            upd_s: dict[str, Any] = {
+                "stall_minutes": sup_state["stall_minutes"],
+                "supervisor_log": list(sup_state["supervisor_log"]),
+            }
+            if sup_state.get("stall_minutes_changed_at") is not None:
+                upd_s["stall_minutes_changed_at"] = sup_state["stall_minutes_changed_at"]
+            _safe_sw_update(sw, force=True, **upd_s)
+        if saw_nudge:
+            _append_runner_log(files, "agy 404 retry pause woken early by supervisor nudge")
+            return "proceed", nudge_msg
+
+        now_m = time.monotonic()
+        rem = wait_end - now_m
+        if rem <= 0.0:
+            return "proceed", None
+        if now_m - last_hb >= 10.0:
+            last_hb = now_m
+            ok_hb = _safe_sw_update(
+                sw,
+                force=True,
+                waiting_for=(
+                    f"agy 404 NOT_FOUND; auto-retrying in {int(max(0, round(rem)))}s "
+                    f"(retry {turn_retry_num}/{max_retries})"
+                ),
+            )
+            if not ok_hb and sw.externally_terminated:
+                return "external", None
+        time.sleep(min(0.5, max(0.01, rem)))
+
+
 def _execute(
     spec: dict[str, Any],
     files: JobFiles,
@@ -3644,6 +3933,14 @@ def _execute(
     sw_init = sw.data
     job_attempt = int(sw_init.get("attempt") or 1)
     continues = int(sw_init.get("continues") or 0)
+    auto_retries = int(sw_init.get("auto_retries") or 0)
+    reopened_via_continue = (continue_state is not None)
+    agy_404_max_retries = _parse_nonneg_int_clamped(
+        rt.get("agy_404_retries"), DEFAULT_AGY_404_RETRIES, MAX_AGY_404_RETRIES,
+    )
+    max_continues_limit = _parse_nonneg_int_clamped(
+        rt.get("max_continues"), DEFAULT_MAX_CONTINUES, MAX_CONTINUES_CAP,
+    )
     attempts_list: list[dict[str, Any]] = [
         dict(a) for a in (sw_init.get("attempts") or []) if isinstance(a, dict)
     ]
@@ -3673,6 +3970,10 @@ def _execute(
     quota_terminal_error: Optional[str] = None
     prompt_override: Optional[str] = None
     pending_nudge_prompt: Optional[str] = None
+    turn_404_retries = 0
+    is_404_retry_turn = False
+    agy_404_exhausted = False
+    base_turn_prompt: str = default_agy_prompt(files.prompt)
 
     # Engine state (v1.6): `engine_now` = engine of the conversation in `tracker.conversation_id`;
     # `conversations` = {engine: conversation id} of this job (an engine switch keeps the other engine's id).
@@ -3728,6 +4029,12 @@ def _execute(
             job_attempt = int(pending_park["attempt"])
         if isinstance(pending_park.get("continues"), int) and not isinstance(pending_park.get("continues"), bool):
             continues = int(pending_park["continues"])
+        if isinstance(pending_park.get("auto_retries"), int) and not isinstance(pending_park.get("auto_retries"), bool):
+            auto_retries = int(pending_park["auto_retries"])
+        if "reopened_via_continue" in pending_park:
+            reopened_via_continue = bool(pending_park.get("reopened_via_continue"))
+        else:
+            reopened_via_continue = bool(sw_init.get("reopened_at") is not None)
         if isinstance(pending_park.get("attempts"), list) and pending_park["attempts"]:
             attempts_list = [dict(a) for a in pending_park["attempts"] if isinstance(a, dict)]
         if isinstance(pending_park.get("quota_started_at"), (int, float)):
@@ -3890,7 +4197,7 @@ def _execute(
 
         Returns True to proceed to the resumed `_run_attempt`, or False to break to terminal commit/exit.
         """
-        nonlocal park_resumes, parked_seconds_total, prompt_override, stop, last_park_context
+        nonlocal park_resumes, parked_seconds_total, prompt_override, active_prompt_file, stop, last_park_context
         nonlocal park_abort_error, externally_terminated, pending_park_resume_record, last_fallback_reason
 
         outcome_kind, detail = _poll_while_parked(
@@ -4017,6 +4324,7 @@ def _execute(
             return False
         # Fixed, model-free pointer prompt (never pass model-authored text in argv).
         prompt_override = build_park_resume_pointer_prompt(resume_file, files.prompt)
+        active_prompt_file = resume_file.name
         last_park_context = {
             "park_count": park_count,
             "park_resumes": park_resumes,
@@ -4142,7 +4450,7 @@ def _execute(
                     gate_msg = f"parked: quota ready ({wake_reason}); waiting {rem_gate:.0f}s for global resume gate (<=1/min)"
                     _safe_sw_update(
                         sw, force=True, status=JobStatus.PARKED.value,
-                        parked=_build_status_parked(pstate), waiting_for=gate_msg,
+                        parked=_build_status_parked(pstate), waiting_for=gate_msg, waiting=None,
                     )
                 time.sleep(min(_PARK_TICK_SLICE_S, max(0.05, rem_gate)))
 
@@ -4184,6 +4492,7 @@ def _execute(
                 sw, force=True, status=JobStatus.PARKED.value,
                 parked=_build_status_parked(pstate),
                 waiting_for=f"parked: quota ready ({wake_reason}); waiting {rem_wait:.0f}s for global resume gate (<=1/min)",
+                waiting=None,
             )
             time.sleep(min(_PARK_TICK_SLICE_S, max(0.05, rem_wait)))
 
@@ -4261,6 +4570,8 @@ def _execute(
                 prompt_override = None
             elif orig_pf.startswith("continue_"):
                 prompt_override = build_continue_pointer_prompt(files.dir / orig_pf, attempt=job_attempt)
+            elif orig_pf.startswith("park_resume_"):
+                prompt_override = build_park_resume_pointer_prompt(files.dir / orig_pf, files.prompt)
             elif orig_pf == "conv_lost_recovery.md":
                 prompt_override = (
                     f"The previous conversation was unavailable. Read the recovery instructions in the local "
@@ -4690,6 +5001,8 @@ def _execute(
                 "reason": "quota",
                 "attempt": job_attempt,
                 "continues": continues,
+                "auto_retries": auto_retries,
+                "reopened_via_continue": reopened_via_continue,
                 "attempts": list(attempts_list),
                 "conversation_id": q_conv,
                 "base_conversation_id": None if conv_lost_retried else (base_conversation_id or q_conv),
@@ -4786,6 +5099,8 @@ def _execute(
                     f"parked: waiting on "
                     f"{format_quota_summary({'group': q_group} if is_codex_q else None, reset_at=error_reset_at or backoff_until)}"
                 ),
+                "waiting": None,
+                "slot": None,
                 "active_tool": None,
                 "current_model": None,
                 "agy_pid": None,
@@ -4877,6 +5192,13 @@ def _execute(
         if continue_state is not None and not executed_agy:
             if not _remove_continue_state(files):
                 _append_runner_log(files, "warning: could not unlink continue_state.json before spawn")
+
+        if is_404_retry_turn:
+            is_404_retry_turn = False
+        else:
+            turn_404_retries = 0
+            agy_404_exhausted = False
+            base_turn_prompt = prompt_override or default_agy_prompt(files.prompt)
 
         pre_attempt_tool_calls = tracker.tool_calls
         pre_attempt_step_err_n = len(tracker.step_errors)
@@ -5044,6 +5366,188 @@ def _execute(
                     switch_restore = None  # the new engine is out of quota too: its own quota wait follows
                 elif _restore_failed_switch(err_blob or f"exit={returncode}"):
                     continue
+
+        # Automatic in-place retry on agy's transient `NOT_FOUND (code 404): Requested entity was not found.`
+        # Checked strictly on `result.error` (falling back to attempt stderr when `result` is absent or
+        # `result.error` is empty), never on recovered mid-turn step_errors, never on agent text, never on
+        # non-404 errors, and never on cancelled jobs.
+        res_err_404 = (
+            str(tracker.result.get("error") or "").strip()
+            if isinstance(tracker.result, dict) else ""
+        )
+        err_404_src = res_err_404 or part_err
+        if (
+            engine_now == ENGINE_AGY
+            and res_status != "SUCCESS"
+            and stop_kind is None
+            and is_agy_404_not_found(err_404_src)
+        ):
+            drained_c404 = _drain_cancel_decisions(files, sup_state)
+            if files.cancel.exists() or drained_c404 is not None:
+                tracker.result = None
+                stop = {
+                    "kind": "cancel",
+                    "reason": _cancel_reason(files) or (f"Cancelled: {drained_c404}" if drained_c404 else "Cancelled."),
+                    "nudge": None,
+                }
+                break
+            if (
+                agy_404_max_retries > 0
+                and turn_404_retries < agy_404_max_retries
+                and continues < max_continues_limit
+            ):
+                failed_at = _now()
+                delay_404 = float(_AGY_404_RETRY_DELAY_S)
+                _append_runner_log(
+                    files,
+                    f"agy 404 NOT_FOUND on attempt {job_attempt}; pausing {delay_404:.0f}s before auto-retry "
+                    f"({turn_404_retries + 1}/{agy_404_max_retries}, continues={continues}/{max_continues_limit})",
+                )
+                pause_kind, pause_detail = _sleep_agy_404_retry_pause(
+                    files,
+                    sw,
+                    sup_state,
+                    delay_s=delay_404,
+                    turn_retry_num=turn_404_retries + 1,
+                    max_retries=agy_404_max_retries,
+                    err_404_text=err_404_src,
+                )
+                if pause_kind == "external":
+                    externally_terminated = True
+                    break
+                if pause_kind == "cancel":
+                    tracker.result = None
+                    stop = {"kind": "cancel", "reason": pause_detail or "Cancelled.", "nudge": None}
+                    break
+                prev_attempt = job_attempt
+                archived_ok = _archive_failed_attempt_for_retry(
+                    files,
+                    spec,
+                    sw,
+                    tracker,
+                    prev_attempt=prev_attempt,
+                    err_text=err_404_src,
+                    stderr_text=part_err,
+                    engine_now=engine_now,
+                    failed_at=failed_at,
+                )
+                if archived_ok:
+                    new_attempt = prev_attempt + 1
+                    continues += 1
+                    auto_retries += 1
+                    turn_404_retries += 1
+                    if not attempts_list:
+                        attempts_list.append({
+                            "attempt": 1,
+                            "started_at": sw.data.get("started_at") or sw.data.get("created_at") or failed_at,
+                            "ended_at": failed_at,
+                            "status": JobStatus.FAILED.value,
+                            "outcome": None,
+                            "error": redact_emails(err_404_src)[:300],
+                            "tool_calls": int(tracker.tool_calls),
+                            "tokens": int(tracker.tokens),
+                            "executed": True,
+                            "engines": list(attempt_engines) or [engine_now],
+                            "engine": engine_now,
+                            "model": attempt_model,
+                            "auto_retry_reason": "agy_404_not_found",
+                        })
+                    else:
+                        prev_ent = next((a for a in reversed(attempts_list) if a.get("attempt") == prev_attempt), None)
+                        if prev_ent is not None:
+                            prev_ent["status"] = JobStatus.FAILED.value
+                            prev_ent["ended_at"] = failed_at
+                            prev_ent["error"] = redact_emails(err_404_src)[:300]
+                            prev_ent["tool_calls"] = int(tracker.tool_calls)
+                            prev_ent["tokens"] = int(tracker.tokens)
+                            prev_ent["executed"] = True
+                            prev_ent["auto_retry_reason"] = "agy_404_not_found"
+                    cont_file = files.dir / f"continue_{new_attempt}.md"
+                    retry_body = f"{AGY_404_RETRY_NOTE}\n\n{base_turn_prompt}"
+                    if pause_detail:
+                        clean_nm = " ".join(pause_detail.split())[:1000]
+                        retry_body = f'{retry_body}\n\nSupervisor message: "{clean_nm}"'
+                    cont_file_written = False
+                    try:
+                        cont_file.write_text(retry_body + "\n", encoding="utf-8", newline="\n")
+                        cont_file_written = True
+                    except OSError as exc:
+                        _append_runner_log(files, f"agy 404 auto-retry: could not write {cont_file.name}: {exc}")
+                    attempts_list.append({
+                        "attempt": new_attempt,
+                        "started_at": _now(),
+                        "ended_at": None,
+                        "status": JobStatus.RUNNING.value,
+                        "outcome": None,
+                        "error": None,
+                        "by": "auto",
+                        "note": "auto-retry after agy 404 NOT_FOUND",
+                        "auto_retry": True,
+                        "continue_file": cont_file.name if cont_file_written else None,
+                        "model": attempt_model,
+                        "engine": engine_now,
+                        "executed": False,
+                    })
+                    retry_conv = conv_to_resume or tracker.conversation_id
+                    if conv_to_resume and tracker.conversation_id and tracker.conversation_id != conv_to_resume:
+                        _append_runner_log(
+                            files,
+                            f"agy 404 auto-retry keeping targeted conversation {conv_to_resume} "
+                            f"(ignoring differing result conversation {tracker.conversation_id})",
+                        )
+                    tracker.conversation_id = retry_conv
+                    initial_resume_id = retry_conv
+                    tracker.reset_for_new_attempt()
+                    job_attempt = new_attempt
+                    wrote_attempt_marker = False
+                    executed_agy = False
+                    attempt_engines = []
+                    if cont_file_written:
+                        active_prompt_file = cont_file.name
+                    if len(retry_body) <= 2500 or not cont_file_written:
+                        prompt_override = retry_body[:2500]
+                    else:
+                        prompt_override = (
+                            f"{AGY_404_RETRY_NOTE} "
+                            f"{build_continue_pointer_prompt(cont_file, attempt=new_attempt)}"
+                        )
+                    sup_state["backstop_nudges"] = 0
+                    is_404_retry_turn = True
+                    agy_404_exhausted = False
+                    _append_runner_log(
+                        files,
+                        f"agy 404 auto-retry #{auto_retries} (turn retry {turn_404_retries}/{agy_404_max_retries}): "
+                        f"archived attempt {prev_attempt}, starting attempt {new_attempt} "
+                        f"(conv={retry_conv or 'new'})",
+                    )
+                    _safe_sw_update(
+                        sw,
+                        force=True,
+                        attempt=job_attempt,
+                        continues=continues,
+                        auto_retries=auto_retries,
+                        attempts=list(attempts_list),
+                        tool_calls=0,
+                        tool_errors=0,
+                        tokens=0,
+                        recent_trace=[],
+                        active_tool=None,
+                        waiting=None,
+                        waiting_for=(
+                            f"retrying after agy 404 NOT_FOUND "
+                            f"(attempt {job_attempt}, auto-retry #{auto_retries})"
+                        ),
+                        supervisor_log=list(sup_state["supervisor_log"]) if sup_state["supervisor_log"] else [],
+                    )
+                    continue
+            else:
+                if turn_404_retries > 0:
+                    agy_404_exhausted = True
+                elif agy_404_max_retries > 0 and continues >= max_continues_limit:
+                    _append_runner_log(
+                        files,
+                        f"agy 404 auto-retry skipped: max_continues reached ({continues}/{max_continues_limit})",
+                    )
 
         # If a switched-model park/continue resume fails without SUCCESS and without running any tools (excluding
         # auth/quota/conversation-lost errors where retrying on the original model cannot help), fall back
@@ -5316,6 +5820,8 @@ def _execute(
                     "kind": "remote",
                     "attempt": job_attempt,
                     "continues": continues,
+                    "auto_retries": auto_retries,
+                    "reopened_via_continue": reopened_via_continue,
                     "attempts": list(attempts_list),
                     "conversation_id": tracker.conversation_id,
                     "base_conversation_id": base_conversation_id or tracker.conversation_id,
@@ -5445,6 +5951,8 @@ def _execute(
                 park_status_fields: dict[str, Any] = {
                     "status": JobStatus.PARKED.value,
                     "waiting_for": f"parked: waiting on {summarize_wait_for(norm_park['wait_for'], {})}",
+                    "waiting": None,
+                    "slot": None,
                     "active_tool": None,
                     "current_model": None,
                     "agy_pid": None,
@@ -5602,6 +6110,12 @@ def _execute(
         status, error = _final_status(stop, tracker, attempt_stderr, returncode, files, engine_now)
         if error:
             error = redact_emails(error)
+    if status == JobStatus.FAILED and agy_404_exhausted:
+        hint_404 = (
+            "repeated 404 on this conversation — submit the brief under a new session_key "
+            "pointing at the earlier report"
+        )
+        error = f"{error} ({hint_404})" if error else hint_404
     if status == JobStatus.FAILED and last_park_context is not None and error and _CONV_LOST_RE.search(error):
         error = f"[park_resume_lost] {error}"
 
@@ -5680,7 +6194,7 @@ def _execute(
     final_conv_id = tracker.conversation_id or base_conversation_id
 
     resolution_kwargs: Optional[dict[str, Any]] = None
-    if job_attempt > 1 and not disk_terminal and status == JobStatus.SUCCESS:
+    if reopened_via_continue and not disk_terminal and status == JobStatus.SUCCESS:
         cand_st = dict(sw.data, status=status.value, attempt=job_attempt, continues=continues)
         cand_full = {"status": status.value, "attempt": job_attempt, "report": report, "verification": verification}
         if is_clean_success(files, cand_st, cand_full):
@@ -5729,6 +6243,8 @@ def _execute(
     if attempts_final:
         commit_fields["attempts"] = normalize_attempts(
             attempts_final, submitted_model=spec["model"], current_model=commit_fields.get("model"), rt=rt)
+    if auto_retries > 0:
+        commit_fields["auto_retries"] = auto_retries
     if quota_resumes > 0:
         commit_fields["quota_resumes"] = quota_resumes
     if quota_seconds_total > 0:
@@ -5795,7 +6311,7 @@ def _execute(
             else:
                 cur_s = sessions.get(spec["session_key"])
                 other_s = cur_s.get("last_job_id") if isinstance(cur_s, dict) else None
-                if job_attempt > 1 and other_s and other_s != spec["job_id"]:
+                if reopened_via_continue and other_s and other_s != spec["job_id"]:
                     _append_runner_log(
                         files,
                         f"sessions.json upsert skipped after continue: session already advanced by {other_s}",
@@ -5804,7 +6320,7 @@ def _execute(
                     sessions.upsert(
                         spec["session_key"], final_conv_id, spec["model"], spec["workspace_dir"],
                         spec["job_id"], status.value, expected_conversation_id=expected_conv,
-                        increment_turn=(job_attempt == 1),
+                        increment_turn=(not reopened_via_continue),
                         **_sess_kw(),
                     )
         except (OSError, TimeoutError) as exc:
@@ -5981,7 +6497,8 @@ def _final_status(stop: dict[str, Any], tracker: StreamTracker, stderr_text: str
 
 def write_full_result(files: JobFiles, spec: dict[str, Any], status: dict[str, Any],
                       tracker: Optional[StreamTracker], report: Optional[dict[str, Any]],
-                      stderr_text: str = "", verification: Optional[dict[str, Any]] = None) -> None:
+                      stderr_text: str = "", verification: Optional[dict[str, Any]] = None,
+                      *, output_path: Optional[Path] = None) -> None:
     """Final payload. Top-level keys are ordered by importance for the coordinator (truncation keeps
     job_id/status/full_result_file/job_dir and drops low-value keys first)."""
     result = (tracker.result if tracker else None) or {}
@@ -6008,6 +6525,8 @@ def write_full_result(files: JobFiles, spec: dict[str, Any], status: dict[str, A
         payload["token_usage"] = dict(status["token_usage"])
     if status.get("continues"):
         payload["continues"] = int(status["continues"])
+    if status.get("auto_retries"):
+        payload["auto_retries"] = int(status["auto_retries"])
     if isinstance(status.get("attempts"), list) and status["attempts"]:
         payload["attempts"] = normalize_attempts(
             status["attempts"], submitted_model=spec.get("model"), current_model=status.get("model"),
@@ -6098,8 +6617,9 @@ def write_full_result(files: JobFiles, spec: dict[str, Any], status: dict[str, A
     if tracker and tracker.history:
         payload["tool_history"] = tracker.history  # full list; dropped from the compact view first
     payload["job_dir"] = str(files.dir)
-    payload["full_result_file"] = str(files.full_result)
-    atomic_write_json(files.full_result, payload)
+    dest = output_path if output_path is not None else files.full_result
+    payload["full_result_file"] = str(dest)
+    atomic_write_json(dest, payload)
 
 
 def _elapsed(status: dict[str, Any]) -> Optional[float]:
@@ -6149,7 +6669,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             _remove_continue_state(files)
             err_msg = redact_emails(f"Runner interrupted: {type(exc).__name__}: {exc}")
             st.setdefault("tool_version", ztc_workfusion.__version__)
-            st.update(status=JobStatus.FAILED.value, finished_at=_now(), parked=None, error=err_msg)
+            st.update(
+                status=JobStatus.FAILED.value, finished_at=_now(), parked=None, slot=None, waiting=None, error=err_msg,
+            )
             if c_active:
                 st["continues"] = max(0, int(st.get("continues") or 1) - 1)
             fin_att = _finalize_attempts_list(
@@ -6180,7 +6702,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             _clear_recover_stamp(files)
             err_msg = redact_emails(f"Runner crashed: {type(exc).__name__}: {exc}")
             st.setdefault("tool_version", ztc_workfusion.__version__)
-            st.update(status=JobStatus.FAILED.value, finished_at=_now(), parked=None, error=err_msg)
+            st.update(
+                status=JobStatus.FAILED.value, finished_at=_now(), parked=None, slot=None, waiting=None, error=err_msg,
+            )
             if c_active:
                 st["continues"] = max(0, int(st.get("continues") or 1) - 1)
             fin_att = _finalize_attempts_list(
