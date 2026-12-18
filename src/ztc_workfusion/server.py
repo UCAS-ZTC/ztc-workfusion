@@ -60,11 +60,26 @@ def build_instructions(cfg: WorkfusionConfig) -> str:
         )
     if cfg.codex_models:
         rec = RECOMMENDED_CODEX_MODEL if RECOMMENDED_CODEX_MODEL in cfg.codex_models else cfg.codex_models[0]
+        if cfg.codex_models == (RECOMMENDED_CODEX_MODEL,):
+            models_clause = (
+                f"the model id {rec!r} (the default and the only GPT model allowed by default; other floor-passing "
+                "ids require ZTC_WF_CODEX_MODELS) runs the job on the OpenAI Codex CLI (ChatGPT account) instead "
+                "of Gemini (the suffix is the reasoning effort; nothing weaker than the floor is accepted)."
+            )
+        elif len(cfg.codex_models) == 1:
+            models_clause = (
+                f"the model id {rec!r} runs the job on the OpenAI Codex CLI (ChatGPT account) instead of Gemini; "
+                f"use {rec!r} for GPT (the suffix is the reasoning effort; nothing weaker than the floor is accepted)."
+            )
+        else:
+            models_clause = (
+                f"the model ids {', '.join(repr(m) for m in cfg.codex_models)} run the job on the OpenAI Codex CLI "
+                f"(ChatGPT account) instead of Gemini; use {rec!r} by default for GPT (the suffix is the reasoning "
+                "effort; nothing weaker than the floor is accepted)."
+            )
         codex_part = (
-            "GPT engine (v1.6): the model ids "
-            f"{', '.join(repr(m) for m in cfg.codex_models)} run the job on the OpenAI Codex CLI (ChatGPT account) "
-            f"instead of Gemini; use {rec!r} by default for GPT (the suffix is the reasoning effort; nothing weaker "
-            "is accepted). Pick GPT when Gemini is out of quota or when you want GPT for a task; everything else "
+            f"GPT engine (v1.6.3): {models_clause} Pick GPT when Gemini is out of quota or when you want GPT for a "
+            "task; everything else "
             "(brief, wait_command, verification, parks, continue/nudge/unpark, session_key) works the same and "
             "results carry `engine` and `token_usage`. GPT runs ONE job at a time machine-wide (the ChatGPT quota "
             "is small): further GPT jobs wait QUEUED, without stall alerts, until it is free. To move a Gemini job "
@@ -276,8 +291,8 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
             workspace_dir: Local working directory (agy cwd). Default: ZTC_WF_DEFAULT_WORKSPACE.
             model: 'gemini-4-neon-xhigh' for any non-trivial engineering task (may run for hours; there is no time
                 limit, only the 30-minute stall alert by default), 'gemini-4-neon-high' for small mechanical edits.
-                GPT (v1.6): 'gpt-6.3-astra-high' (default choice for GPT), 'gpt-6.3-astra-xhigh',
-                'gpt-6.2-sol-high' or 'gpt-6.2-sol-xhigh' run the job on the OpenAI Codex CLI (engine 'codex';
+                GPT (v1.6.3): 'gpt-6.3-astra-xhigh' (default and the only GPT model allowed by default; other
+                floor-passing ids require ZTC_WF_CODEX_MODELS) runs the job on the OpenAI Codex CLI (engine 'codex';
                 one GPT job at a time machine-wide, others wait QUEUED; own quota group 'codex'). Use GPT when
                 Gemini is out of quota or when GPT is wanted for the task.
             session_key: Workstream name (e.g. "exp-a"). Same key = the agent resumes its previous conversation;
@@ -409,9 +424,9 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
             message_file: For `continue` only: path to a UTF-8 file (<= 128 KiB, inside `workspace_dir` or
                 `job_dir` via MCP) containing continuation instructions (mutually exclusive with `message`).
             model: For `continue` only: optional allowed model override (`gemini-4-neon-high` /
-                `gemini-4-neon-xhigh`, or a GPT id: `gpt-6.3-astra-high` (default for GPT), `gpt-6.3-astra-xhigh`,
-                `gpt-6.2-sol-high`, `gpt-6.2-sol-xhigh`). Same engine: falls back to the original model if the CLI
-                rejects switching. Other engine: engine handover (see above).
+                `gemini-4-neon-xhigh`, or the GPT id `gpt-6.3-astra-xhigh` — the default and only GPT model allowed
+                by default unless widened within the floor via `ZTC_WF_CODEX_MODELS`). Same engine: falls back to
+                the original model if the CLI rejects switching. Other engine: engine handover (see above).
             allow_scope_overlap: For `continue` only: override refusal when `write_scope` overlaps an active job.
         """
         _, payload = await manager.supervise_task(

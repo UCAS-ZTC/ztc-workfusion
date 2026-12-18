@@ -24,7 +24,7 @@ import ztc_workfusion
 from . import claude_origin
 from .agy_runner import build_prompt_document, normalize_fuse_mode, probe_agy_version
 from .codex_runner import codex_version_tuple, probe_codex_login, probe_codex_version
-from .engines import ENGINE_AGY, ENGINE_CODEX, MIN_CODEX_VERSION, normalize_attempts, status_models
+from .engines import ENGINE_AGY, ENGINE_CODEX, MIN_CODEX_VERSION, RECOMMENDED_CODEX_MODEL, normalize_attempts, status_models
 from .brief_templates import expand_brief_template
 from .colab import (colab_cli_available, colab_status_summary, freeze_policy_on_submit,
                     job_cu_spent, job_has_active_runtimes, policy_to_runtime_dict,
@@ -1711,6 +1711,23 @@ class JobManager:
                     continue
                 # Kill any surviving orphan agy child before spawning replacement runner.
                 kill_if_same(st.get("agy_pid"), st.get("agy_identity"))
+                # Refresh frozen codex_models when the current allowed list changed (e.g. v1.6.2 -> v1.6.3)
+                # so the recovered runner upgrades any disallowed old codex model on wake.
+                if isinstance(sp_obj, dict) and isinstance(sp_obj.get("runtime"), dict):
+                    rt_old = sp_obj["runtime"]
+                    cur_cdx = list(self.config.codex_models)
+                    cur_ver = ztc_workfusion.__version__
+                    old_ver = rt_old.get("codex_models_version") or sp_obj.get("server_version")
+                    if rt_old.get("codex_models") != cur_cdx or (
+                        not rt_old.get("codex_models_version") and is_version_older(old_ver, "1.6.3") is True
+                    ):
+                        try:
+                            rt_new = dict(rt_old)
+                            rt_new["codex_models"] = cur_cdx
+                            rt_new["codex_models_version"] = cur_ver
+                            atomic_write_json(files.spec, {**sp_obj, "runtime": rt_new})
+                        except OSError:
+                            pass
                 try:
                     atomic_write_json(files.recover_stamp, {
                         "spawned_at": round(now, 2),
@@ -2013,9 +2030,26 @@ class JobManager:
         st_pre = read_status(files)
         job_engine = str(st_pre.get("engine") or spec.get("engine") or ENGINE_AGY)
         sticky_model = st_pre.get("engine_model") if isinstance(st_pre.get("engine_model"), str) else None
-        if chosen_model is None and sticky_model and sticky_model in self.config.all_models:
-            chosen_model = sticky_model  # a job moved to another engine stays there unless a model is given
+        upgraded_codex_from: Optional[str] = None
+        if chosen_model is None and sticky_model:
+            if sticky_model in self.config.all_models:
+                chosen_model = sticky_model  # a job moved to another engine stays there unless a model is given
+            elif self.config.engine_for(sticky_model) == ENGINE_CODEX or job_engine == ENGINE_CODEX:
+                # Old codex handover whose model is no longer in the current allowed codex list:
+                # stay on codex and upgrade to RECOMMENDED_CODEX_MODEL instead of reverting to agy.
+                upgraded_codex_from = sticky_model
+                chosen_model = RECOMMENDED_CODEX_MODEL
         target_engine = self.config.engine_for(chosen_model or spec.get("model"))
+        if chosen_model is None and target_engine == ENGINE_CODEX:
+            spec_m = str(spec.get("model") or "").strip()
+            if spec_m and spec_m not in self.config.codex_models:
+                upgraded_codex_from = spec_m
+                chosen_model = RECOMMENDED_CODEX_MODEL
+        if upgraded_codex_from:
+            warnings.append(
+                f"Codex model {upgraded_codex_from!r} is not in current allowed codex models; "
+                f"continuing on {chosen_model!r} instead."
+            )
         if target_engine == ENGINE_CODEX:
             cdx_problem = await self._codex_preflight()
             if cdx_problem:
@@ -2471,20 +2505,33 @@ class JobManager:
                                     "codex_backoff_level": park_snap.get("codex_backoff_level"),
                                 }
                             cstate_obj["handover"] = ho_obj
+                        if upgraded_codex_from:
+                            cstate_obj["upgraded_codex_model_from"] = upgraded_codex_from
                         # The runner validates the continue model against spec.json's frozen runtime: a job
-                        # submitted before codex was configured (e.g. under v1.5) gets the current codex settings.
-                        if chosen_model:
+                        # submitted before codex was configured (e.g. under v1.5) or before codex_models changed
+                        # (e.g. v1.6.2 -> v1.6.3) gets the current codex settings.
+                        if chosen_model or target_engine == ENGINE_CODEX:
                             rt_old = spec.get("runtime") if isinstance(spec.get("runtime"), dict) else {}
+                            cur_cdx = list(self.config.codex_models)
                             frozen_models = set(rt_old.get("allowed_models") or []) | set(rt_old.get("codex_models") or [])
-                            needs_rt = chosen_model not in frozen_models or (
-                                target_engine == ENGINE_CODEX and not rt_old.get("codex_argv"))
+                            needs_rt = (
+                                (bool(chosen_model) and chosen_model not in frozen_models)
+                                or (target_engine == ENGINE_CODEX and (
+                                    not rt_old.get("codex_argv")
+                                    or rt_old.get("codex_models") != cur_cdx
+                                    or not rt_old.get("codex_models_version")
+                                ))
+                            )
                             if needs_rt:
                                 cur_rt = self._runtime()
                                 rt_new = dict(rt_old)
                                 for rk in ("codex_argv", "codex_models", "codex_max_concurrent",
                                            "codex_account_lock"):
                                     rt_new[rk] = cur_rt.get(rk)
-                                if chosen_model not in set(rt_new.get("allowed_models") or []) | set(rt_new.get("codex_models") or []):
+                                rt_new["codex_models_version"] = ztc_workfusion.__version__
+                                if chosen_model and target_engine != ENGINE_CODEX and chosen_model not in (
+                                    set(rt_new.get("allowed_models") or []) | set(rt_new.get("codex_models") or [])
+                                ):
                                     rt_new["allowed_models"] = list(cur_rt.get("allowed_models") or [])
                                 atomic_write_json(files.spec, {**spec, "runtime": rt_new})
                         atomic_write_json(files.continue_state, cstate_obj)

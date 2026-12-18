@@ -22,7 +22,8 @@ from ztc_workfusion.codex_runner import (CodexEventTranslator, build_codex_comma
                                          parse_codex_login_status, parse_codex_report, toml_str,
                                          unwrap_shell_command)
 from ztc_workfusion.config import WorkfusionConfig
-from ztc_workfusion.engines import (engine_for_model, normalize_attempts, parse_codex_models, split_codex_model,
+from ztc_workfusion.engines import (DEFAULT_CODEX_EFFORT, DEFAULT_CODEX_MODELS, RECOMMENDED_CODEX_MODEL,
+                                   engine_for_model, normalize_attempts, parse_codex_models, split_codex_model,
                                    status_models)
 from ztc_workfusion.fsutil import atomic_write_json, read_json
 from ztc_workfusion.job_manager import JobManager
@@ -133,12 +134,30 @@ def test_engine_selection_and_whitelist(tmp_path: Path, monkeypatch: pytest.Monk
     assert engine_for_model("gemini-4-neon-high") == "agy"
     assert engine_for_model("gpt-5.5-high") == "codex"
     assert engine_for_model("my-model", codex_models=("my-model",)) == "codex"
-    # model floor: only gpt-6.3-astra / gpt-6.2-sol with effort high / xhigh; the env can only narrow the list
+    # model floor: only gpt-6.3-astra / gpt-6.2-sol with effort high / xhigh; default allows ONLY gpt-6.3-astra-xhigh
+    assert DEFAULT_CODEX_MODELS == ("gpt-6.3-astra-xhigh",)
+    assert RECOMMENDED_CODEX_MODEL == "gpt-6.3-astra-xhigh"
+    assert DEFAULT_CODEX_EFFORT == "xhigh"
+    assert parse_codex_models(None) == ("gpt-6.3-astra-xhigh",)
     assert parse_codex_models(" gpt-6.2-sol-high, ,gpt-6.2-sol-high,b x,gpt-6.3-astra-xhigh,gpt-6-luna-high,"
                               "gpt-6.3-astra-low,gpt-6.3-astra ", default=()) == ("gpt-6.2-sol-high",
                                                                                   "gpt-6.3-astra-xhigh")
-    assert WorkfusionConfig.__dataclass_fields__["codex_models"].default == (
-        "gpt-6.3-astra-high", "gpt-6.3-astra-xhigh", "gpt-6.2-sol-high", "gpt-6.2-sol-xhigh")
+    assert WorkfusionConfig.__dataclass_fields__["codex_models"].default == ("gpt-6.3-astra-xhigh",)
+    # Default config refuses gpt-6.3-astra-high with a clear message naming the allowed id.
+    default_cfg = WorkfusionConfig.from_env()
+    assert default_cfg.codex_models == ("gpt-6.3-astra-xhigh",)
+    assert default_cfg.all_models == ("gemini-4-neon-high", "gemini-4-neon-xhigh", "gpt-6.3-astra-xhigh")
+    assert default_cfg.validate_model("gpt-6.3-astra-xhigh") == "gpt-6.3-astra-xhigh"
+    with pytest.raises(ValueError, match="gpt-6.3-astra-xhigh"):
+        default_cfg.validate_model("gpt-6.3-astra-high")
+    # Env widening still works within the floor, and still drops below-floor ids.
+    monkeypatch.setenv("ZTC_WF_CODEX_MODELS", "gpt-6.3-astra-high,gpt-6.3-astra-xhigh,gpt-6.2-sol-high,gpt-6-luna-high")
+    widened_cfg = WorkfusionConfig.from_env()
+    assert widened_cfg.codex_models == ("gpt-6.3-astra-high", "gpt-6.3-astra-xhigh", "gpt-6.2-sol-high")
+    assert widened_cfg.validate_model("gpt-6.3-astra-high") == "gpt-6.3-astra-high"
+    with pytest.raises(ValueError, match="strictly allows only"):
+        widened_cfg.validate_model("gpt-6-luna-high")
+    monkeypatch.delenv("ZTC_WF_CODEX_MODELS", raising=False)
     weak = _make_config(tmp_path, codex_models=("gpt-6-luna-high", GPT_H))
     assert weak.codex_models == (GPT_H,)
     with pytest.raises(ValueError):
@@ -861,7 +880,9 @@ def test_codex_exec_enforces_floor_and_isolation(tmp_path: Path, codex_env: dict
 
     got = enforce_codex_args(["exec", "--json", "-s", "read-only", "--ephemeral", "-o", "last.txt", "-"],
                              cwd=str(tmp_path))
-    assert got[got.index("-m") + 1] == "gpt-6.3-astra" and 'model_reasoning_effort="high"' in got
+    assert got[got.index("-m") + 1] == "gpt-6.3-astra" and 'model_reasoning_effort="xhigh"' in got
+    no_eff = enforce_codex_args(["exec", "-m", "gpt-6.3-astra", "-"], cwd=str(tmp_path))
+    assert no_eff[no_eff.index("-m") + 1] == "gpt-6.3-astra" and 'model_reasoning_effort="xhigh"' in no_eff
     assert got.count("--skip-git-repo-check") == 1 and "--ignore-user-config" in got and "--ignore-rules" in got
     assert {got[i + 1] for i, t in enumerate(got) if t == "--disable"} >= {"hooks", "plugins", "apps", "remote_plugin"}
     assert any(t.startswith("projects=") for t in got) and got[-1] == "-"
@@ -895,6 +916,7 @@ def test_codex_exec_enforces_floor_and_isolation(tmp_path: Path, codex_env: dict
     assert run.returncode == 0, run.stderr
     call = _calls(codex_env["log"])[-1]
     assert call["stdin"] == "the prompt" and call["argv"][call["argv"].index("-m") + 1] == "gpt-6.3-astra"
+    assert 'model_reasoning_effort="xhigh"' in call["argv"]
     assert call["env"]["OPENAI_API_KEY"] is None
     assert '"type": "turn.completed"' in run.stdout or '"turn.completed"' in run.stdout
     bad_run = _codex_exec_run(tmp_path, ["--", "exec", "-m", "gpt-6-luna", "-"])
@@ -948,7 +970,7 @@ async def test_mcp_tool_schema_and_instructions_list_the_gpt_models(tmp_path: Pa
     from ztc_workfusion.server import build_instructions, create_server
 
     cfg = _make_config(tmp_path, codex_models=WorkfusionConfig.__dataclass_fields__["codex_models"].default)
-    gpt = {"gpt-6.3-astra-high", "gpt-6.3-astra-xhigh", "gpt-6.2-sol-high", "gpt-6.2-sol-xhigh"}
+    expected = {"gemini-4-neon-high", "gemini-4-neon-xhigh", "gpt-6.3-astra-xhigh"}
     mcp, _mgr = create_server(cfg)
     tools = {t.name: t for t in await mcp.list_tools()}
     for name, field_names in (("wf_submit_task", ("model", "park_resume_model")), ("wf_supervise_task", ("model",))):
@@ -956,8 +978,119 @@ async def test_mcp_tool_schema_and_instructions_list_the_gpt_models(tmp_path: Pa
         for fname in field_names:
             prop = (schema.get("properties") or {})[fname]
             vals = _enum_values(prop) | _enum_values({k: v for k, v in schema.items() if k == "$defs"})
-            assert gpt <= vals and {"gemini-4-neon-high", "gemini-4-neon-xhigh"} <= vals, (name, fname, vals)
-            assert "gpt-6-luna-high" not in vals
+            assert vals == expected, (name, fname, vals)
+        desc = getattr(tools[name], "description", "") or ""
+        assert "gpt-6.3-astra-xhigh" in desc and "gpt-6.3-astra-high" not in desc
     text = build_instructions(cfg)
-    assert "gpt-6.3-astra-high" in text and "ONE job at a time" in text and "action='continue'" in text
+    assert "gpt-6.3-astra-xhigh" in text and "gpt-6.3-astra-high" not in text
+    assert "ONE job at a time" in text and "action='continue'" in text
     assert "Gemini is out of quota" in text
+
+
+async def test_old_codex_job_continue_upgrades_model_and_refuses_explicit_old_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, codex_env: dict[str, Path]
+) -> None:
+    old_id = "gpt-6.3-astra-high"
+    # 1. Submit an old job under a widened config allowing gpt-6.3-astra-high (ends partial so continue is legal).
+    monkeypatch.setenv("FAKE_CODEX_OUTCOME", "partial")
+    old_mgr = JobManager(_make_config(tmp_path, codex_models=(old_id, GPT_X)))
+    sub = await old_mgr.submit_task("OldCodex", "Do part 1.", model=old_id, ssh_hosts=[], fuse_review="off")
+    jid = sub["job_id"]
+    r1 = await old_mgr.poll_task(jid, wait_seconds=30)
+    assert r1["status"] == "SUCCESS" and r1["model"] == old_id, r1
+    first_call = _calls(codex_env["log"])[-1]
+    assert 'model_reasoning_effort="high"' in first_call["argv"]
+
+    # 2. Switch to v1.6.3 default config (only gpt-6.3-astra-xhigh allowed by default).
+    new_mgr = JobManager(_make_config(tmp_path, codex_models=DEFAULT_CODEX_MODELS))
+    with pytest.raises(ValueError, match="gpt-6.3-astra-xhigh"):
+        await new_mgr.submit_task("RefusedNew", "Nope.", model=old_id, ssh_hosts=[], fuse_review="off")
+    bad_ok, bad_pay = await new_mgr.supervise_task(jid, action="continue", message="Retry.", model=old_id)
+    assert not bad_ok and "gpt-6.3-astra-xhigh" in bad_pay["error"]
+
+    # 3. Continuing the old job without an explicit model upgrades to RECOMMENDED_CODEX_MODEL and succeeds.
+    monkeypatch.setenv("FAKE_CODEX_OUTCOME", "success")
+    ok, pay = await new_mgr.supervise_task(jid, action="continue", message="Finish cleanly.")
+    assert ok, pay
+    assert pay["model"] == RECOMMENDED_CODEX_MODEL
+    r2 = await new_mgr.poll_task(jid, wait_seconds=30)
+    assert r2["status"] == "SUCCESS" and r2["engine"] == "codex", r2
+    assert r2["model"] == RECOMMENDED_CODEX_MODEL and r2["submitted_model"] == old_id
+    second_call = _calls(codex_env["log"])[-1]
+    assert second_call["argv"][:2] == ["exec", "resume"]
+    assert second_call["argv"][second_call["argv"].index("-m") + 1] == "gpt-6.3-astra"
+    assert 'model_reasoning_effort="xhigh"' in second_call["argv"]
+    files = JobFiles(Path(sub["job_dir"]))
+    st = read_status(files)
+    assert st["model"] == RECOMMENDED_CODEX_MODEL and st["submitted_model"] == old_id
+    assert st["attempts"][-1]["model"] == RECOMMENDED_CODEX_MODEL
+    rlog = files.runner_log.read_text(encoding="utf-8")
+    assert old_id in rlog and RECOMMENDED_CODEX_MODEL in rlog
+
+
+async def test_old_codex_job_park_wake_and_cross_engine_handover_upgrade_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, codex_env: dict[str, Path]
+) -> None:
+    from ztc_workfusion.process_utils import kill_if_same
+
+    old_id = "gpt-6.3-astra-high"
+    # (a) Old codex job parked in a quota wait under v1.6.2, recovered and woken under default v1.6.3 config.
+    monkeypatch.setenv("FAKE_CODEX_MODE", "quota")
+    monkeypatch.setenv("FAKE_CODEX_QUOTA_MSG", "exceeded retry limit, last status: 429 Too Many Requests")
+    old_mgr = JobManager(_make_config(tmp_path, codex_models=(old_id, GPT_X)))
+    _fast_runtime(old_mgr, monkeypatch)
+    sub = await old_mgr.submit_task("OldParkedCodex", "Hit limit.", model=old_id, ssh_hosts=[], fuse_review="off")
+    jid = sub["job_id"]
+    files = JobFiles(Path(sub["job_dir"]))
+    await _wait_status(old_mgr, jid, lambda p: p.get("status") == "PARKED" and (p.get("parked") or {}).get("kind") == "quota")
+    st_park = read_status(files)
+    kill_if_same(st_park.get("runner_pid"), st_park.get("runner_identity"))
+    await asyncio.sleep(0.3)
+    # Mark spec as v1.6.2 so recovery exercises the real upgrade path.
+    sp = read_json(files.spec)
+    sp["server_version"] = "1.6.2"
+    atomic_write_json(files.spec, sp)
+
+    monkeypatch.setenv("FAKE_CODEX_MODE", "success")
+    new_mgr = JobManager(_make_config(tmp_path, codex_models=DEFAULT_CODEX_MODELS))
+    rec = new_mgr.recover_parked_jobs([jid])
+    assert jid in rec["recovered"], rec
+    await asyncio.sleep(0.3)
+    unp_ok, unp_pay = await new_mgr.supervise_task(jid, action="unpark", message="Quota back.")
+    assert unp_ok, unp_pay
+    res = await new_mgr.poll_task(jid, wait_seconds=30)
+    assert res["status"] == "SUCCESS" and res["engine"] == "codex", res
+    assert res["model"] == RECOMMENDED_CODEX_MODEL and res["submitted_model"] == old_id
+    wake_call = _calls(codex_env["log"])[-1]
+    assert wake_call["argv"][wake_call["argv"].index("-m") + 1] == "gpt-6.3-astra"
+    assert 'model_reasoning_effort="xhigh"' in wake_call["argv"]
+    st_done = read_status(files)
+    assert st_done["model"] == RECOMMENDED_CODEX_MODEL and st_done["submitted_model"] == old_id
+    rlog = files.runner_log.read_text(encoding="utf-8")
+    assert old_id in rlog and RECOMMENDED_CODEX_MODEL in rlog
+
+    # (b) Cross-engine handover: Gemini -> old gpt-6.3-astra-high, then continue(model=None) under v1.6.3 default
+    # must stay on codex and upgrade to gpt-6.3-astra-xhigh instead of reverting to Gemini.
+    monkeypatch.setenv("FAKE_AGY_MODE", "report_failed")
+    sub2 = await old_mgr.submit_task("OldHandover", "Start on Gemini.", model="gemini-4-neon-high",
+                                     ssh_hosts=[], fuse_review="off")
+    jid2 = sub2["job_id"]
+    await old_mgr.poll_task(jid2, wait_seconds=30)
+    monkeypatch.setenv("FAKE_CODEX_MODE", "success")
+    monkeypatch.setenv("FAKE_CODEX_OUTCOME", "partial")
+    ok_ho, pay_ho = await old_mgr.supervise_task(jid2, action="continue", message="Move to GPT.", model=old_id)
+    assert ok_ho, pay_ho
+    r_ho = await old_mgr.poll_task(jid2, wait_seconds=30)
+    assert r_ho["status"] == "SUCCESS" and r_ho["engine"] == "codex" and r_ho["model"] == old_id
+
+    monkeypatch.setenv("FAKE_CODEX_OUTCOME", "success")
+    ok_c, pay_c = await new_mgr.supervise_task(jid2, action="continue", message="Keep going on GPT.")
+    assert ok_c, pay_c
+    assert pay_c["engine"] == "codex" and pay_c["model"] == RECOMMENDED_CODEX_MODEL
+    r_c = await new_mgr.poll_task(jid2, wait_seconds=30)
+    assert r_c["status"] == "SUCCESS" and r_c["engine"] == "codex", r_c
+    assert r_c["model"] == RECOMMENDED_CODEX_MODEL and r_c["submitted_model"] == "gemini-4-neon-high"
+    files2 = JobFiles(Path(sub2["job_dir"]))
+    st2 = read_status(files2)
+    assert st2["model"] == RECOMMENDED_CODEX_MODEL and st2["engine_model"] == RECOMMENDED_CODEX_MODEL
+    assert old_id in files2.runner_log.read_text(encoding="utf-8")

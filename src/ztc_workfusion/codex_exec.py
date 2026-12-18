@@ -4,8 +4,8 @@
 
 1. Takes the machine-wide account lock (the same lock ztc-workfusion's codex jobs hold), so codex never runs
    twice at once on the account (the ChatGPT quota is small). While it waits it prints one line to stderr.
-2. Enforces the model floor (`engines.CODEX_ALLOWED_BASES` x `CODEX_ALLOWED_EFFORTS`): no `-m` -> the
-   default `gpt-6.3-astra` with effort `high`; an `-m` outside the floor, or an effort other than high/xhigh,
+2. Enforces the model floor (`engines.CODEX_ALLOWED_BASES` x `CODEX_ALLOWED_EFFORTS`): no `-m` / effort -> the
+   default `gpt-6.3-astra` with effort `xhigh`; an `-m` outside the floor, or an effort other than high/xhigh,
    is refused before codex starts.
 3. Adds the worker isolation flags (user config/rules ignored, hooks and account connectors/plugins off, the
    working directory trusted in memory so nothing is written to the user's config.toml).

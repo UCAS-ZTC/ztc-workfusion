@@ -55,7 +55,8 @@ from .config import (AGY_DEFAULT_MCP_TIMEOUT_S, ALLOWED_MODELS, BACKSTOP_CPU_THR
                      mcp_timeout_from_servers, normalize_priority_safe, read_mcp_servers)
 from .diagnostics import ProcessActivityTracker, collect_diagnostics
 from .engines import (DEFAULT_CODEX_MAX_CONCURRENT, ENGINE_AGY, ENGINE_CODEX, MAX_CODEX_CONCURRENT_CAP,
-                      codex_model_allowed, engine_for_runtime, normalize_attempts)
+                      RECOMMENDED_CODEX_MODEL, codex_model_allowed, engine_for_runtime, normalize_attempts,
+                      parse_codex_models)
 from .fsutil import FileLock, atomic_write_json, read_json
 from .jobstore import (FAILED_REPORT_OUTCOMES, SUCCEEDED_REPORT_OUTCOMES, SUPERVISOR_ACTIONS,
                        JobFiles, JobStore, append_supervisor_decision, has_active_park_state,
@@ -77,6 +78,7 @@ from .quota import (MAX_QUOTA_BACKOFF_S, MAX_QUOTA_CONTRADICTIONS, MAX_QUOTA_RES
                     model_usage_group, parse_codex_reset_epoch, parse_quota_reset_epoch, probe_agy_usage,
                     quota_gate_remaining, read_codex_quota_state, record_codex_quota_event, redact_emails,
                     try_claim_quota_resume_gate)
+from .server_registry import is_version_older
 from .session_store import SessionStore, session_conversations, session_engine
 from .verify import load_evidence, script_launches, verify_report
 from .workstreams import update_workstream
@@ -184,17 +186,36 @@ def _codex_auth_retry_range() -> tuple[float, float]:
     return _CODEX_AUTH_RETRY_DELAY_S
 
 
-def _rt_engine_models(rt: dict[str, Any]) -> set[str]:
-    """Every model id a job may run: the Gemini whitelist plus the codex whitelist frozen in spec.json."""
+def _current_codex_models(spec: dict[str, Any], rt: dict[str, Any]) -> tuple[str, ...]:
+    """Current allowed codex model ids for this job.
+
+    Specs written or refreshed by v1.6.3+ carry the current `codex_models` list from `WorkfusionConfig`
+    in `rt["codex_models"]`. Older specs (pre-v1.6.3 `server_version` without a v1.6.3+ refresh, or
+    specs missing `rt["codex_models"]`) fall back to `parse_codex_models(os.environ.get("ZTC_WF_CODEX_MODELS"))`
+    so an old codex job resuming under v1.6.3 never keeps using a deprecated default.
+    """
+    ver_tag = rt.get("codex_models_version") or spec.get("server_version")
+    stale_spec = (ver_tag is None) or (is_version_older(str(ver_tag), "1.6.3") is True)
+    raw_cdx = rt.get("codex_models")
+    if not stale_spec and isinstance(raw_cdx, list):
+        return parse_codex_models(",".join(str(m) for m in raw_cdx if isinstance(m, str)), default=())
+    return parse_codex_models(os.environ.get("ZTC_WF_CODEX_MODELS"))
+
+
+def _rt_engine_models(rt: dict[str, Any], *, codex_models_override: Optional[Iterable[str]] = None) -> set[str]:
+    """Every model id a job may run: the Gemini whitelist plus the active codex whitelist."""
     out: set[str] = set()
     raw_allowed = rt.get("allowed_models")
     if isinstance(raw_allowed, list) and raw_allowed:
         out |= {str(m).strip() for m in raw_allowed if isinstance(m, str) and m.strip()}
     else:
         out |= set(ALLOWED_MODELS)
-    raw_cdx = rt.get("codex_models")
-    if isinstance(raw_cdx, list):  # the model floor also applies to whitelists frozen by older versions
-        out |= {str(m).strip() for m in raw_cdx if isinstance(m, str) and codex_model_allowed(m)}
+    if codex_models_override is not None:
+        out |= {str(m).strip() for m in codex_models_override if isinstance(m, str) and codex_model_allowed(m)}
+    else:
+        raw_cdx = rt.get("codex_models")
+        if isinstance(raw_cdx, list):  # the model floor also applies to whitelists frozen by older versions
+            out |= {str(m).strip() for m in raw_cdx if isinstance(m, str) and codex_model_allowed(m)}
     return out
 
 
@@ -1207,8 +1228,10 @@ def _first_turn_engine(spec: dict[str, Any], rt: dict[str, Any], continue_state:
     model = spec.get("model")
     if isinstance(continue_state, dict):
         cm = continue_state.get("model")
-        if isinstance(cm, str) and cm.strip() in _rt_engine_models(rt):
-            model = cm.strip()
+        if isinstance(cm, str):
+            cm_s = cm.strip()
+            if cm_s in _rt_engine_models(rt) or codex_model_allowed(cm_s):
+                model = cm_s
     return engine_for_runtime(model, rt)
 
 
@@ -3907,7 +3930,30 @@ def _execute(
     raw_policy = spec.get("park_policy")
     park_policy = str(raw_policy).strip().lower() if isinstance(raw_policy, str) and raw_policy.strip() else "off"
 
-    allowed_model_set = _rt_engine_models(rt)
+    current_codex_models = _current_codex_models(spec, rt)
+    allowed_model_set = _rt_engine_models(rt, codex_models_override=current_codex_models)
+    codex_upgraded_logged: set[tuple[str, str]] = set()
+
+    def _resolve_codex_model(model_id: str, *, context: str = "") -> str:
+        """When a codex job resumes/continues/wakes on a model not in the current allowed codex list,
+        run it on RECOMMENDED_CODEX_MODEL instead, log once, and do not fail."""
+        if engine_for_runtime(model_id, rt) != ENGINE_CODEX:
+            return model_id
+        if model_id in current_codex_models:
+            return model_id
+        target = RECOMMENDED_CODEX_MODEL
+        key = (model_id, target)
+        if key not in codex_upgraded_logged:
+            codex_upgraded_logged.add(key)
+            allowed_desc = ", ".join(current_codex_models) if current_codex_models else "(none)"
+            ctx = f" ({context})" if context else ""
+            _append_runner_log(
+                files,
+                f"codex model {model_id!r} is not in current allowed codex models [{allowed_desc}]; "
+                f"running on {target!r} instead{ctx}",
+            )
+        return target
+
     spec_engine = engine_for_runtime(spec["model"], rt)
     codex_argv = [str(x) for x in (rt.get("codex_argv") or []) if isinstance(x, str)]
     codex_version: Optional[str] = None
@@ -3917,6 +3963,8 @@ def _execute(
         cand_prm = raw_prm.strip()
         if cand_prm in allowed_model_set:
             configured_park_resume_model = cand_prm
+        elif engine_for_runtime(cand_prm, rt) == ENGINE_CODEX:
+            configured_park_resume_model = _resolve_codex_model(cand_prm, context="park_resume_model")
         else:
             _append_runner_log(
                 files,
@@ -4047,8 +4095,12 @@ def _execute(
         if isinstance(pending_park.get("quota_last_resume_at"), (int, float)):
             quota_last_resume_at = float(pending_park["quota_last_resume_at"])
         raw_crm = pending_park.get("continue_requested_model")
-        if isinstance(raw_crm, str) and raw_crm.strip() in allowed_model_set:
-            continue_requested_model = raw_crm.strip()
+        if isinstance(raw_crm, str) and raw_crm.strip():
+            cand_crm = raw_crm.strip()
+            if cand_crm in allowed_model_set:
+                continue_requested_model = cand_crm
+            elif engine_for_runtime(cand_crm, rt) == ENGINE_CODEX:
+                continue_requested_model = _resolve_codex_model(cand_crm, context="park resume")
         if isinstance(pending_park.get("continue_file"), str) and pending_park["continue_file"].strip():
             continue_file_name = pending_park["continue_file"].strip()
         continue_model_recorded = bool(pending_park.get("continue_model_recorded"))
@@ -4142,14 +4194,27 @@ def _execute(
         active_prompt_file = continue_file_name
         prompt_override = build_continue_pointer_prompt(files.dir / continue_file_name, attempt=job_attempt)
         raw_cm = continue_state.get("model")
+        raw_up = continue_state.get("upgraded_codex_model_from")
         if isinstance(raw_cm, str) and raw_cm.strip():
             cand_cm = raw_cm.strip()
             if cand_cm in allowed_model_set:
                 continue_requested_model = cand_cm
+            elif engine_for_runtime(cand_cm, rt) == ENGINE_CODEX:
+                continue_requested_model = _resolve_codex_model(cand_cm, context="continue")
             else:
                 _append_runner_log(
                     files,
                     f"ignoring unsupported continue model={cand_cm!r}; keeping {spec['model']!r}",
+                )
+        if isinstance(raw_up, str) and raw_up.strip() and continue_requested_model:
+            old_up = raw_up.strip()
+            if old_up != continue_requested_model and (old_up, continue_requested_model) not in codex_upgraded_logged:
+                codex_upgraded_logged.add((old_up, continue_requested_model))
+                allowed_desc = ", ".join(current_codex_models) if current_codex_models else "(none)"
+                _append_runner_log(
+                    files,
+                    f"codex model {old_up!r} is not in current allowed codex models [{allowed_desc}]; "
+                    f"running on {continue_requested_model!r} instead (continue)",
                 )
         wrote_attempt_marker = False
     else:
@@ -4619,20 +4684,16 @@ def _execute(
         park_resume_model switches are NOT included (they are recorded in park_resume_models)."""
         cross = bool(continue_requested_model) and engine_for_runtime(continue_requested_model, rt) != spec_engine
         if continue_requested_model and (cross or not model_switch_disabled):
-            return continue_requested_model
-        return spec["model"]
+            return _resolve_codex_model(continue_requested_model)
+        return _resolve_codex_model(spec["model"])
 
     def _select_attempt_model() -> str:
         """Model of the next turn. A cross-engine continue/handover model sticks for the whole attempt; the
         spec's park_resume_model only applies when it runs on the same engine as that model."""
-        cross = bool(continue_requested_model) and engine_for_runtime(continue_requested_model, rt) != spec_engine
-        if continue_requested_model and (cross or not model_switch_disabled):
-            base_m = continue_requested_model
-        else:
-            base_m = spec["model"]
+        base_m = _attempt_base_model()
         if (park_resumes > 0 and configured_park_resume_model and not model_switch_disabled
                 and engine_for_runtime(configured_park_resume_model, rt) == engine_for_runtime(base_m, rt)):
-            return configured_park_resume_model
+            return _resolve_codex_model(configured_park_resume_model, context="park resume")
         return base_m
 
     def _engine_status_fields(model_now: Optional[str]) -> dict[str, Any]:
@@ -4821,7 +4882,13 @@ def _execute(
             return False
         failed_model = continue_requested_model or spec["model"]
         old_engine = str(rs.get("engine") or ENGINE_AGY)
-        old_model = rs.get("model") if isinstance(rs.get("model"), str) and rs.get("model") in allowed_model_set else spec["model"]
+        raw_om = rs.get("model") if isinstance(rs.get("model"), str) and rs.get("model").strip() else None
+        if raw_om and raw_om in allowed_model_set:
+            old_model = raw_om
+        elif old_engine == ENGINE_CODEX:
+            old_model = _resolve_codex_model(raw_om or RECOMMENDED_CODEX_MODEL, context="restore")
+        else:
+            old_model = spec["model"]
         if tracker.conversation_id:
             conversations[engine_now] = tracker.conversation_id
         engine_now = old_engine
@@ -5263,6 +5330,15 @@ def _execute(
                     if not a_ent.get("model") or engine_for_runtime(a_ent.get("model"), rt) != engine_now:
                         a_ent["model"] = _attempt_base_model()
                     break
+        for a_ent in reversed(attempts_list):
+            if a_ent.get("attempt") == job_attempt:
+                base_m = _attempt_base_model()
+                if engine_now == ENGINE_CODEX and a_ent.get("model") != base_m and (
+                    not a_ent.get("model") or a_ent.get("model") not in current_codex_models
+                ):
+                    a_ent["model"] = base_m
+                    a_ent["actual_model"] = attempt_model
+                break
         stderr_offset = files.stderr.stat().st_size if files.stderr.exists() else 0
         stop, returncode, spawn_error = _run_attempt(
             cmd=cmd,
@@ -5555,6 +5631,7 @@ def _execute(
         if (
             (park_resumes > 0 or continue_requested_model is not None)
             and attempt_model != spec["model"]
+            and spec["model"] in allowed_model_set
             and engine_for_runtime(attempt_model, rt) == spec_engine
             and res_status != "SUCCESS"
             and stop_kind is None

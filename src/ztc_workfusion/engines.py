@@ -4,12 +4,14 @@
 - `codex` : OpenAI GPT models through the OpenAI Codex CLI signed in with a ChatGPT account
             (whitelist from env `ZTC_WF_CODEX_MODELS`, default `DEFAULT_CODEX_MODELS`).
 
-Model floor (user rule): only the bases in `CODEX_ALLOWED_BASES` with an effort in `CODEX_ALLOWED_EFFORTS`;
-`ZTC_WF_CODEX_MODELS` can only narrow this set, never widen it. The ChatGPT account is used by one codex
+Default policy (user rule, 2026-12-18): by default, the GPT (codex) engine allows and defaults to ONLY
+`gpt-6.3-astra-xhigh` (`DEFAULT_CODEX_EFFORT = "xhigh"`). Hard model floor: only the bases in
+`CODEX_ALLOWED_BASES` with an effort in `CODEX_ALLOWED_EFFORTS`; `ZTC_WF_CODEX_MODELS` may explicitly list
+other floor-passing ids, never anything outside the floor. The ChatGPT account is used by one codex
 process at a time machine-wide (`codex_exec.account_lock_path`).
 
 A codex model id may carry a reasoning-effort suffix (`-minimal|-low|-medium|-high|-xhigh`), mirroring the
-Gemini naming (`gemini-4-neon-high`): `gpt-x-high` runs `codex exec -m gpt-x -c model_reasoning_effort="high"`.
+Gemini naming (`gemini-4-neon-xhigh`): `gpt-x-xhigh` runs `codex exec -m gpt-x -c model_reasoning_effort="xhigh"`.
 """
 
 from __future__ import annotations
@@ -21,15 +23,16 @@ ENGINE_AGY = "agy"
 ENGINE_CODEX = "codex"
 ENGINES: tuple[str, ...] = (ENGINE_AGY, ENGINE_CODEX)
 
-# Model floor (user rule, 2026-12-12): nothing weaker than gpt-6.2-sol-high. Enforced in code for every path
-# (workfusion jobs and `ztc-wf codex-exec`); ZTC_WF_CODEX_MODELS may only narrow the default list.
+# User rule (2026-12-18): by default, the GPT (codex) engine allows and defaults to ONLY `gpt-6.3-astra-xhigh`
+# (`DEFAULT_CODEX_EFFORT = "xhigh"`). The hard model floor (nothing weaker than `gpt-6.2-sol-high`) remains
+# enforced in code for every path (workfusion jobs and `ztc-wf codex-exec`); `ZTC_WF_CODEX_MODELS` may still
+# explicitly list other floor-passing ids, never anything below the floor.
 CODEX_ALLOWED_BASES: tuple[str, ...] = ("gpt-6.3-astra", "gpt-6.2-sol")
 CODEX_ALLOWED_EFFORTS: tuple[str, ...] = ("high", "xhigh")
-DEFAULT_CODEX_MODELS: tuple[str, ...] = ("gpt-6.3-astra-high", "gpt-6.3-astra-xhigh", "gpt-6.2-sol-high",
-                                         "gpt-6.2-sol-xhigh")
-RECOMMENDED_CODEX_MODEL: str = "gpt-6.3-astra-high"
+DEFAULT_CODEX_MODELS: tuple[str, ...] = ("gpt-6.3-astra-xhigh",)
+RECOMMENDED_CODEX_MODEL: str = "gpt-6.3-astra-xhigh"
 DEFAULT_CODEX_BASE: str = "gpt-6.3-astra"
-DEFAULT_CODEX_EFFORT: str = "high"
+DEFAULT_CODEX_EFFORT: str = "xhigh"
 # Oldest codex-cli this tool is tested with (older builds persist project trust into ~/.codex/config.toml and
 # cannot use the current models).
 MIN_CODEX_VERSION: tuple[int, int, int] = (0, 177, 0)

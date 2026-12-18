@@ -8,7 +8,7 @@ ztc-workfusion 是一个本地 stdio MCP 服务器。Claude Code（协调人）�
 
 - **省 Claude 额度**：工程活由 Gemini 执行，不消耗 Claude 的周额度。
 - **等待不花轮次**：任务提交后，协调人用一个后台命令等待；任务结束时 Claude Code 自动唤醒协调人。一个任务通常只用 3 个协调人轮次。
-- **两种执行者（v1.6.0）**：除 Gemini（agy）外，也可以用 GPT 模型 id（默认 `gpt-6.3-astra-high`）让 OpenAI Codex CLI（ChatGPT 账号）执行，同时只跑一个；Gemini 没有额度时，可把同一个任务（包括额度等待中的任务）交接给 GPT 继续做，见[第二引擎](#第二引擎codexgptv160)。
+- **两种执行者（v1.6.0 / v1.6.3）**：除 Gemini（agy）外，也可以用 GPT 模型 id（v1.6.3 起默认且默认仅允许 `gpt-6.3-astra-xhigh`）让 OpenAI Codex CLI（ChatGPT 账号）执行，同时只跑一个；Gemini 没有额度时，可把同一个任务（包括额度等待中的任务）交接给 GPT 继续做，见[第二引擎](#第二引擎codexgptv160)。
 - **不盲信执行者**：每个回执都附带确定性的自动核对结果（`verification`）。Gemini 写的代码可以由它自己送独立审核（ztc-fuse，Claude Opus 5.5）。
 
 > 合规边界：本项目只以子进程方式调用**未修改的**官方 `agy.exe` 无头模式。不抽取 OAuth 凭证，不做模型 API 反向代理，
@@ -115,11 +115,10 @@ v1.6.0 起，一个任务可以由两种执行者之一完成：
 | 引擎 | 模型 id | 执行程序 | 并发 | 额度组 |
 |---|---|---|---|---|
 | `agy` | `gemini-4-neon-high` / `gemini-4-neon-xhigh` | 未修改的 Antigravity CLI | 4 普通 + 1 高优（不变） | `gemini`（`agy usage` 轮询） |
-| `codex` | `gpt-6.3-astra-high`（GPT 默认）、`gpt-6.3-astra-xhigh`、`gpt-6.2-sol-high`、`gpt-6.2-sol-xhigh` | 未修改的 OpenAI Codex CLI（≥ 0.177，ChatGPT 账号登录） | **全机同时只跑 1 个**（池上限 1 + 账号锁） | `codex`（按报错里的重置时间唤醒） |
+| `codex` | `gpt-6.3-astra-xhigh`（v1.6.3 起 GPT 默认且默认仅允许此 id；可在下限内经 `ZTC_WF_CODEX_MODELS` 显式放开其他 id） | 未修改的 OpenAI Codex CLI（≥ 0.177，ChatGPT 账号登录） | **全机同时只跑 1 个**（池上限 1 + 账号锁） | `codex`（按报错里的重置时间唤醒） |
 
-- **模型 id 决定引擎**。codex 模型 id 的后缀是推理强度：`gpt-6.3-astra-high` 运行 `codex exec -m gpt-6.3-astra -c model_reasoning_effort="high"`。
-- **模型下限**：只接受 `gpt-6.3-astra` 和 `gpt-6.2-sol`，推理强度只接受 `high` / `xhigh`。`ZTC_WF_CODEX_MODELS` 只能在这四个里收窄，不能放宽；
-  其他 id（包括写进环境变量的）一律拒绝。
+- **模型 id 决定引擎**。codex 模型 id 的后缀是推理强度：`gpt-6.3-astra-xhigh` 运行 `codex exec -m gpt-6.3-astra -c model_reasoning_effort="xhigh"`。
+- **默认白名单与模型下限（v1.6.3）**：默认且默认仅允许 `gpt-6.3-astra-xhigh`。硬下限仍只接受 `gpt-6.3-astra` 和 `gpt-6.2-sol`、推理强度只接受 `high` / `xhigh`；如需使用下限内的其他 id（如 `gpt-6.2-sol-xhigh`），需通过 `ZTC_WF_CODEX_MODELS` 显式列出，低于下限的 id 一律拒绝。已存在的旧 codex 任务在恢复、续跑或驻留唤醒时，若其模型不在当前白名单内，会自动改用 `gpt-6.3-astra-xhigh` 运行（写 runner 日志并在 `status.json` 记录实际模型，不失败）。
 - **何时用 GPT**：Gemini 没有额度时，或协调人想让 GPT 做某个任务时。回执、核对、停滞告警、驻留、`continue` / `nudge` / `unpark`、
   `session_key` 续接对两种引擎相同。所有返回（poll / wait / list / digest）都带 `engine`；codex 任务另带 `token_usage`
   （`input` / `cached_input` / `cache_write_input` / `output` / `reasoning_output` / `turns`，由 runner 按轮累计；codex 报的是每轮用量）。
@@ -129,7 +128,7 @@ v1.6.0 起，一个任务可以由两种执行者之一完成：
 ### 引擎交接（`continue` + 另一引擎的 `model`）
 
 ```
-wf_supervise_task(job_id, action="continue", message="Gemini 没有额度了，请接着做完。", model="gpt-6.3-astra-high")
+wf_supervise_task(job_id, action="continue", message="Gemini 没有额度了，请接着做完。", model="gpt-6.3-astra-xhigh")
 ```
 
 - 适用于可以 `continue` 的终态任务，**也适用于处在额度等待中的 `PARKED` 任务**（`parked.kind == "quota"`）。
@@ -183,7 +182,7 @@ wf_supervise_task(job_id, action="continue", message="Gemini 没有额度了，�
 - ztc-workfusion 的 codex 任务在占用 codex 槽位期间一直持有这把锁（覆盖它的每个 codex 进程）。
 - 其他工具可以直接调用 `ztc-wf codex-exec [--wait-sec N] -- exec ...`（或 `python -m ztc_workfusion.codex_exec`）：它拿锁
   （等待时向 stderr 打印一行；超过 `--wait-sec`，默认 3600 秒，以退出码 75 放弃）、执行模型下限（不给 `-m` 时用
-  `gpt-6.3-astra` + `high`；不合规时以退出码 64 拒绝）、补上上面的隔离参数，再透传 stdin/stdout/stderr 运行 `ZTC_WF_CODEX`
+  `gpt-6.3-astra` + `xhigh`；不合规时以退出码 64 拒绝）、补上上面的隔离参数，再透传 stdin/stdout/stderr 运行 `ZTC_WF_CODEX`
   指向的 codex 并返回它的退出码。
 
 ## 架构
@@ -745,7 +744,7 @@ ztc-wf reverify --since YYYY-MM-DD [--workspace DIR] [--codes write_outside_scop
 | `ZTC_WF_MAX_RETURN_BYTES` | 4096 | 返回给协调人的结果大小上限 |
 | `ZTC_WF_POLL_DEFAULT_SEC` / `ZTC_WF_POLL_MAX_SEC` | 0 / 600 | `wf_poll_task` 的默认等待时间和最长等待时间 |
 | `ZTC_WF_CODEX` | PATH 中的 `codex` | Codex CLI 可执行文件（原生 `codex.exe`，需 ≥ 0.177；npm 垫片会被解析到其中的 `codex.exe`，找不到则视为不可用；`off` / `none` / `-` 关闭 codex 引擎） |
-| `ZTC_WF_CODEX_MODELS` | `gpt-6.3-astra-high,gpt-6.3-astra-xhigh,gpt-6.2-sol-high,gpt-6.2-sol-xhigh` | codex 模型白名单（逗号分隔；只能在这四个里收窄，低于下限的 id 被丢弃） |
+| `ZTC_WF_CODEX_MODELS` | `gpt-6.3-astra-xhigh` | codex 模型白名单（逗号分隔；v1.6.3 起默认仅允许 `gpt-6.3-astra-xhigh`，可在硬下限 `gpt-6.3-astra` / `gpt-6.2-sol` × `high` / `xhigh` 内显式放开其他 id，低于下限的 id 被丢弃） |
 | `ZTC_WF_CODEX_MAX_CONCURRENT` | 1 | codex 任务并发（硬上限 1：GPT 不并发；另有全机账号锁） |
 | `ZTC_WF_CODEX_ACCOUNT_LOCK` | `%LOCALAPPDATA%\ztc-codex\account.lock` | 全机共用的 ChatGPT 账号锁文件（协议见“ChatGPT 账号锁”） |
 | `ZTC_WF_FUSE_MCP_NAME` | `ztc-fuse` | agy 里审核服务的名字 |
