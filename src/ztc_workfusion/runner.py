@@ -1682,11 +1682,12 @@ def _run_attempt(
     try:
         with open(files.stderr, "ab") as stderr_fh:
             worker_extra_env: Optional[dict[str, str]] = None
-            worker_strip: tuple[str, ...] = ()
+            # Always scrub Colab/Drive/rclone prefixes and cross-engine secrets across ALL engines,
+            # not only when colab=True or engine==codex (defense in depth on top of build_clean_worker_env).
+            worker_strip: tuple[str, ...] = COLAB_WORKER_STRIP_PREFIXES
             if isinstance(spec, dict) and spec.get("colab") is True:
                 rt_s = spec.get("runtime") if isinstance(spec.get("runtime"), dict) else {}
                 sd_str = str(rt_s.get("state_dir") or (Path(rt_s["sessions_file"]).parent if rt_s.get("sessions_file") else ""))
-                worker_strip = COLAB_WORKER_STRIP_PREFIXES
                 worker_extra_env = {
                     "ZTC_WF_JOB_ID": str(spec.get("job_id") or ""),
                     "ZTC_WF_JOB_DIR": str(files.dir),
@@ -1706,11 +1707,10 @@ def _run_attempt(
                 except Exception as exc:  # noqa: BLE001
                     _append_runner_log(files, f"colab exec relay start failed: {exc}")
                     colab_relay = None
-            drop_names: tuple[str, ...] = ()
+            drop_names: tuple[str, ...] = tuple(CODEX_SCRUBBED_ENV_NAMES)
             if engine == ENGINE_CODEX:
                 worker_extra_env = dict(worker_extra_env or {})
                 worker_extra_env.update(codex_extra_env(cmd))
-                drop_names = tuple(CODEX_SCRUBBED_ENV_NAMES)
             eng_label = "codex" if engine == ENGINE_CODEX else "agy"
             try:
                 if stdin_path is not None:
@@ -5299,6 +5299,8 @@ def _execute(
                 cmd = build_codex_command(
                     codex_argv=codex_argv, model=attempt_model, workspace_dir=workspace,
                     resume_thread_id=conv_to_resume, fuse_overrides=fuse_ovr,
+                    read_only=bool(spec.get("read_only")),
+                    bypass_sandbox=bool(rt.get("codex_bypass_sandbox", True)),
                 )
             except ValueError as exc:
                 spawn_error = str(exc)
@@ -5320,6 +5322,8 @@ def _execute(
                 skip_permissions=bool(rt["skip_permissions"]),
                 resume_conversation_id=conv_to_resume,
                 prompt_text=prompt_override,
+                read_only=bool(spec.get("read_only")),
+                sandbox_read_only=bool(rt.get("agy_sandbox_read_only", False)),
             )
         if engine_now not in attempt_engines:
             attempt_engines.append(engine_now)

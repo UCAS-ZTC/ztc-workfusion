@@ -131,6 +131,8 @@ MAX_DRIVE_CACHE_GB: float = 100000.0
 DEFAULT_DATA_DRIVE_REMOTE: str = "wfdrive"
 DATA_DRIVE_REMOTE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 VALID_DRIVE_WORKER_WRITE: tuple[str, ...] = ("full", "results")
+# Kept at "full" to preserve documented v1.5.0 behavior and existing contracts; set
+# ZTC_WF_DRIVE_WORKER_WRITE=results to confine workers strictly to ztc-results/<own_job_id>/**.
 DEFAULT_DRIVE_WORKER_WRITE: str = "full"
 DEFAULT_PUSH_MAX_GB: float = 0.0  # 0 = unlimited
 MAX_PUSH_MAX_GB: float = 100000.0
@@ -145,6 +147,32 @@ COLAB_WORKER_STRIP_PREFIXES: tuple[str, ...] = (
     "ZTC_WF_PUSH_STALL_S",
     "RCLONE_",
 )
+# Cross-engine and sensitive ambient environment variables stripped from ALL worker processes
+# (both agy and codex, regardless of colab=True). Legitimate engine auth uses CLI home/keychain
+# files, and proxy / job-relay variables (HTTP_PROXY, ZTC_WF_JOB_*, etc.) remain intact.
+WORKER_SCRUBBED_ENV_PREFIXES: tuple[str, ...] = (
+    "CLAUDE",
+    "ANTHROPIC_",
+    "GEMINI_",
+    "GOOGLE_",
+    "ZTC_FUSE_",
+    "GITHUB_",
+    "HF_",
+    "AWS_",
+) + COLAB_WORKER_STRIP_PREFIXES
+WORKER_SCRUBBED_ENV_NAMES: frozenset[str] = frozenset({
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "VIRTUAL_ENV",
+    "VIRTUAL_ENV_PROMPT",
+    "UV_PROJECT_ENVIRONMENT",
+    "UV_RUN_RECURSION_DEPTH",
+    "OPENAI_API_KEY",
+    "CODEX_API_KEY",
+    "OPENAI_BASE_URL",
+    "ANTHROPIC_API_KEY",
+    "HUGGING_FACE_HUB_TOKEN",
+})
 VALID_COLAB_AUTH: tuple[str, ...] = ("oauth2", "adc")
 _DISALLOWED_WIN_SHIM_EXTS: frozenset[str] = frozenset({".bat", ".cmd", ".com", ".vbs", ".js", ".ps1"})
 
@@ -683,6 +711,9 @@ class WorkfusionConfig:
     reserved_slots: int = DEFAULT_RESERVED_SLOTS
     disable_slash_commands: bool = True
     skip_permissions: bool = False
+    agy_sandbox_read_only: bool = False
+    codex_bypass_sandbox: bool = True
+    allow_undetached_runner: bool = False
     # Supervisor cross-checks after each job (verify.py): queue records live in <gq_root>/{pending,running,...}.
     gq_root: Optional[str] = DEFAULT_GQ_ROOT
     verify_remote: bool = True
@@ -1092,6 +1123,9 @@ class WorkfusionConfig:
             reserved_slots=_env_int("ZTC_WF_RESERVED_SLOTS", DEFAULT_RESERVED_SLOTS, 0, MAX_RESERVED_SLOTS),
             disable_slash_commands=_env_bool("ZTC_WF_DISABLE_SLASH_COMMANDS", True),
             skip_permissions=_env_bool("ZTC_WF_SKIP_PERMISSIONS", False),
+            agy_sandbox_read_only=_env_bool("ZTC_WF_AGY_SANDBOX_READ_ONLY", False),
+            codex_bypass_sandbox=_env_bool("ZTC_WF_CODEX_BYPASS_SANDBOX", True),
+            allow_undetached_runner=_env_bool("ZTC_WF_ALLOW_UNDETACHED_RUNNER", False),
             gq_root=_gq_root_from_env(),
             verify_remote=_env_bool("ZTC_WF_VERIFY_REMOTE", True),
             rules_file=_optional_path_from_env("ZTC_WF_RULES_FILE"),

@@ -11,6 +11,7 @@ import datetime
 import hashlib
 import inspect
 import json
+import logging
 import math
 import os
 import re
@@ -798,6 +799,8 @@ class JobManager:
             "reserved_slots": c.reserved_slots,
             "disable_slash_commands": c.disable_slash_commands,
             "skip_permissions": c.skip_permissions,
+            "agy_sandbox_read_only": c.agy_sandbox_read_only,
+            "codex_bypass_sandbox": c.codex_bypass_sandbox,
             "gq_root": c.gq_root,
             "verify_remote": c.verify_remote,
             "rules_file": str(c.rules_file) if c.rules_file else None,
@@ -882,7 +885,19 @@ class JobManager:
                 try:
                     proc = subprocess.Popen(
                         cmd, creationflags=base | getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0), **kwargs)
-                except OSError:
+                except OSError as exc:
+                    if not self.config.allow_undetached_runner:
+                        raise OSError(
+                            f"Runner could not break away from the parent Windows Job object "
+                            f"(CREATE_BREAKAWAY_FROM_JOB failed: {exc}). Refusing to start an undetached "
+                            f"runner that would die on MCP restart; set ZTC_WF_ALLOW_UNDETACHED_RUNNER=1 "
+                            f"to explicitly allow fallback."
+                        ) from exc
+                    logging.getLogger(__name__).warning(
+                        "Runner could not break away from parent Windows Job object (%s); falling back "
+                        "to undetached launch because ZTC_WF_ALLOW_UNDETACHED_RUNNER is enabled.",
+                        exc,
+                    )
                     proc = subprocess.Popen(cmd, creationflags=base, **kwargs)
                     detached = False
             else:  # pragma: no cover
@@ -1148,7 +1163,21 @@ class JobManager:
                 f"{_format_parked_err(remaining) if remaining else 'concurrent park persisted'}."
             )
         job_id, files, spec, entry = reserved
-        detached = self._spawn_runner(files.dir)
+        try:
+            detached = self._spawn_runner(files.dir)
+        except OSError as exc:
+            err_spawn = f"Failed to spawn detached runner: {exc}"
+            self._commit_terminal_locked(
+                files,
+                job_id,
+                lambda cur: {
+                    **cur,
+                    "status": JobStatus.FAILED.value,
+                    "finished_at": round(time.time(), 2),
+                    "error": err_spawn,
+                },
+            )
+            raise OSError(err_spawn) from exc
 
         warnings: list[str] = []
         if stall_clamp_warn:
@@ -1735,8 +1764,14 @@ class JobManager:
                     })
                 except OSError:
                     pass
-                self._spawn_runner_for_attempt(files.dir, cur_att)
-                recovered.append(jid)
+                try:
+                    self._spawn_runner_for_attempt(files.dir, cur_att)
+                    recovered.append(jid)
+                except OSError as exc:
+                    logging.getLogger(__name__).warning(
+                        "Failed to respawn parked runner for job %s: %s", jid, exc
+                    )
+                    failed.append(jid)
         finally:
             lock.release()
         return {

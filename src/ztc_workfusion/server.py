@@ -8,6 +8,7 @@ import json
 import logging
 import sys
 import threading
+import typing
 from collections.abc import AsyncIterator
 from typing import Literal, Optional
 
@@ -151,21 +152,23 @@ def build_instructions(cfg: WorkfusionConfig) -> str:
     )
 
 
-# Tool-schema types for model ids; rebuilt by create_server() from the configured whitelists (Gemini ids for agy plus
-# the ZTC_WF_CODEX_MODELS ids for codex). The MCP library evaluates the string annotations against this module's
-# globals when a tool is registered, so each server gets the whitelist of its own config.
+# Default immutable model-id type for module-level annotations. create_server() resolves per-server
+# tool annotations locally without mutating this global, so multiple servers with different configs
+# can coexist safely in one process.
 ModelId = Literal["gemini-4-neon-high", "gemini-4-neon-xhigh"]
 
 
-def _set_model_literal(cfg: WorkfusionConfig) -> None:
-    global ModelId
-    ModelId = Literal[tuple(cfg.all_models)]  # type: ignore[valid-type]
+def _bind_model_annotations(fn: object, model_id_type: object) -> object:
+    """Resolve `ModelId` annotations on a tool function against `model_id_type` locally."""
+    hints = typing.get_type_hints(fn, localns={"ModelId": model_id_type})
+    fn.__annotations__ = hints  # type: ignore[attr-defined]
+    return fn
 
 
 def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer, JobManager]:
     cfg = config or WorkfusionConfig.from_env()
     manager = JobManager(cfg)
-    _set_model_literal(cfg)
+    model_id_type = Literal[tuple(cfg.all_models)]  # type: ignore[valid-type]
 
     @contextlib.asynccontextmanager
     async def _lifespan(_server: MCPServer) -> AsyncIterator[None]:
@@ -249,7 +252,6 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
     def _dump(obj: object) -> str:
         return json.dumps(obj, ensure_ascii=False)
 
-    @mcp.tool()
     async def wf_submit_task(
         task_title: str,
         task_spec: str,
@@ -297,7 +299,9 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
                 Gemini is out of quota or when GPT is wanted for the task.
             session_key: Workstream name (e.g. "exp-a"). Same key = the agent resumes its previous conversation;
                 turns of one key run one at a time.
-            read_only: True for inspection only. Enforced by the brief (prompt rule), not by a sandbox.
+            read_only: True for inspection only. Codex jobs enforce `-s read-only` / `sandbox_mode="read-only"`;
+                agy jobs suppress `--dangerously-skip-permissions` (and optionally pass `--sandbox` with
+                ZTC_WF_AGY_SANDBOX_READ_ONLY=1); otherwise enforced by the brief and verification.
             ssh_hosts: Hosts the agent may use. Omit (None) for ZTC_WF_DEFAULT_SSH_HOSTS; pass [] for a local-only
                 job with no SSH; others must be in ZTC_WF_ALLOWED_SSH_HOSTS.
             fuse_review: Neon's own independent code review via ztc-fuse (Opus 5.5). 'auto' (default): Neon
@@ -348,6 +352,8 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
         except (ValueError, OSError) as exc:
             return _dump({"error": str(exc)})
 
+    mcp.tool()(_bind_model_annotations(wf_submit_task, model_id_type))
+
     @mcp.tool()
     async def wf_audit_task(job_id: str, reverify: bool = False, max_bytes: int = 12000) -> str:
         """Supervisor's evidence view of a finished job, built from its own tool stream (not from its report):
@@ -372,7 +378,6 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
         """
         return _dump(await manager.poll_task(job_id=job_id, wait_seconds=wait_seconds))
 
-    @mcp.tool()
     async def wf_supervise_task(
         job_id: str,
         action: Literal["wait", "set_stall", "nudge", "cancel", "unpark", "continue"],
@@ -443,6 +448,8 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
             restrict_message_file=True,
         )
         return _dump(payload)
+
+    mcp.tool()(_bind_model_annotations(wf_supervise_task, model_id_type))
 
     @mcp.tool()
     async def wf_cancel_task(job_id: str, reason: str = "cancelled_by_coordinator") -> str:

@@ -23,6 +23,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
+from .config import WORKER_SCRUBBED_ENV_NAMES, WORKER_SCRUBBED_ENV_PREFIXES
 from .models import JobStatus
 from .park import (
     DEFAULT_PARK_HOURS,
@@ -67,12 +68,13 @@ def probe_agy_version(agy_argv: list[str], timeout: float = 15.0) -> tuple[bool,
     err_text = err.decode("utf-8", "replace").strip()
     return False, None, err_text or f"exit={rc}"
 
-# Scrubbed before spawning agy: Claude Code / account-switcher settings (CLAUDE*, incl. CLAUDECODE=1 which makes a
-# nested Claude Code - e.g. the ztc-fuse reviewer - refuse to start), Anthropic keys, and this package's own
-# Python environment (so `python` in the agent's shell is not the ztc-workfusion venv).
-SCRUBBED_ENV_PREFIXES: tuple[str, ...] = ("CLAUDE", "ANTHROPIC_")
-SCRUBBED_ENV_NAMES: frozenset[str] = frozenset({"PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "VIRTUAL_ENV_PROMPT",
-                                                "UV_PROJECT_ENVIRONMENT", "UV_RUN_RECURSION_DEPTH"})
+# Scrubbed before spawning any worker (agy or codex): Claude Code / account-switcher settings (CLAUDE*,
+# incl. CLAUDECODE=1 which makes a nested Claude Code - e.g. the ztc-fuse reviewer - refuse to start),
+# cross-engine & ambient cloud/token credentials (GEMINI_*, GOOGLE_*, ZTC_FUSE_*, GITHUB_*, HF_*, AWS_*,
+# OPENAI_API_KEY, CODEX_API_KEY, OPENAI_BASE_URL, ANTHROPIC_*, HUGGING_FACE_HUB_TOKEN), Colab/Drive/rclone
+# config, and this package's own Python environment (so `python` in the agent's shell is not the venv).
+SCRUBBED_ENV_PREFIXES: tuple[str, ...] = WORKER_SCRUBBED_ENV_PREFIXES
+SCRUBBED_ENV_NAMES: frozenset[str] = WORKER_SCRUBBED_ENV_NAMES
 
 
 def _under(path: str, root: str) -> bool:
@@ -559,6 +561,8 @@ def build_agy_command(
     skip_permissions: bool,
     resume_conversation_id: Optional[str],
     prompt_text: Optional[str] = None,
+    read_only: bool = False,
+    sandbox_read_only: bool = False,
 ) -> list[str]:
     short_prompt = prompt_text or default_agy_prompt(prompt_file)
     cmd = list(agy_argv) + [
@@ -574,7 +578,10 @@ def build_agy_command(
         cmd += ["--json-schema", str(schema_path)]
     if settings_path and settings_path.exists():
         cmd += ["--settings", str(settings_path)]
-    if skip_permissions:
+    if read_only and sandbox_read_only:
+        cmd.append("--sandbox")
+    # Never bypass permission prompts on read-only jobs even if skip_permissions is configured globally.
+    if skip_permissions and not read_only:
         cmd.append("--dangerously-skip-permissions")
     if resume_conversation_id:
         cmd += ["--conversation", resume_conversation_id]

@@ -18,9 +18,12 @@ from the Colab login account's Drive (`ztc-wf-cache`):
   into `--map <tarname>=<dir>` or `<dst>/<stem>/` (never blindly merging) and copies non-tar files
   with `rclone copy --checksum --exclude '/*.tar'`. Pre-flights runtime disk space (+10% margin) and
   guards mid-stream disk/inode exhaustion.
-- **Safe `save`**: uploads runtime outputs via `rclone copy --checksum`, refuses `ztc-datasets/` unless
-  `--allow-datasets` (and restricts workers strictly to `ztc-results/<own_job_id>/**`), excludes `.wf/`,
-  `rclone.conf`, staging dirs, and `ZTC_WF_DRIVE_DENY_GLOBS`.
+- **Safe `save`**: uploads runtime outputs via `rclone copy --checksum`, excludes `.wf/`, `rclone.conf`,
+  staging dirs, and `ZTC_WF_DRIVE_DENY_GLOBS`. Under `ZTC_WF_DRIVE_WORKER_WRITE="full"` (v1.5.0 default,
+  documented for shared Data Drive workflows), workers may write anywhere on the configured Data Drive
+  that a coordinator may (including `ztc-datasets/`); under `ZTC_WF_DRIVE_WORKER_WRITE="results"` (hardened
+  mode), workers are restricted strictly to `ztc-results/<own_job_id>/**` and coordinator `save` refuses
+  `ztc-datasets/` unless `--allow-datasets`.
 - **Zero-PC-disk `drive-pull`**: streams `rclone cat` on PC through RAM into a single SSH session
   (4-byte length-prefixed `-c` receiver bootstrap) with dual-end MD5 verification, server disk
   pre-flight (+10%), and `write_scope` enforcement.

@@ -30,6 +30,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from .agy_runner import build_clean_worker_env
 from .codex_runner import CODEX_SCRUBBED_ENV_NAMES, codex_extra_env, project_trust_override
 from .engines import (CODEX_ALLOWED_BASES, CODEX_ALLOWED_EFFORTS, CODEX_EFFORTS, DEFAULT_CODEX_BASE,
                       DEFAULT_CODEX_EFFORT, split_codex_model)
@@ -167,6 +168,8 @@ def enforce_codex_args(args: list[str], *, cwd: Optional[str] = None) -> list[st
     model_vals: list[tuple[int, str]] = []  # (index of the value in `rest`, value)
     efforts: list[str] = []
     approval_set = False
+    sandbox_modes: list[str] = []
+    ignore_default_excludes_set = False
     workdir: Optional[str] = None
     present: set[str] = set()
     disabled: set[str] = set()
@@ -195,6 +198,12 @@ def enforce_codex_args(args: list[str], *, cwd: Optional[str] = None) -> list[st
                     efforts.append(_effort_from_value(cval))
                 if key == "approval_policy":
                     approval_set = True
+                if key == "sandbox_mode":
+                    sandbox_modes.append(_effort_from_value(cval))
+                if key == "shell_environment_policy.ignore_default_excludes":
+                    ignore_default_excludes_set = True
+            elif tok in ("-s", "--sandbox"):
+                sandbox_modes.append(val.strip().lower())
             elif tok in ("-C", "--cd"):
                 workdir = val
             elif tok == "--enable" and val.strip() in _PROTECTED_FEATURES:
@@ -250,8 +259,12 @@ def enforce_codex_args(args: list[str], *, cwd: Optional[str] = None) -> list[st
         added += ["-m", base]
     if effort is None:
         added += ["-c", f'model_reasoning_effort="{eff}"']
+    if "--dangerously-bypass-approvals-and-sandbox" in present and "read-only" in sandbox_modes:
+        raise CodexArgError("cannot combine --dangerously-bypass-approvals-and-sandbox with read-only sandbox")
     if not approval_set and "--dangerously-bypass-approvals-and-sandbox" not in present:
         added += ["-c", 'approval_policy="never"']  # non-interactive: never wait for a human approval
+    if not ignore_default_excludes_set:
+        added += ["-c", "shell_environment_policy.ignore_default_excludes=false"]
     trust_dir = workdir or cwd or os.getcwd()
     if head == ["exec", "resume"]:
         trust_dir = cwd or os.getcwd()
@@ -335,7 +348,8 @@ def run_codex_exec(argv: list[str]) -> int:
         return EXIT_LOCK_TIMEOUT
     job = None
     try:
-        env = {k: v for k, v in os.environ.items() if k.upper() not in CODEX_SCRUBBED_ENV_NAMES}
+        env = build_clean_worker_env(dict(os.environ))
+        env = {k: v for k, v in env.items() if k.upper() not in CODEX_SCRUBBED_ENV_NAMES}
         env.update(codex_extra_env(codex_argv))
         kwargs: dict[str, Any] = {"env": env}
         if os.name == "nt":

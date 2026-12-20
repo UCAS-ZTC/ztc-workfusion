@@ -23,8 +23,8 @@ class SessionStore:
         self._state_file = state_file
         self._lock_file = lock_file
 
-    def _read(self) -> dict[str, dict[str, Any]]:
-        data = read_json(self._state_file, default={})
+    def _read(self, *, strict: bool = False) -> dict[str, dict[str, Any]]:
+        data = read_json(self._state_file, default={}, strict=strict)
         return data if isinstance(data, dict) else {}
 
     def get(self, session_key: Optional[str]) -> Optional[dict[str, Any]]:
@@ -55,7 +55,7 @@ class SessionStore:
         guard against updating an entry already superseded by another job.
         """
         with FileLock(self._lock_file):
-            data = self._read()
+            data = self._read(strict=True)
             prev = data.get(session_key) if isinstance(data.get(session_key), dict) else {}
             if (prev.get("conversation_id") or None) != (expected_conversation_id or None):
                 return None
@@ -93,7 +93,7 @@ class SessionStore:
 
     def reset(self, session_key: str) -> Optional[dict[str, Any]]:
         with FileLock(self._lock_file):
-            data = self._read()
+            data = self._read(strict=True)
             removed = data.pop(session_key, None)
             if removed is not None:
                 atomic_write_json(self._state_file, data)

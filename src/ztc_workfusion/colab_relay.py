@@ -149,7 +149,7 @@ def _is_reparse_point_win(path: Path) -> bool:
         # FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
         return bool(attrs & 0x0400)
     except Exception:  # noqa: BLE001
-        return path.is_symlink()
+        return True  # fail closed on unexpected Win32 probe error
 
 
 def _path_within(root: Path, target: Path) -> bool:

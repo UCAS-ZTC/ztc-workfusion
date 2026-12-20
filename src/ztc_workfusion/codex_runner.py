@@ -181,6 +181,8 @@ def build_codex_command(
     workspace_dir: Path,
     resume_thread_id: Optional[str],
     fuse_overrides: Iterable[str] = (),
+    read_only: bool = False,
+    bypass_sandbox: bool = True,
 ) -> list[str]:
     """`codex exec --json ... -` (new thread) or `codex exec resume --json ... <thread_id> -`; prompt on stdin.
 
@@ -193,9 +195,16 @@ def build_codex_command(
                               such as connector apps; verified on real stderr that `--disable plugins` stops them).
       -c projects={<workspace> = trusted} : the workspace is trusted in-memory, so no codex build persists a
                               `[projects.'<dir>']` trust stanza into the user's config.toml (codex 0.153 did).
+      -c shell_environment_policy.ignore_default_excludes=false : keep Codex's built-in *KEY*/*SECRET*/*TOKEN*
+                              shell filtering active (we also scrub sensitive/cross-engine vars before spawn,
+                              and do not force shell_environment_policy.inherit="all").
     ztc-fuse stays available through explicit `-c mcp_servers.<fuse>...` overrides.
-    Permission level = today's agy workers (always-proceed, no sandbox; write_scope enforced by brief +
-    verification): --dangerously-bypass-approvals-and-sandbox (`exec resume` has no -s flag).
+    Sandbox policy:
+      - `read_only=True`: ALWAYS enforces a read-only sandbox (never passes bypass even if `bypass_sandbox=True`),
+        using `-s read-only` on `exec` and `-c sandbox_mode="read-only"` on `exec resume`, with `approval_policy="never"`.
+      - `read_only=False`: uses `--dangerously-bypass-approvals-and-sandbox` when `bypass_sandbox=True` (default
+        for write jobs that run SSH/artifact writes outside `workspace_dir`), or `workspace-write` + `approval_policy="never"`
+        when `bypass_sandbox=False` (`ZTC_WF_CODEX_BYPASS_SANDBOX=0`).
     """
     if resume_thread_id is not None and not is_codex_thread_id(resume_thread_id):
         raise ValueError(f"refusing to resume codex thread with a non-UUID id: {resume_thread_id!r}")
@@ -215,15 +224,27 @@ def build_codex_command(
         "--disable", "plugins",
         "--disable", "apps",
         "--disable", "remote_plugin",
-        "--dangerously-bypass-approvals-and-sandbox",
-        "-m", base_model,
     ]
+    if read_only:
+        if resume_thread_id:
+            cmd += ["-c", f"sandbox_mode={toml_str('read-only')}"]
+        else:
+            cmd += ["-s", "read-only"]
+        cmd += ["-c", f"approval_policy={toml_str('never')}"]
+    elif bypass_sandbox:
+        cmd.append("--dangerously-bypass-approvals-and-sandbox")
+    else:
+        if resume_thread_id:
+            cmd += ["-c", f"sandbox_mode={toml_str('workspace-write')}"]
+        else:
+            cmd += ["-s", "workspace-write"]
+        cmd += ["-c", f"approval_policy={toml_str('never')}"]
+    cmd += ["-m", base_model]
     if effort:
         cmd += ["-c", f"model_reasoning_effort={toml_str(effort)}"]
     cmd += [
         "-c", f"project_doc_fallback_filenames={toml_value(['GEMINI.md'])}",
-        "-c", f"shell_environment_policy.inherit={toml_str('all')}",
-        "-c", "shell_environment_policy.ignore_default_excludes=true",
+        "-c", "shell_environment_policy.ignore_default_excludes=false",
         "-c", project_trust_override(workspace_dir),
     ]
     cmd += list(fuse_overrides)

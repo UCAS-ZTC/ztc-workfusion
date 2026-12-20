@@ -1,7 +1,7 @@
 [project]
 name = "ztc-workfusion"
 version = "1.6.3"
-description = "MCP dispatcher: Claude Code coordinator -> unmodified Antigravity CLI (Gemini 4 Neon) engineering jobs, with detached runners and zero-turn waiting."
+description = "MCP dispatcher: Claude Code coordinator -> unmodified Antigravity CLI (Gemini 4 Neon) and OpenAI Codex CLI (GPT) engineering jobs with optional Google Colab GPU backend, detached runners, and zero-turn waiting."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

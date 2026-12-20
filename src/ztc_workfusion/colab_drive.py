@@ -389,9 +389,10 @@ def mint_drive_file_token(
 # ---------------------------------------------------------------------------- Local HMAC-SHA256 authentication
 
 def load_or_create_hmac_key(config: WorkfusionConfig) -> bytes:
-    """Load or atomically create `<state_dir>/colab/cache_hmac.key` (`0600`, 32 random bytes)."""
+    """Load or atomically create `<state_dir>/colab/cache_hmac.key` (current-user ACL on Windows / `0600` POSIX)."""
     from .colab import ColabError
     from .colab_relay import _is_reparse_point_win
+    from .fsutil import restrict_file_to_current_user
 
     key_path = config.colab_drive_hmac_key_file
     key_path.parent.mkdir(parents=True, exist_ok=True)
@@ -424,8 +425,7 @@ def load_or_create_hmac_key(config: WorkfusionConfig) -> bytes:
                 os.fsync(fd)
         finally:
             os.close(fd)
-        with contextlib.suppress(OSError):
-            os.chmod(key_path, 0o600)
+        restrict_file_to_current_user(key_path)
         return candidate
     raise ColabError("Could not initialize Drive cache HMAC key file.")
 

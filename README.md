@@ -401,7 +401,7 @@ wf_submit_task({
 
 | 工具 | 作用 |
 |---|---|
-| `wf_submit_task` | 提交任务，立即返回 `job_id` 和 `wait_command`（无墙钟超时，受停滞告警协议与 4+1 并发槽上限保护）。参数如下：<br>• `task_title`、`task_spec`：任务标题和任务书；<br>• `workspace_dir`：工作目录，默认取 `ZTC_WF_DEFAULT_WORKSPACE`；<br>• `model`：`gemini-4-neon-xhigh`（非琐碎工程任务）或 `gemini-4-neon-high`（默认，小型机械修改）；<br>• `session_key`：工作流名，用来续接对话；<br>• `read_only`：只读任务（`write_scope` 固定为 `[]`）；<br>• `ssh_hosts`：省略（`None`）时使用 `ZTC_WF_DEFAULT_SSH_HOSTS`；传 `[]` 表示纯本地任务（禁止 SSH）；其余主机须在 `ZTC_WF_ALLOWED_SSH_HOSTS` 内；<br>• `fuse_review`：`auto`（默认）、`required` 或 `off`；<br>• `fuse_review_focus`：审核重点；<br>• `write_scope`：可选写范围租约列表（本地路径或 `<host>:/abs/path`，目录覆盖其下所有路径，支持 `*` / `?` / `**` 通配符；本地 Windows 路径按大小写不敏感与 `/` 归一化）。若与任意工作区中 `QUEUED` / `RUNNING` 任务的 `write_scope` 重叠则默认拒绝并列出冲突任务 ID、标题与重叠项；非只读任务未声明时会在 `warnings` 中提示；<br>• `allow_scope_overlap`：默认 `false`，设为 `true` 可显式覆盖写范围重叠拒绝；<br>• `stall_minutes`：可选单任务停滞告警阈值（分钟），省略时取 `ZTC_WF_STALL_MIN`（默认 **30**），自动截断到 **3–720**（发生截断时在 `warnings` 中提示），写入 `spec.json` / `status.json` 并在 `wf_poll_task` / `wf_list_jobs` / `wf_digest` 返回；MCP 活动调用宽限（`timeoutSeconds + 120` 秒）仍叠加在其上；<br>• `park_policy`：`"auto"`（默认，允许代理用 `outcome="parked"` 释放并发槽等待远程作业并自动续接）或 `"off"`（从任务书中移除驻留说明并拒绝驻留请求）；<br>• `replace_parked`：默认 `false`；当同一 `session_key` 上已有 `PARKED` 任务时默认拒绝提交并给出任务 ID，设为 `true` 会先取消该驻留任务再提交新轮次；<br>• `brief_template`：可选任务书模板名（内置 `experiment` / `readout` / `code_change` / `survey`，或 `<workspace>/.workfusion/briefs/<name>.md` 覆盖/自定义，同名以工作区为准）；将 `task_spec` 原样字面插入唯一 `{{TASK}}` 槽位，未知模板或缺少/重复 `{{TASK}}` 时直接报错；省略时行为不变；<br>• `priority`：`"normal"`（默认，使用普通槽位 `0..cap-1`）或 `"high"`（优先探测额外预留槽位 `cap..cap+reserved-1`，其次使用普通槽位 `0..cap-1`）；驻留唤醒重新抢槽沿用原优先级；<br>• `park_resume_model`：可选驻留唤醒续接轮次使用的模型（须在允许模型列表内，省略时沿用 `model`）；逐次记录到 `park_resume_models`，若 `agy` 不支持续接切模型则自动检测并回退 `model`；<br>• `colab`：默认 `false`；设为 `true` 时允许该任务通过 `ztc-wf colab ...` 使用 Google Colab 补充 GPU（并在任务书中附带 Colab 操作与 `nohup` 后台运行说明；`false` 时 `spec.json`、`status.json`、`prompt.md` 与 v1.0.2 完全一致）；<br>• `colab_budget_cu`：默认 `20`（CU），仅在 `colab=true` 时生效的单任务计算单元上限（超过上限或剩余不足以覆盖 5 分钟最低准入窗口时拒绝 `new`，运行/驻留中超限时由回收器自动停止运行时） |
+| `wf_submit_task` | 提交任务，立即返回 `job_id` 和 `wait_command`（无墙钟超时，受停滞告警协议与 4+1 并发槽上限保护）。参数如下：<br>• `task_title`、`task_spec`：任务标题和任务书；<br>• `workspace_dir`：工作目录，默认取 `ZTC_WF_DEFAULT_WORKSPACE`；<br>• `model`：`gemini-4-neon-xhigh`（非琐碎工程任务）或 `gemini-4-neon-high`（默认，小型机械修改），以及 Codex/GPT 默认唯一允许型号 `gpt-6.3-astra-xhigh`（其他满足能力下限的 GPT 型号须通过 `ZTC_WF_CODEX_MODELS` 显式放开）；<br>• `session_key`：工作流名，用来续接对话；<br>• `read_only`：只读任务（`write_scope` 固定为 `[]`；Codex 引擎强制传递 `-s read-only` / `sandbox_mode="read-only"`，agy 引擎禁用 `--dangerously-skip-permissions`，可选 `ZTC_WF_AGY_SANDBOX_READ_ONLY=1` 追加 `--sandbox`）；<br>• `ssh_hosts`：省略（`None`）时使用 `ZTC_WF_DEFAULT_SSH_HOSTS`；传 `[]` 表示纯本地任务（禁止 SSH）；其余主机须在 `ZTC_WF_ALLOWED_SSH_HOSTS` 内；<br>• `fuse_review`：`auto`（默认）、`required` 或 `off`；<br>• `fuse_review_focus`：审核重点；<br>• `write_scope`：可选写范围租约列表（本地路径或 `<host>:/abs/path`，目录覆盖其下所有路径，支持 `*` / `?` / `**` 通配符；本地 Windows 路径按大小写不敏感与 `/` 归一化）。若与任意工作区中 `QUEUED` / `RUNNING` 任务的 `write_scope` 重叠则默认拒绝并列出冲突任务 ID、标题与重叠项；非只读任务未声明时会在 `warnings` 中提示；<br>• `allow_scope_overlap`：默认 `false`，设为 `true` 可显式覆盖写范围重叠拒绝；<br>• `stall_minutes`：可选单任务停滞告警阈值（分钟），省略时取 `ZTC_WF_STALL_MIN`（默认 **30**），自动截断到 **3–720**（发生截断时在 `warnings` 中提示），写入 `spec.json` / `status.json` 并在 `wf_poll_task` / `wf_list_jobs` / `wf_digest` 返回；MCP 活动调用宽限（`timeoutSeconds + 120` 秒）仍叠加在其上；<br>• `park_policy`：`"auto"`（默认，允许代理用 `outcome="parked"` 释放并发槽等待远程作业并自动续接）或 `"off"`（从任务书中移除驻留说明并拒绝驻留请求）；<br>• `replace_parked`：默认 `false`；当同一 `session_key` 上已有 `PARKED` 任务时默认拒绝提交并给出任务 ID，设为 `true` 会先取消该驻留任务再提交新轮次；<br>• `brief_template`：可选任务书模板名（内置 `experiment` / `readout` / `code_change` / `survey`，或 `<workspace>/.workfusion/briefs/<name>.md` 覆盖/自定义，同名以工作区为准）；将 `task_spec` 原样字面插入唯一 `{{TASK}}` 槽位，未知模板或缺少/重复 `{{TASK}}` 时直接报错；省略时行为不变；<br>• `priority`：`"normal"`（默认，使用普通槽位 `0..cap-1`）或 `"high"`（优先探测额外预留槽位 `cap..cap+reserved-1`，其次使用普通槽位 `0..cap-1`）；驻留唤醒重新抢槽沿用原优先级；<br>• `park_resume_model`：可选驻留唤醒续接轮次使用的模型（须在允许模型列表内，省略时沿用 `model`）；逐次记录到 `park_resume_models`，若 `agy` 不支持续接切模型则自动检测并回退 `model`；<br>• `colab`：默认 `false`；设为 `true` 时允许该任务通过 `ztc-wf colab ...` 使用 Google Colab 补充 GPU（并在任务书中附带 Colab 操作与 `nohup` 后台运行说明；`false` 时 `spec.json`、`status.json`、`prompt.md` 与 v1.0.2 完全一致）；<br>• `colab_budget_cu`：默认 `20`（CU），仅在 `colab=true` 时生效的单任务计算单元上限（超过上限或剩余不足以覆盖 5 分钟最低准入窗口时拒绝 `new`，运行/驻留中超限时由回收器自动停止运行时） |
 | `wf_supervise_task` | 对活动任务或失败/未完结任务下发监督动作（写入 `supervisor.json`）：<br>• 活动任务：`wait`（续等 `minutes` 分钟）、`set_stall`（排队/运行/`PARKED` 随时调整停滞阈值到 3–720 分钟）、`nudge`（停本地进程树并续接对话，可附 `message`）、`unpark`（立即唤醒 `PARKED` 的远程或额度等待任务，可附 `message`/`note`）、`cancel`（取消任务）；<br>• 终态续跑（v1.3.0，**失败后优先使用**）：`continue` 原地续跑失败（`FAILED` / `STALLED` / `CANCELLED` / `QUOTA_EXCEEDED` / `CIRCUIT_BROKEN` / `TIMEOUT` / `AUTH_REQUIRED`）或非干净 `SUCCESS`（`outcome` 为 `partial`/`blocked`/`failed`、非空 `needs_decision` 或存在未判误报阻塞标记）的任务：复用同 `job_id` 与同对话、归档上轮到 `attempts/<n>/`、生成短 `continue_<attempt>.md`（支持内联 `message` ≤ 16,000 字或 MCP 工作区/任务目录内 UTF-8 `message_file` ≤ 128 KiB，二者互斥）、可选 `model` 白名单覆盖（不支持时自动回退）与 `allow_scope_overlap`；拒绝运行中（改用 `nudge`）、`PARKED`（改用 `unpark`）、干净 `SUCCESS`（改用同 `session_key` 提交新任务）、无 `conversation_id` 或超出 `ZTC_WF_MAX_CONTINUES` 上限的任务 |
 | `wf_poll_task` | 查看状态或最终结果（默认立即返回，最多等 600 秒；含 `claude_session`、`server_version` / `tool_version`（如有）、`write_scope`（如有）、`stall_minutes` / `stall_minutes_changed_at`（如有），运行中含 `stall_alert` / `supervisor_log`，终态若已销项则附带 `resolution`）。一般用不到，优先用后台 `wait_command` |
 | `wf_cancel_task` | 取消任务：结束本地的 agy / PowerShell / ssh 进程树。**agent 已经在服务器上启动的作业不会停**，结果里的 `launch_commands` 会列出它们 |
@@ -776,20 +776,30 @@ ztc-wf reverify --since YYYY-MM-DD [--workspace DIR] [--codes write_outside_scop
 | `ZTC_WF_STATE_DIR` | `<repo>/state` | 任务索引、会话映射和锁文件的位置 |
 | `ZTC_WF_SCHEMA_PATH` / `ZTC_WF_SETTINGS_PATH` | 仓库内的文件 | 回执 Schema / agy 设置文件 |
 | `ZTC_WF_DISABLE_SLASH_COMMANDS` | 1 | 给 agy 加 `--disable-slash-commands` |
-| `ZTC_WF_SKIP_PERMISSIONS` | 0 | 给 agy 加 `--dangerously-skip-permissions`（一般不需要：设置文件里已有 `always-proceed`） |
+| `ZTC_WF_SKIP_PERMISSIONS` | 0 | 给 agy 加 `--dangerously-skip-permissions`（一般不需要：设置文件里已有 `always-proceed`；`read_only=true` 时强制忽略） |
+| `ZTC_WF_AGY_SANDBOX_READ_ONLY` | 0 | 设为 `1` 时对 `read_only=true` 的 agy 任务额外追加 `--sandbox`（实验性选项，默认关闭以避免影响无头 SSH 检查） |
+| `ZTC_WF_CODEX_BYPASS_SANDBOX` | 1 | 写任务（`read_only=false`）是否给 Codex 加 `--dangerously-bypass-approvals-and-sandbox`；设为 `0` 时改用 `workspace-write` + `approval_policy="never"`；`read_only=true` 时始终强制 `read-only` 沙箱 |
+| `ZTC_WF_ALLOW_UNDETACHED_RUNNER` | 0 | Windows 上 `CREATE_BREAKAWAY_FROM_JOB` 失败时默认直接报错，防止静默退化为随 MCP 重启而终止的 runner；设为 `1` 才显式允许退化回退 |
+| `ZTC_WF_DRIVE_WORKER_WRITE` | `full` | 专用数据 Drive 的 worker 写权限策略（v1.5.0 默认 `full`）；设为 `results` 可收紧 worker 仅能写入 `ztc-results/<own_job_id>/**` |
 
 ## 安全
 
-- 启动 agy 之前会清掉这些环境变量：`CLAUDE*`（包括 `CLAUDECODE`）、`ANTHROPIC_*`、`PYTHONPATH`、`VIRTUAL_ENV` 等，
-  并去掉 PATH 里本项目 venv 的路径项。这样既不会把 Claude 的账号信息带给 Gemini，嵌套启动的审核用 Claude 也能正常启动。
+- 启动**所有** worker（agy 与 codex，无论是否开启 `colab`）之前都会清掉以下敏感与跨引擎环境变量：
+  `CLAUDE*`（包括 `CLAUDECODE`）、`ANTHROPIC_*`、`GEMINI_*`、`GOOGLE_*`、`ZTC_FUSE_*`、`GITHUB_*`、`HF_*`、`AWS_*`、
+  `OPENAI_API_KEY`、`CODEX_API_KEY`、`OPENAI_BASE_URL`、`HUGGING_FACE_HUB_TOKEN`、全部 `COLAB_WORKER_STRIP_PREFIXES`
+  （`ZTC_WF_COLAB_*` / `ZTC_WF_DRIVE_*` / `ZTC_WF_DATA_DRIVE_*` / `ZTC_WF_RCLONE*` / `ZTC_WF_PUSH_*` / `RCLONE_*`）、
+  `PYTHONPATH`、`VIRTUAL_ENV` 等，并去掉 PATH 里本项目 venv 的路径项。Codex 引擎同时启用
+  `shell_environment_policy.ignore_default_excludes=false`（不再强制 `inherit="all"` 或禁用默认 `*KEY*`/`*SECRET*`/`*TOKEN*` 过滤）。
 - **白名单**：
-  - 模型只允许 `gemini-4-neon-high` 和 `gemini-4-neon-xhigh`；
+  - 模型默认只允许 `gemini-4-neon-high`、`gemini-4-neon-xhigh` 和 `gpt-6.3-astra-xhigh`（其余满足能力下限的 GPT 型号须经 `ZTC_WF_CODEX_MODELS` 显式放开）；
   - SSH 主机只允许配置的白名单；
   - 每条 ssh 命令都必须带 `-o BatchMode=yes`。
 - **进程管理**：
-  - agy 和它的子进程都放在 Windows Job 对象里，runner 退出时它们一起退出；
+  - agy/codex 和它们的子进程都放在 Windows Job 对象里，runner 退出时它们一起退出；
+  - Windows 上若 runner 无法通过 `CREATE_BREAKAWAY_FROM_JOB` 脱离父 Job 对象则默认直接失败（除非显式设置 `ZTC_WF_ALLOW_UNDETACHED_RUNNER=1`）；
   - 只在进程映像名和创建时间都和记录一致时才终止进程，防止 PID 被复用后误杀别的程序。
-- `read_only` 只是写在任务书里的规则，不是沙箱强制；越权会出现在 `verification.flags` 里。
+- **秘钥文件权限**：`cache_hmac.key` 在 POSIX 上设为 `0600`，在 Windows NTFS 上通过 `icacls` 收紧为当前用户 + `SYSTEM` + `Administrators`。
+- **`read_only` 边界**：Codex 只读任务强制传递 `-s read-only`（`exec`）或 `-c sandbox_mode="read-only"`（`exec resume`）与 `approval_policy="never"`；agy 只读任务强制禁用 `--dangerously-skip-permissions`（并可选 `ZTC_WF_AGY_SANDBOX_READ_ONLY=1` 追加 `--sandbox`）；其余越权检查仍由任务书与 `verification.flags` 覆盖。
 - **不会形成环形调用**：
   - ztc-fuse 启动审核用的 Claude 时总带 `--strict-mcp-config`，而且不给它 MCP 配置，所以审核者加载不到任何 MCP 服务器，也就加载不到 ztc-workfusion；
   - 注册脚本另外检查 ztc-fuse 的 home 里没有 ztc-workfusion。
@@ -861,7 +871,10 @@ src/ztc_workfusion/
   digest.py        按对话去重的紧凑任务摘要与公平字节截断
   diagnostics.py   零 token 停滞诊断：Job 进程 CPU/IO 增量采样、agy_cli.log 尾部、ssh/scp 远程命令解析
   claude_origin.py 识别提交任务的 Claude Code 对话（父进程链 sessions/<pid>.json、大文件尾部流式读标题、历史回填）
-  agy_runner.py    任务书生成、事件流解析、续接提示词、熔断、环境变量清理
+  agy_runner.py    任务书生成、事件流解析、续接提示词、熔断、跨引擎环境变量清理
+  engines.py       v1.6 引擎选择、模型能力下限与 GPT 模型解析（`gpt-6.3-astra-xhigh` 默认唯一允许）
+  codex_runner.py  v1.6 OpenAI Codex CLI（`codex exec --json`）命令构建、沙箱策略、TOML 编码与事件流翻译
+  codex_exec.py    v1.6 共享 ChatGPT 账号单机锁与 `ztc-wf codex-exec` 强制入口（模型下限与隔离）
   verify.py        确定性的回执核对（含分级 code、md5 自动记录与抄写容错、移动路径降级、写范围检查）与抽查视图
   number_source.py 结构化数字源只读回读（json_key / jsonl / 单行 AST 校验正则 / csv，隔离 python3 -I -S 与 nonce 流式输出）
   guardrails.py    可选研究护栏（test_set / no_bulk_pull / append_only）与引号感知命令解析

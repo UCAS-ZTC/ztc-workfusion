@@ -241,7 +241,7 @@ def append_supervisor_decision(
     if by not in SUPERVISOR_ACTORS:
         raise ValueError(f"supervisor 'by' must be one of {sorted(SUPERVISOR_ACTORS)}, got {by!r}.")
     with FileLock(files.supervisor_lock):
-        raw = read_json(files.supervisor, default=None)
+        raw = read_json(files.supervisor, default=None, strict=True)
         if isinstance(raw, dict) and isinstance(raw.get("decisions"), list):
             decisions = [d for d in raw["decisions"] if isinstance(d, dict)]
             next_id = raw.get("next_id")
@@ -348,9 +348,9 @@ def write_resolution(
 _FLAG_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 
 
-def read_flag_verdicts(files: JobFiles) -> dict[str, dict[str, Any]]:
-    """Read `<job_dir>/flag_verdicts.json` mapping flag code -> verdict record. Tolerates missing/malformed files."""
-    data = read_json(files.flag_verdicts, default=None)
+def read_flag_verdicts(files: JobFiles, *, strict: bool = False) -> dict[str, dict[str, Any]]:
+    """Read `<job_dir>/flag_verdicts.json` mapping flag code -> verdict record. Tolerates missing/malformed files when strict=False."""
+    data = read_json(files.flag_verdicts, default=None, strict=strict)
     if not isinstance(data, dict):
         return {}
     raw = data.get("verdicts")
@@ -385,7 +385,7 @@ def record_flag_verdict(
         "by": by,
     }
     with FileLock(files.flag_verdicts_lock):
-        existing = read_flag_verdicts(files)
+        existing = read_flag_verdicts(files, strict=True)
         existing[clean_code] = record
         atomic_write_json(files.flag_verdicts, {"verdicts": existing})
     return record
