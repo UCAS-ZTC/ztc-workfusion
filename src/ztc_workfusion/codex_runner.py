@@ -35,7 +35,14 @@ from .process_utils import kill_process_tree
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 # Environment never passed to codex: API keys would switch codex from the ChatGPT login to API billing and
 # would be visible to the worker shell.
-CODEX_SCRUBBED_ENV_NAMES: frozenset[str] = frozenset({"OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"})
+CODEX_SCRUBBED_ENV_NAMES: frozenset[str] = frozenset({
+    "OPENAI_API_KEY",
+    "CODEX_API_KEY",
+    "OPENAI_BASE_URL",
+    "CODEX_THREAD_ID",
+    "CODEX_SESSION_ID",
+    "CODEX_CI",
+})
 # Proxy variables forwarded by NAME to the ztc-fuse MCP server (codex starts MCP servers with a minimal env).
 _PROXY_ENV_NAMES: tuple[str, ...] = ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
                                      "http_proxy", "https_proxy", "no_proxy", "all_proxy")
@@ -279,9 +286,14 @@ def codex_extra_env(codex_argv: list[str]) -> dict[str, str]:
 # --------------------------------------------------------------------------------------------
 
 def _run_quick(cmd: list[str], timeout: float) -> tuple[Optional[int], str, str]:
+    from .agy_runner import build_clean_worker_env
+    from .engines import ENGINE_CODEX
+
+    env = build_clean_worker_env(engine=ENGINE_CODEX)
+    env = {k: v for k, v in env.items() if k.upper() not in CODEX_SCRUBBED_ENV_NAMES}
     try:
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                creationflags=_NO_WINDOW if os.name == "nt" else 0)
+                                env=env, creationflags=_NO_WINDOW if os.name == "nt" else 0)
     except OSError as exc:
         return None, "", str(exc)
     try:
@@ -800,9 +812,9 @@ def final_answer_rule(schema_path: Optional[Path]) -> str:
     return (
         "## Final answer format (mandatory)\n"
         f"Your last message must be exactly ONE JSON object matching the report schema{where} "
-        "(`outcome`, `summary` <= 300 chars, `changes`, `checks`, `numbers` with `source_file` + one locator, "
-        "`server_jobs`, `artifacts`, `fuse_review`, `open_issues`, `needs_decision`; `park` when "
-        "`outcome` is `parked`). No prose before or after it and no code fences."
+        "(`outcome`, `summary` <= 600 chars, optional `details`, `changes`, `checks`, `numbers` with "
+        "`source_file` + one locator, `server_jobs`, `artifacts`, `fuse_review`, `open_issues`, "
+        "`needs_decision`; `park` when `outcome` is `parked`). No prose before or after it and no code fences."
     )
 
 

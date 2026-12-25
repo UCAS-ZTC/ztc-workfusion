@@ -23,21 +23,35 @@ from typing import Any, Callable, Iterable, Optional
 
 import ztc_workfusion
 from . import claude_origin
-from .agy_runner import build_prompt_document, normalize_fuse_mode, probe_agy_version
+from .agy_runner import build_clean_worker_env, build_prompt_document, normalize_fuse_mode, probe_agy_version
 from .codex_runner import codex_version_tuple, probe_codex_login, probe_codex_version
 from .engines import ENGINE_AGY, ENGINE_CODEX, MIN_CODEX_VERSION, RECOMMENDED_CODEX_MODEL, normalize_attempts, status_models
 from .brief_templates import expand_brief_template
-from .colab import (colab_cli_available, colab_status_summary, freeze_policy_on_submit,
-                    job_cu_spent, job_has_active_runtimes, policy_to_runtime_dict,
-                    reap_job_runtimes, reopen_job_colab_lease, touch_job_runtimes_activity)
+from .colab import (
+    _GOOGLE_TOKEN_RE,
+    _INI_SECRET_LINE_RE,
+    _REDACT_RE,
+    colab_cli_available,
+    colab_status_summary,
+    freeze_policy_on_submit,
+    job_cu_spent,
+    job_has_active_runtimes,
+    policy_to_runtime_dict,
+    reap_job_runtimes,
+    redact_secrets,
+    reopen_job_colab_lease,
+    touch_job_runtimes_activity,
+)
 from .colab_rclone import check_data_drive_health
+from .colab_relay import _is_reparse_point_win
 from .config import (DEFAULT_COLAB_BUDGET_CU, DEFAULT_PRIORITY, FUSE_MIN_TIMEOUT_S, LOCAL_ENV_STATE,
                      MAX_STALL_MINUTES, MIN_STALL_MINUTES, PACKAGE_ROOT, WorkfusionConfig,
                      clamp_stall_minutes, normalize_priority, normalize_priority_safe,
                      read_mcp_timeout, validate_colab_budget_cu)
 from .diagnostics import DEFAULT_DIAG_MAX_BYTES, bound_diagnostics
 from .digest import (ALL_SCOPE_KEY, DEFAULT_DIGEST_MAX_BYTES, build_active_item,
-                     build_finished_item, build_parked_item, is_job_seen, mark_digest_seen,
+                     build_finished_item, build_parked_item, digest_bucket_key, digest_fallback_note,
+                     digest_scope_label, is_job_seen, job_matches_session, mark_digest_seen,
                      read_digest_seen, read_digest_seen_attempts, read_digest_watermarks,
                      render_digest)
 from .fsutil import FileLock, atomic_write_json, read_json
@@ -58,12 +72,13 @@ from .notes_inbox import (accept_inbox_notes, count_inbox_notes, inbox_path, lis
 from .park import (MAX_RECOVER_ATTEMPTS, RECOVER_THROTTLE_S, compact_parked_row,
                    count_park_progress, normalize_park_policy, summarize_wait_for)
 from .process_utils import kill_if_same, kill_process_tree, truncate_json_payload, utf8_size
-from .quota import build_continue_document, format_quota_summary, redact_emails
+from .quota import _EMAIL_RE, build_continue_document, format_quota_summary, redact_emails
 from .runner import (_all_queue_entries, _build_status_parked, _finalize_attempts_list,
                      _remove_continue_state, _remove_park_state, _valid_continue_state,
                      _valid_park_state_snapshot, result_brief, write_full_result)
 from .server_registry import (OUTDATED_SERVER_HINT, is_version_older,
-                              list_servers as list_server_heartbeats)
+                              list_servers as list_server_heartbeats,
+                              outdated_hint_for_host)
 from .session_store import SessionStore
 from .verify import (FLAG_SEVERITIES, KNOWN_FLAG_CODES, extract_flag_details, load_evidence,
                      merge_offline_reverify, merge_remote_reverify, number_evidence, verify_report)
@@ -74,6 +89,135 @@ from .workstreams import (DEFAULT_WORKSTREAMS_MAX_BYTES, DEFAULT_WORKSTREAMS_SIN
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _WIN_RESERVED_DEVICE_RE = re.compile(r"^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)", re.IGNORECASE)
+
+_ARTIFACT_KEY_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bsk-(?:ant-[A-Za-z0-9_-]{8,}|proj-[A-Za-z0-9_-]{8,}|[A-Za-z0-9_-]{16,})"), "REDACTED"),
+    (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"), "REDACTED"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"), "REDACTED"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "REDACTED"),
+    (re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"), "REDACTED"),
+    (
+        re.compile(
+            r"(?i)(\b[A-Z0-9_]*(?:API_KEY|ACCESS_KEY|SECRET_KEY|AUTH_TOKEN|PRIVATE_TOKEN)\s*[:=]\s*['\"]?)"
+            r"([^\s'\"`,;]{8,})"
+        ),
+        r"\1REDACTED",
+    ),
+)
+
+
+def _ps_quote(value: str) -> str:
+    """PowerShell single-quoted string literal (prevents $var and backtick expansion)."""
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _redact_artifact_text(text: str) -> str:
+    """Redact emails, OAuth/Colab tokens, and common API key prefixes in read_artifact output."""
+    out = redact_secrets(redact_emails(text))
+    for rx, repl in _ARTIFACT_KEY_PATTERNS:
+        out = rx.sub(repl, out)
+    return out
+
+
+_ARTIFACT_REDACT_CTX_BYTES = 128
+
+
+def _redact_artifact_window(prefix: str, body: str, suffix: str) -> str:
+    """Redact secrets in `body`, including any secret straddling a pagination boundary into `prefix`/`suffix`."""
+    if not body:
+        return ""
+    if not prefix and not suffix:
+        return _redact_artifact_text(body)
+    full = prefix + body + suffix
+    b0 = len(prefix)
+    b1 = b0 + len(body)
+    spans: list[tuple[int, int]] = []
+
+    def _collect(rx: re.Pattern[str], *, secret_after_last_group: bool = False, secret_group: Optional[int] = None) -> None:
+        for m in rx.finditer(full):
+            if secret_group is not None and m.lastindex and m.lastindex >= secret_group:
+                ms, me = m.span(secret_group)
+            elif secret_after_last_group and m.lastindex:
+                ms, me = m.end(m.lastindex), m.end()
+            else:
+                ms, me = m.span()
+            if me <= b0 or ms >= b1:
+                continue
+            # Only pre-mask matches that straddle the chunk boundary; interior matches are handled cleanly below.
+            if ms < b0 or me > b1:
+                cs = max(0, ms - b0)
+                ce = min(len(body), me - b0)
+                if ce > cs:
+                    spans.append((cs, ce))
+
+    _collect(_EMAIL_RE)
+    _collect(_GOOGLE_TOKEN_RE)
+    _collect(_INI_SECRET_LINE_RE, secret_after_last_group=True)
+    _collect(_REDACT_RE, secret_after_last_group=True)
+    for rx, repl in _ARTIFACT_KEY_PATTERNS:
+        _collect(rx, secret_group=2 if r"\1" in repl else None)
+
+    masked_body = body
+    if spans:
+        spans.sort()
+        merged: list[tuple[int, int]] = []
+        for s, e in spans:
+            if merged and s <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+            else:
+                merged.append((s, e))
+        parts: list[str] = []
+        pos = 0
+        for s, e in merged:
+            parts.append(body[pos:s])
+            parts.append("REDACTED")
+            pos = e
+        parts.append(body[pos:])
+        masked_body = "".join(parts)
+    return _redact_artifact_text(masked_body)
+
+
+def _align_utf8_slice(
+    raw: bytes,
+    *,
+    trim_leading: bool,
+    trim_trailing: bool,
+) -> tuple[bytes, int]:
+    """Trim incomplete UTF-8 sequences at chunk boundaries without advancing past split characters.
+
+    Returns `(aligned_bytes, leading_bytes_skipped)`. Guarantees non-empty return whenever `raw` is
+    non-empty so paginated readers can never stall in an infinite loop.
+    """
+    if not raw:
+        return raw, 0
+    lead_skip = 0
+    if trim_leading:
+        # Advance past up to 3 leading UTF-8 continuation bytes (0x80..0xBF).
+        max_lead = min(3, len(raw))
+        while lead_skip < max_lead and (raw[lead_skip] & 0xC0) == 0x80:
+            lead_skip += 1
+    buf = raw[lead_skip:]
+    if trim_trailing and buf:
+        # Inspect up to the last 3 bytes for a truncated multi-byte UTF-8 sequence.
+        n = len(buf)
+        n_cont = 0
+        while n_cont < 3 and n_cont < n and (buf[n - 1 - n_cont] & 0xC0) == 0x80:
+            n_cont += 1
+        lead_idx = n - 1 - n_cont
+        if lead_idx >= 0:
+            lb = buf[lead_idx]
+            expected_len = 0
+            if 0xC2 <= lb <= 0xDF:
+                expected_len = 2
+            elif 0xE0 <= lb <= 0xEF:
+                expected_len = 3
+            elif 0xF0 <= lb <= 0xF4:
+                expected_len = 4
+            if expected_len > 0 and (n - lead_idx) < expected_len:
+                buf = buf[:lead_idx]
+    if not buf:
+        return raw, 0
+    return buf, lead_skip
 
 
 def _spec_rt(spec: Any) -> Optional[dict[str, Any]]:
@@ -214,6 +358,23 @@ def _detect_claude_session_record() -> Optional[dict[str, Any]]:
         return None
 
 
+def _detect_host_origin_record(host_client: str = "auto") -> Optional[dict[str, Any]]:
+    """Best-effort snapshot of the calling host session (Claude Code or Codex). Never raises."""
+    try:
+        info = claude_origin.find_host_origin(host_client=host_client)
+        if not isinstance(info, dict):
+            return None
+        sid = info.get("session_id")
+        if not isinstance(sid, str) or not sid.strip():
+            return None
+        rec = dict(info)
+        rec["session_id"] = sid.strip()
+        rec["detected_at"] = utc_timestamp()
+        return rec
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _probe_claude_session_health() -> Optional[dict[str, Any]]:
     """Best-effort session probe for health_check: `find_claude_session()` fields plus `title`."""
     try:
@@ -275,6 +436,24 @@ class JobManager:
             return cs
         idx = self.store.read_entry(job_id)
         return _valid_claude_session(idx.get("claude_session")) if idx is not None else None
+
+    def _origin_session_for(self, job_id: str, st: dict[str, Any]) -> Optional[dict[str, Any]]:
+        orig = _valid_claude_session(st.get("origin_session"))
+        if orig is not None:
+            return orig
+        idx = self.store.read_entry(job_id)
+        return _valid_claude_session(idx.get("origin_session")) if idx is not None else None
+
+    def _host_client_for(self, job_id: str, st: dict[str, Any]) -> Optional[str]:
+        hc = st.get("host_client")
+        if isinstance(hc, str) and hc.strip():
+            return hc.strip().lower()
+        idx = self.store.read_entry(job_id)
+        if idx is not None:
+            ihc = idx.get("host_client")
+            if isinstance(ihc, str) and ihc.strip():
+                return ihc.strip().lower()
+        return None
 
     def _write_scope_for(self, job_id: str, st: dict[str, Any]) -> Optional[list[str]]:
         ws_val = st.get("write_scope")
@@ -592,10 +771,31 @@ class JobManager:
             compact["host_errors"] = {str(k): str(v)[:100] for k, v in list(copy["host_errors"].items())[:4]}
         return compact
 
-    def _cli_prefix(self) -> str:
+    def _shell_quote_arg(self, value: str, shell: Optional[str] = None) -> str:
+        eff_shell = (shell or self.config.resolved_shell()).strip().lower()
+        if eff_shell == "pwsh":
+            return _ps_quote(value)
+        return f'"{value}"'
+
+    def _cli_prefix(self, shell: Optional[str] = None) -> str:
         py = Path(self.config.python_exe).as_posix()
         src = (PACKAGE_ROOT / "src").as_posix()
+        eff_shell = (shell or self.config.resolved_shell()).strip().lower()
+        if eff_shell == "pwsh":
+            return f"$env:PYTHONPATH={_ps_quote(src)}; & {_ps_quote(py)} -m ztc_workfusion.cli"
         return f'PYTHONPATH="{src}" "{py}" -m ztc_workfusion.cli'
+
+    def _next_step_text(self, *, continued: bool = False) -> str:
+        if self.config.host_client == "codex":
+            return (
+                "Wait via wf_poll_task(job_id, wait_seconds=45) (repeat while active) or run wait_command "
+                "in PowerShell; inspect complete outputs with wf_read_artifact when finished."
+            )
+        what = "continued attempt" if continued else "job"
+        return (
+            f"Run wait_command with Bash run_in_background=true; you are notified with the "
+            f"compact result when the {what} ends. Do not poll in a loop."
+        )
 
     def wait_command(
         self,
@@ -604,8 +804,8 @@ class JobManager:
         return_on_park: bool = False,
         attempt: Optional[int] = None,
     ) -> str:
-        cmd = (f'{self._cli_prefix()} wait {job_id} '
-               f'--state-dir "{self.config.state_dir.as_posix()}"')
+        sd_q = self._shell_quote_arg(self.config.state_dir.as_posix())
+        cmd = f"{self._cli_prefix()} wait {job_id} --state-dir {sd_q}"
         if attempt is not None and int(attempt) > 1:
             cmd += f" --attempt {int(attempt)}"
         if seen_alert > 0:
@@ -648,7 +848,7 @@ class JobManager:
         if isinstance(until, (int, float)) and not isinstance(until, bool) and math.isfinite(float(until)):
             remaining_s = round(max(0.0, float(until) - time.time()), 1)
         prefix = self._cli_prefix()
-        sd = self.config.state_dir.as_posix()
+        sd_q = self._shell_quote_arg(self.config.state_dir.as_posix())
         done, total = count_park_progress(parked)
         cur_att = int(st.get("attempt") or 1)
         is_quota_park = parked.get("kind") == "quota"
@@ -671,9 +871,9 @@ class JobManager:
             "remaining_seconds": remaining_s,
             "parked": {},
             "unpark_command": (
-                f"{prefix} supervise {job_id} --action unpark --note '<reason>' --state-dir \"{sd}\""
+                f"{prefix} supervise {job_id} --action unpark --note '<reason>' --state-dir {sd_q}"
             ),
-            "cancel_command": f"{prefix} cancel {job_id} --reason '<reason>' --state-dir \"{sd}\"",
+            "cancel_command": f"{prefix} cancel {job_id} --reason '<reason>' --state-dir {sd_q}",
             "then_wait": self.wait_command(job_id, attempt=cur_att),
         }
         if is_quota_park:
@@ -682,7 +882,7 @@ class JobManager:
         if not alive:
             payload["runner_alive"] = False
             payload["recovery_needed"] = True
-            payload["recover_command"] = f'{prefix} recover --state-dir "{sd}"'
+            payload["recover_command"] = f"{prefix} recover --state-dir {sd_q}"
         budget = self.config.max_return_bytes
         park_budget = max(256, budget - utf8_size(payload) - 32)
         payload["parked"] = self._bound_parked_for_payload(parked, park_budget)
@@ -695,13 +895,13 @@ class JobManager:
 
     def supervise_commands(self, job_id: str, alert_id: Optional[int] = None) -> list[str]:
         prefix = self._cli_prefix()
-        sd = self.config.state_dir.as_posix()
+        sd_q = self._shell_quote_arg(self.config.state_dir.as_posix())
         a_flag = f" --alert {int(alert_id)}" if alert_id is not None and alert_id > 0 else ""
         return [
-            f"{prefix} supervise {job_id} --action wait{a_flag} --minutes 30 --note '<reason>' --state-dir \"{sd}\"",
-            f"{prefix} supervise {job_id} --action set_stall --minutes 60 --note '<reason>' --state-dir \"{sd}\"",
-            f"{prefix} supervise {job_id} --action nudge{a_flag} --message '<hint>' --note '<reason>' --state-dir \"{sd}\"",
-            f"{prefix} supervise {job_id} --action cancel --note '<reason>' --state-dir \"{sd}\"",
+            f"{prefix} supervise {job_id} --action wait{a_flag} --minutes 30 --note '<reason>' --state-dir {sd_q}",
+            f"{prefix} supervise {job_id} --action set_stall --minutes 60 --note '<reason>' --state-dir {sd_q}",
+            f"{prefix} supervise {job_id} --action nudge{a_flag} --message '<hint>' --note '<reason>' --state-dir {sd_q}",
+            f"{prefix} supervise {job_id} --action cancel --note '<reason>' --state-dir {sd_q}",
         ]
 
     def open_alert_payload(self, job_id: str, seen_alert: int = 0) -> Optional[dict[str, Any]]:
@@ -815,6 +1015,13 @@ class JobManager:
             "codex_models": list(c.codex_models),
             "codex_max_concurrent": c.codex_max_concurrent,
             "codex_account_lock": str(c.codex_account_lock),
+            # v1.7 dual-host & deep-engineering policy.
+            "host_client": c.host_client,
+            "allowed_engines": list(c.allowed_engines),
+            "allowed_models": list(c.allowed_models),
+            "agy_effort": c.agy_effort,
+            "agy_no_server": c.agy_no_server,
+            "agy_print_timeout": c.agy_print_timeout,
         }
 
     def _handover_precheck(self, job_id: str, files: JobFiles, spec: dict[str, Any]) -> Optional[str]:
@@ -928,6 +1135,11 @@ class JobManager:
         colab: bool = False,
         colab_budget_cu: float = DEFAULT_COLAB_BUDGET_CU,
     ) -> dict[str, Any]:
+        if os.environ.get("ZTC_WF_JOB_ID", "").strip():
+            raise ValueError(
+                "Anti-recursion refusal: cannot submit nested ztc-workfusion jobs from inside an active "
+                "worker process (ZTC_WF_JOB_ID is set)."
+            )
         if not (task_title or "").strip() or not (task_spec or "").strip():
             raise ValueError("task_title and task_spec must be non-empty.")
         chosen_model = self.config.validate_model(model)
@@ -1002,7 +1214,18 @@ class JobManager:
             raise ValueError(f"agy settings file {self.config.agy_settings_path}: {problem}")
 
         rules_res = load_rules(self.config.rules_file, ws)
-        claude_session = await asyncio.to_thread(_detect_claude_session_record)
+        origin_session = await asyncio.to_thread(_detect_host_origin_record, self.config.host_client)
+        if isinstance(origin_session, dict) and origin_session.get("host") == "claude":
+            claude_session: Optional[dict[str, Any]] = {
+                "session_id": origin_session["session_id"],
+                "title": origin_session.get("title"),
+                "pid": origin_session.get("pid"),
+                "detected_at": origin_session.get("detected_at"),
+            }
+        elif self.config.host_client == "claude":
+            claude_session = await asyncio.to_thread(_detect_claude_session_record)
+        else:
+            claude_session = None
 
         replaced_parked_ids: list[str] = []
 
@@ -1057,6 +1280,7 @@ class JobManager:
                     brief_template=tmpl_name,
                     brief_template_override=bool(resolved_tmpl and resolved_tmpl.is_override),
                     task_body_override=resolved_tmpl.expanded if resolved_tmpl is not None else None,
+                    host_client=self.config.host_client,
                 )
                 created_ns = time.time_ns()
                 now = round(created_ns / 1e9, 2)
@@ -1095,12 +1319,14 @@ class JobManager:
                 jspec: dict[str, Any] = {
                     "job_id": jid, "task_title": task_title.strip(), "model": chosen_model,
                     "engine": engine,
+                    "host_client": self.config.host_client,
                     "priority": chosen_priority,
                     "server_version": ztc_workfusion.__version__,
                     "workspace_dir": str(ws), "session_key": key, "read_only": bool(read_only),
                     "ssh_hosts": list(hosts), "fuse_review": fuse_mode,
                     "fuse_review_focus": fuse_review_focus, "created_at": now,
                     "created_ns": created_ns, "claude_session": claude_session,
+                    "origin_session": origin_session,
                     "write_scope": norm_scope, "stall_minutes": job_stall_minutes,
                     "park_policy": policy,
                     "park_resume_model": chosen_park_resume_model,
@@ -1114,7 +1340,8 @@ class JobManager:
                 st_init: dict[str, Any] = {
                     "job_id": jid, "status": JobStatus.QUEUED.value, "title": jspec["task_title"],
                     "attempt": 1, "continues": 0, "attempts": [],
-                    "model": chosen_model, "engine": engine, "priority": chosen_priority,
+                    "model": chosen_model, "engine": engine, "host_client": self.config.host_client,
+                    "priority": chosen_priority,
                     "session_key": key, "read_only": bool(read_only),
                     "created_at": now, "resumes": 0, "claude_session": claude_session,
                     "stall_minutes": job_stall_minutes,
@@ -1123,6 +1350,8 @@ class JobManager:
                     "waiting": None,
                     "job_dir": str(jfiles.dir),
                 }
+                if origin_session is not None:
+                    st_init["origin_session"] = origin_session
                 if colab_enabled:
                     st_init["colab"] = True
                     st_init["colab_budget_cu"] = chosen_colab_budget
@@ -1139,6 +1368,7 @@ class JobManager:
                 self.store.register(
                     jid, jfiles.dir, jspec["task_title"],
                     claude_session=claude_session, write_scope=norm_scope, session_key=key,
+                    origin_session=origin_session, host_client=self.config.host_client,
                 )
                 qentry = session_queue_entry(self.config.locks_dir, key, created_ns, jid) if key else None
                 if qentry is not None:  # FIFO position among this session's turns
@@ -1225,9 +1455,10 @@ class JobManager:
                                                     or pending_predecessor(entry) is not None),
             "job_dir": str(files.dir),
             "wait_command": self.wait_command(job_id),
-            "next_step": ("Run wait_command with Bash run_in_background=true; you are notified with the "
-                          "compact result when the job ends. Do not poll in a loop."),
+            "next_step": self._next_step_text(continued=False),
         }
+        if origin_session is not None and claude_session is None:
+            res["origin_session"] = origin_session
         if replaced_parked_ids:
             res["replaced_parked_jobs"] = replaced_parked_ids
         if tmpl_name is not None:
@@ -1436,6 +1667,8 @@ class JobManager:
             "tool_version": _clean_version(st.get("tool_version")),
             "brief_template": st.get("brief_template"),
             "claude_session": self._claude_session_for(job_id, st),
+            "origin_session": self._origin_session_for(job_id, st),
+            "host_client": self._host_client_for(job_id, st),
             "elapsed_seconds": round(time.time() - float(st.get("started_at") or st.get("reopened_at") or st.get("created_at") or time.time()), 1),
             "last_progress_at": st.get("last_progress_at"),
             "stall_minutes": st.get("stall_minutes"),
@@ -1507,13 +1740,17 @@ class JobManager:
     async def poll_task(
         self, job_id: str, wait_seconds: Optional[int] = None, *, min_attempt: Optional[int] = None
     ) -> dict[str, Any]:
-        deadline = time.monotonic() + self.config.clamp_poll_wait_seconds(wait_seconds)
+        effective_wait = self.config.clamp_poll_wait_seconds(wait_seconds)
+        was_clamped = wait_seconds is not None and int(wait_seconds) > effective_wait
+        deadline = time.monotonic() + effective_wait
         while True:
             terminal, payload = self.snapshot(job_id)
             att = int(payload.get("attempt") or 1)
             met_attempt = (min_attempt is None or att >= int(min_attempt))
             remaining = deadline - time.monotonic()
             if (terminal and met_attempt) or remaining <= 0:
+                if was_clamped and not terminal and "clamped_wait_seconds" not in payload:
+                    payload = {**payload, "clamped_wait_seconds": effective_wait}
                 return payload
             await asyncio.sleep(min(1.0, remaining))
 
@@ -1797,6 +2034,14 @@ class JobManager:
         restrict_message_file: bool = False,
     ) -> tuple[bool, dict[str, Any]]:
         """Apply a supervisor action (`wait` / `set_stall` / `nudge` / `cancel` / `unpark` / `continue`). Returns (ok, payload)."""
+        if (os.environ.get("ZTC_WF_JOB_ID") or "").strip():
+            return False, {
+                "job_id": job_id,
+                "error": (
+                    "Anti-recursion refusal: cannot invoke supervise_task from inside an active "
+                    "worker process (ZTC_WF_JOB_ID is set)."
+                ),
+            }
         act = (action or "").strip().lower()
         if act not in SUPERVISOR_ACTIONS:
             return False, {
@@ -2075,6 +2320,15 @@ class JobManager:
                 upgraded_codex_from = sticky_model
                 chosen_model = RECOMMENDED_CODEX_MODEL
         target_engine = self.config.engine_for(chosen_model or spec.get("model"))
+        if not self.config.engine_allowed(target_engine):
+            return False, {
+                "job_id": job_id,
+                "status": st_pre.get("status"),
+                "error": (
+                    f"Engine '{target_engine}' is disabled for host_client='{self.config.host_client}' "
+                    f"(anti-recursion: continue with an allowed Gemini model: {', '.join(self.config.all_models)})."
+                ),
+            }
         if chosen_model is None and target_engine == ENGINE_CODEX:
             spec_m = str(spec.get("model") or "").strip()
             if spec_m and spec_m not in self.config.codex_models:
@@ -2633,7 +2887,8 @@ class JobManager:
                         if chosen_model is not None:
                             st_new["current_model"] = chosen_model
                         for carry_k in (
-                            "claude_session", "stall_minutes_changed_at", "park_resume_model",
+                            "claude_session", "origin_session", "host_client",
+                            "stall_minutes_changed_at", "park_resume_model",
                             "write_scope", "brief_template", "server_version", "colab",
                             "colab_budget_cu", "colab_cu_spent", "supervisor_log", "last_stall",
                             "park_count", "park_resumes", "parked_seconds_total", "park_resume_models",
@@ -2643,6 +2898,18 @@ class JobManager:
                             val = st.get(carry_k)
                             if val is not None:
                                 st_new[carry_k] = val
+                        if st_new.get("origin_session") is None:
+                            orig_fb = self._origin_session_for(job_id, st) or (
+                                spec.get("origin_session") if isinstance(spec.get("origin_session"), dict) else None
+                            )
+                            if orig_fb is not None:
+                                st_new["origin_session"] = orig_fb
+                        if st_new.get("host_client") is None:
+                            hc_fb = self._host_client_for(job_id, st) or (
+                                spec.get("host_client") if isinstance(spec.get("host_client"), str) else None
+                            )
+                            if hc_fb is not None:
+                                st_new["host_client"] = hc_fb
                         st_new["engine"] = job_engine
                         if engine_switch:
                             st_new["waiting_for"] = (
@@ -2784,10 +3051,7 @@ class JobManager:
             "engine": target_engine,
             "decision": reopen_res["decision"],
             "wait_command": self.wait_command(job_id, attempt=new_attempt),
-            "next_step": (
-                "Run wait_command with Bash run_in_background=true; you are notified with the "
-                "compact result when the continued attempt ends. Do not poll in a loop."
-            ),
+            "next_step": self._next_step_text(continued=True),
         }
         if reopen_res.get("engine_switch"):
             payload["engine_switch"] = {"from": job_engine, "to": target_engine, "from_quota_park": quota_handover}
@@ -2965,6 +3229,12 @@ class JobManager:
             cs = self._claude_session_for(jid, st)
             if cs is not None:
                 row["claude_session"] = cs
+            orig_s = self._origin_session_for(jid, st)
+            if orig_s is not None:
+                row["origin_session"] = orig_s
+            hc_val = self._host_client_for(jid, st)
+            if hc_val is not None:
+                row["host_client"] = hc_val
             alert = st.get("stall_alert")
             if (not is_terminal_value(st.get("status"))
                     and not eff_parked
@@ -3641,22 +3911,32 @@ class JobManager:
             raise ValueError(f"scope must be 'this_session' or 'all', got {scope!r}.")
         note: Optional[str] = None
         filter_sid: Optional[str] = None
+        filter_host: Optional[str] = None
         if sc == "all":
             bucket_key = ALL_SCOPE_KEY
             scope_label = "all"
         else:
             det_sid = session_id.strip() if isinstance(session_id, str) and session_id.strip() else None
+            det_host: Optional[str] = None
             if det_sid is None:
-                cs_rec = _detect_claude_session_record()
-                det_sid = str(cs_rec["session_id"]).strip() if cs_rec and cs_rec.get("session_id") else None
+                orig = claude_origin.find_host_origin(host_client=self.config.host_client)
+                if isinstance(orig, dict) and isinstance(orig.get("session_id"), str) and orig["session_id"].strip():
+                    det_sid = orig["session_id"].strip()
+                    det_host = (
+                        str(orig.get("host") or "").strip().lower()
+                        or (self.config.host_client if self.config.host_client != "auto" else None)
+                    )
+            else:
+                det_host = "claude" if self.config.host_client == "claude" else self.config.host_client
             if det_sid:
-                bucket_key = det_sid
+                bucket_key = digest_bucket_key(det_sid, host=det_host)
                 filter_sid = det_sid
-                scope_label = f"session:{det_sid[:12]}"
+                filter_host = det_host
+                scope_label = digest_scope_label(bucket_key)
             else:
                 bucket_key = ALL_SCOPE_KEY
                 scope_label = "all"
-                note = "no Claude session detected"
+                note = digest_fallback_note(self.config.host_client)
 
         seen_map = read_digest_seen(self.config.digest_seen_file)
         seen_ids = set(seen_map.get(bucket_key, []))
@@ -3680,9 +3960,8 @@ class JobManager:
                     self.snapshot(jid)  # convert dead orphan runners to terminal (keeps recoverable PARKED)
                     st = read_status(files)
                 if filter_sid is not None:
-                    cs = self._claude_session_for(jid, st)
-                    job_sid = cs.get("session_id") if isinstance(cs, dict) else None
-                    if job_sid != filter_sid:
+                    idx_ent = self.store.read_entry(jid)
+                    if not job_matches_session(st, filter_sid, index_entry=idx_ent, host=filter_host):
                         continue
                 if files.dir.parent.name == "jobs" and files.dir.parent.parent.name == ".workfusion":
                     ws_candidates.append(files.dir.parent.parent.parent)
@@ -3873,12 +4152,251 @@ class JobManager:
         assert record is not None
         return bool(record.get("ok")), record
 
-    # ------------------------------------------------------------------ health
-    async def _run(self, cmd: list[str], timeout: float) -> tuple[Optional[int], str, str]:
+    # ------------------------------------------------------------------ artifact reader (v1.7.0)
+    def read_artifact(
+        self,
+        job_id: str,
+        target: str = "full_result",
+        offset_bytes: int = 0,
+        max_bytes: int = 16000,
+    ) -> tuple[bool, dict[str, Any]]:
+        """Read-only, path-contained inspection of full_result, logs, prompt, stream tail, or artifacts/*.
+
+        Never follows symlinks/reparse points, never escapes `<job_dir>`, never reads `spec.json` or
+        `colab_relay/`, and redacts emails/secrets. Returns `(ok, payload)`.
+        """
+        jid = str(job_id or "").strip()
+        if not JOB_ID_RE.match(jid):
+            return False, {"job_id": jid, "error": f"Invalid job_id '{jid}'."}
+        files = self._files(jid)
+        if files is None:
+            return False, {"job_id": jid, "error": f"Unknown job_id '{jid}'."}
+        if files.dir.is_symlink() or _is_reparse_point_win(files.dir):
+            return False, {"job_id": jid, "error": "Refused job directory traversing symlink/reparse point."}
+
+        if isinstance(offset_bytes, bool) or isinstance(max_bytes, bool):
+            return False, {"job_id": jid, "error": "offset_bytes and max_bytes must be integers."}
         try:
+            off = max(0, int(offset_bytes))
+            cap = max(256, min(int(max_bytes), 32000))
+        except (TypeError, ValueError):
+            return False, {"job_id": jid, "error": "offset_bytes and max_bytes must be valid integers."}
+
+        raw_target = str(target or "full_result").strip()
+        if not raw_target or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_target):
+            return False, {"job_id": jid, "error": f"Invalid target {target!r}."}
+
+        named_map: dict[str, Path] = {
+            "full_result": files.full_result,
+            "status": files.status,
+            "prompt": files.prompt,
+            "runner_log": files.runner_log,
+            "stderr": files.stderr,
+        }
+        art_root = files.dir / "artifacts"
+
+        def _has_unsafe_link(root: Path, leaf: Path) -> bool:
+            if _is_reparse_point_win(root) or root.is_symlink():
+                return True
+            try:
+                rel = leaf.relative_to(root)
+            except ValueError:
+                return True
+            cur = root
+            for part in rel.parts:
+                cur = cur / part
+                if _is_reparse_point_win(cur) or cur.is_symlink():
+                    return True
+            return not _path_is_within(leaf, root)
+
+        if raw_target == "list_artifacts":
+            std_files: list[dict[str, Any]] = []
+            for label, fp in (*named_map.items(), ("stream_tail", files.stream)):
+                try:
+                    if fp.is_file() and not fp.is_symlink() and not _is_reparse_point_win(fp):
+                        std_files.append({"target": label, "size_bytes": fp.stat().st_size})
+                except OSError:
+                    continue
+            artifacts_list: list[dict[str, Any]] = []
+            truncated_listing = False
+            if art_root.is_dir() and not art_root.is_symlink() and not _is_reparse_point_win(art_root):
+                for dirpath, dirnames, filenames in os.walk(art_root, followlinks=False):
+                    dp = Path(dirpath)
+                    dirnames[:] = sorted(
+                        d for d in dirnames
+                        if not (dp / d).is_symlink() and not _is_reparse_point_win(dp / d)
+                    )
+                    for fn in sorted(filenames):
+                        fp = dp / fn
+                        if fp.is_symlink() or _is_reparse_point_win(fp):
+                            continue
+                        try:
+                            st_art = fp.stat()
+                            if st_art.st_nlink > 1:
+                                continue
+                            rel_p = fp.relative_to(art_root).as_posix()
+                            sz = st_art.st_size
+                        except (OSError, ValueError):
+                            continue
+                        artifacts_list.append({"path": f"artifacts/{rel_p}", "size_bytes": sz})
+                        if len(artifacts_list) >= 500:
+                            truncated_listing = True
+                            break
+                    if truncated_listing:
+                        break
+            out_list: dict[str, Any] = {
+                "job_id": jid,
+                "target": "list_artifacts",
+                "files": std_files,
+                "artifacts": artifacts_list,
+            }
+            if truncated_listing:
+                out_list["truncated_listing"] = True
+            return True, out_list
+
+        if raw_target == "stream_tail":
+            fp = files.stream
+            if not fp.is_file():
+                return False, {"job_id": jid, "target": raw_target, "error": "stream.ndjson does not exist yet."}
+            if fp.is_symlink() or _is_reparse_point_win(fp):
+                return False, {"job_id": jid, "target": raw_target, "error": "Refused symlink/reparse point."}
+            try:
+                total = fp.stat().st_size
+                start = max(0, total - cap)
+                pre_start = max(0, start - _ARTIFACT_REDACT_CTX_BYTES)
+                with open(fp, "rb") as fh:
+                    fh.seek(pre_start)
+                    pre_b = fh.read(start - pre_start) if start > pre_start else b""
+                    raw_b = fh.read(cap)
+            except OSError as exc:
+                return False, {"job_id": jid, "target": raw_target, "error": f"Could not read stream: {exc}"}
+            aligned_b, lead_skip = _align_utf8_slice(raw_b, trim_leading=(start > 0), trim_trailing=False)
+            aligned_off = start + lead_skip
+            pre_full_b = pre_b + raw_b[:lead_skip]
+            pre_aligned, _ = _align_utf8_slice(pre_full_b, trim_leading=(pre_start > 0), trim_trailing=False)
+            text = _redact_artifact_window(
+                pre_aligned.decode("utf-8", errors="replace"),
+                aligned_b.decode("utf-8", errors="replace"),
+                "",
+            )
+            return True, {
+                "job_id": jid,
+                "target": raw_target,
+                "path": fp.name,
+                "total_bytes": total,
+                "offset_bytes": aligned_off,
+                "returned_bytes": len(aligned_b),
+                "eof": True,
+                "next_offset_bytes": total,
+                "content": text,
+            }
+
+        if raw_target in named_map:
+            fp = named_map[raw_target]
+            display_path = fp.name
+            if not fp.is_file():
+                return False, {
+                    "job_id": jid,
+                    "target": raw_target,
+                    "error": f"Target '{raw_target}' ({fp.name}) does not exist for job '{jid}'.",
+                }
+            if fp.is_symlink() or _is_reparse_point_win(fp) or not _path_is_within(fp, files.dir):
+                return False, {"job_id": jid, "target": raw_target, "error": "Refused symlink/reparse point."}
+        else:
+            norm_rel = raw_target.replace("\\", "/")
+            if norm_rel.startswith("/") or ":" in norm_rel or not norm_rel.startswith("artifacts/"):
+                return False, {
+                    "job_id": jid,
+                    "target": raw_target,
+                    "error": "Artifact target must be a named target or relative path starting with 'artifacts/'.",
+                }
+            rel_body = norm_rel[len("artifacts/"):]
+            parts = [p for p in rel_body.split("/") if p]
+            if not parts or any(p in (".", "..") or _WIN_RESERVED_DEVICE_RE.match(p) for p in parts):
+                return False, {
+                    "job_id": jid,
+                    "target": raw_target,
+                    "error": f"Refused unsafe or disallowed artifact target {raw_target!r}.",
+                }
+            fp = art_root.joinpath(*parts)
+            display_path = "artifacts/" + "/".join(parts)
+            if not art_root.is_dir():
+                return False, {"job_id": jid, "target": raw_target, "error": "artifacts/ directory does not exist."}
+            if _has_unsafe_link(art_root, fp):
+                return False, {
+                    "job_id": jid,
+                    "target": raw_target,
+                    "error": "Refused artifact path escaping artifacts/ or traversing symlink/reparse point.",
+                }
+            if not fp.is_file():
+                return False, {
+                    "job_id": jid,
+                    "target": raw_target,
+                    "error": f"Artifact '{display_path}' not found.",
+                }
+            try:
+                if fp.stat().st_nlink > 1:
+                    return False, {
+                        "job_id": jid,
+                        "target": raw_target,
+                        "error": f"Refused hardlinked artifact '{display_path}'.",
+                    }
+            except OSError as exc:
+                return False, {"job_id": jid, "target": raw_target, "error": f"Could not stat '{display_path}': {exc}"}
+
+        try:
+            total = fp.stat().st_size
+            actual_off = min(off, total)
+            pre_start = max(0, actual_off - _ARTIFACT_REDACT_CTX_BYTES)
+            with open(fp, "rb") as fh:
+                if pre_start > 0:
+                    fh.seek(pre_start)
+                pre_b = fh.read(actual_off - pre_start) if actual_off > pre_start else b""
+                raw_b = fh.read(cap)
+                post_b = fh.read(_ARTIFACT_REDACT_CTX_BYTES) if (actual_off + len(raw_b)) < total else b""
+        except OSError as exc:
+            return False, {"job_id": jid, "target": raw_target, "error": f"Could not read '{display_path}': {exc}"}
+        reached_eof = (actual_off + len(raw_b)) >= total
+        aligned_b, lead_skip = _align_utf8_slice(
+            raw_b,
+            trim_leading=(actual_off > 0),
+            trim_trailing=(not reached_eof),
+        )
+        aligned_off = actual_off + lead_skip
+        next_off = aligned_off + len(aligned_b)
+        pre_full_b = pre_b + raw_b[:lead_skip]
+        post_full_b = raw_b[lead_skip + len(aligned_b):] + post_b
+        pre_aligned, _ = _align_utf8_slice(pre_full_b, trim_leading=(pre_start > 0), trim_trailing=False)
+        post_aligned, _ = _align_utf8_slice(
+            post_full_b, trim_leading=False, trim_trailing=((next_off + len(post_full_b)) < total)
+        )
+        text = _redact_artifact_window(
+            pre_aligned.decode("utf-8", errors="replace"),
+            aligned_b.decode("utf-8", errors="replace"),
+            post_aligned.decode("utf-8", errors="replace"),
+        )
+        return True, {
+            "job_id": jid,
+            "target": raw_target,
+            "path": display_path,
+            "total_bytes": total,
+            "offset_bytes": aligned_off,
+            "returned_bytes": len(aligned_b),
+            "eof": next_off >= total,
+            "next_offset_bytes": next_off,
+            "content": text,
+        }
+
+    # ------------------------------------------------------------------ health
+    async def _run(
+        self, cmd: list[str], timeout: float, *, engine: Optional[str] = None
+    ) -> tuple[Optional[int], str, str]:
+        try:
+            env = build_clean_worker_env(engine=engine)
             proc = await asyncio.create_subprocess_exec(
                 *cmd, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE, creationflags=_NO_WINDOW if os.name == "nt" else 0)
+                stderr=asyncio.subprocess.PIPE, env=env,
+                creationflags=_NO_WINDOW if os.name == "nt" else 0)
         except OSError as exc:
             return None, "", str(exc)
         try:
@@ -3892,8 +4410,21 @@ class JobManager:
         ts, val = self._fuse_cache
         if val is not None and time.monotonic() - ts < 600:
             return val
-        rc, out, _ = await self._run(self.config.agy_argv() + ["mcp", "list"], 15)
-        val = (self.config.fuse_mcp_name in out) if rc == 0 else None
+        rc, out, _ = await self._run(self.config.agy_argv() + ["mcp", "list"], 15, engine=ENGINE_AGY)
+        if rc != 0:
+            val = None
+        else:
+            target = self.config.fuse_mcp_name.strip().lower()
+            found_enabled: Optional[bool] = False
+            for ln in out.splitlines():
+                parts = ln.strip().split()
+                if not parts:
+                    continue
+                if parts[0].lower() == target:
+                    low_tokens = [p.lower() for p in parts[1:]]
+                    found_enabled = not any(tok in ("disabled", "off", "false") for tok in low_tokens)
+                    break
+            val = found_enabled
         self._fuse_cache = (time.monotonic(), val)
         return val
 
@@ -3954,25 +4485,51 @@ class JobManager:
         out["user_agents_md_present"] = (home / "AGENTS.md").is_file()
         return out
 
-    async def health_check(self, deep: bool = False) -> dict[str, Any]:
+    async def health_check(
+        self, deep: bool = False, *, client_mismatch_warning: Optional[str] = None
+    ) -> dict[str, Any]:
         argv = self.config.agy_argv()
-        agy_ok, agy_ver, agy_err = await asyncio.to_thread(probe_agy_version, argv, 15.0)
         fuse_limit = self._fuse_timeout()
-        srv_info = await asyncio.to_thread(self.list_servers)
+
+        async def _disabled_codex() -> dict[str, Any]:
+            return {
+                "enabled": False,
+                "available": False,
+                "models": [],
+                "max_concurrent": self.config.codex_max_concurrent,
+                "note": f"disabled for host_client='{self.config.host_client}' (anti-recursion)",
+            }
+
+        agy_probe_t = asyncio.to_thread(probe_agy_version, argv, 15.0)
+        srv_info_t = asyncio.to_thread(self.list_servers)
+        drive_t = asyncio.to_thread(check_data_drive_health, self.config, timeout=12.0)
+        cs_t = asyncio.to_thread(_probe_claude_session_health)
+        orig_t = asyncio.to_thread(_detect_host_origin_record, self.config.host_client)
+        cdx_t = self._codex_health() if self.config.engine_allowed(ENGINE_CODEX) else _disabled_codex()
+
+        (agy_ok, agy_ver, agy_err), srv_info, drive_health, cs_health, orig_health, cdx_health = await asyncio.gather(
+            agy_probe_t, srv_info_t, drive_t, cs_t, orig_t, cdx_t
+        )
+        fuse_reg = (await self._fuse_registered()) if agy_ok else None
+
         res: dict[str, Any] = {
             "server": "ztc-workfusion",
             "version": ztc_workfusion.__version__,
             "on_disk_version": srv_info["on_disk_version"],
+            "host_client": self.config.host_client,
+            "allowed_engines": list(self.config.allowed_engines),
+            "shell_kind": self.config.resolved_shell(),
             "agy_executable": argv[0] if not self.config.agy_command_prefix else " ".join(argv),
             "agy_available": agy_ok,
             "agy_version": agy_ver if agy_ok else None,
             "agy_error": None if agy_ok else agy_err,
             "allowed_models": list(self.config.allowed_models),
             "default_model": self.config.default_model,
+            "max_return_bytes": self.config.max_return_bytes,
             "allowed_ssh_hosts": list(self.config.allowed_ssh_hosts),
             "default_ssh_hosts": list(self.config.default_ssh_hosts),
             "fuse_mcp_name": self.config.fuse_mcp_name,
-            "fuse_mcp_registered": (await self._fuse_registered()) if agy_ok else None,
+            "fuse_mcp_registered": fuse_reg,
             "fuse_timeout_seconds": fuse_limit,
             "fuse_timeout_ok": None if fuse_limit is None else fuse_limit >= FUSE_MIN_TIMEOUT_S,
             "schema_ok": isinstance(read_json(self.config.schema_path), dict),
@@ -4027,14 +4584,15 @@ class JobManager:
         res["colab_poll_seconds"] = self.config.colab_poll_seconds
         c_sum = colab_status_summary(self.config.colab_status_file)
         res["colab_status"] = c_sum
-        res["data_drive"] = await asyncio.to_thread(check_data_drive_health, self.config, timeout=12.0)
-        res["claude_session"] = await asyncio.to_thread(_probe_claude_session_health)
-        res["codex"] = await self._codex_health()
+        res["data_drive"] = drive_health
+        res["claude_session"] = cs_health
+        res["origin_session"] = orig_health
+        res["codex"] = cdx_health
         res["servers"] = srv_info["servers"]
         res["live_servers"] = srv_info["live_count"]
         res["outdated_servers"] = srv_info["outdated_count"]
         if deep and agy_ok:
-            rc, out, err = await self._run(argv + ["models"], 90)
+            rc, out, err = await self._run(argv + ["models"], 90, engine=ENGINE_AGY)
             listed = [m for m in self.config.allowed_models if m in out]
             res["agy_models_ok"] = rc == 0 and len(listed) == len(self.config.allowed_models)
             if not res["agy_models_ok"]:
@@ -4047,6 +4605,8 @@ class JobManager:
                 ssh[host] = out.strip() if rc == 0 else f"FAILED: {(err or out).strip()[-200:]}"
             res["ssh"] = ssh
         warnings: list[str] = []
+        if client_mismatch_warning:
+            warnings.append(client_mismatch_warning)
         if not self.config.allowed_ssh_hosts:
             warnings.append(
                 "No SSH host is configured (local-only mode). Set ZTC_WF_ALLOWED_SSH_HOSTS "
@@ -4059,15 +4619,16 @@ class JobManager:
             if ver_warn:
                 warnings.append(ver_warn)
         on_disk_ver = srv_info.get("on_disk_version")
+        hint_txt = outdated_hint_for_host(self.config.host_client)
         if srv_info["outdated_count"] > 0 and on_disk_ver:
             warnings.append(
                 f"{srv_info['outdated_count']} live MCP server(s) older than on-disk version {on_disk_ver}: "
-                f"{OUTDATED_SERVER_HINT}."
+                f"{hint_txt}."
             )
         elif on_disk_ver and is_version_older(ztc_workfusion.__version__, on_disk_ver) is True:
             warnings.append(
                 f"This MCP server is running version {ztc_workfusion.__version__} "
-                f"(on-disk version is {on_disk_ver}): {OUTDATED_SERVER_HINT}."
+                f"(on-disk version is {on_disk_ver}): {hint_txt}."
             )
         if isinstance(c_sum, dict) and c_sum.get("error") and "orphan_suspect" in str(c_sum.get("error")):
             warnings.append(f"Colab runtime warning: {c_sum['error']}")

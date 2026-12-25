@@ -1085,7 +1085,7 @@ async def test_supervise_cancel_terminal_refusal_and_mcp_registration(
     mcp, mgr = create_server(cfg)
     tools = await mcp.list_tools()
     tool_names = {t.name for t in tools}
-    assert {"wf_supervise_task", "wf_digest", "wf_notes", "wf_workstreams"} <= tool_names and len(tool_names) == 11
+    assert {"wf_supervise_task", "wf_digest", "wf_notes", "wf_workstreams", "wf_read_artifact"} <= tool_names and len(tool_names) == 12
     sup_tool = next(t for t in tools if t.name == "wf_supervise_task")
     schema = getattr(sup_tool, "input_schema", None) or getattr(sup_tool, "inputSchema", {})
     props = schema.get("properties") or {}
@@ -1710,7 +1710,7 @@ async def test_mcp_stdio_end_to_end(tmp_path: Path) -> None:
             names = {t.name for t in (await session.list_tools()).tools}
             assert names == {"wf_submit_task", "wf_supervise_task", "wf_poll_task", "wf_cancel_task",
                              "wf_list_jobs", "wf_digest", "wf_notes", "wf_workstreams",
-                             "wf_manage_sessions", "wf_health_check", "wf_audit_task"}
+                             "wf_manage_sessions", "wf_health_check", "wf_audit_task", "wf_read_artifact"}
             h = json.loads((await session.call_tool("wf_health_check", {})).content[0].text)
             assert h["agy_available"] is True and h["settings_problem"] is None
             assert h["allowed_models"] == ["gemini-4-neon-high", "gemini-4-neon-xhigh"]

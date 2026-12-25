@@ -12,8 +12,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
-from .engines import (DEFAULT_CODEX_MAX_CONCURRENT, DEFAULT_CODEX_MODELS, MAX_CODEX_CONCURRENT_CAP,
-                      engine_for_model, parse_codex_models)
+from .engines import (AGY_EFFORTS, DEFAULT_CODEX_MAX_CONCURRENT, DEFAULT_CODEX_MODELS, ENGINE_AGY, ENGINE_CODEX,
+                      ENGINES, MAX_CODEX_CONCURRENT_CAP, MIN_CODEX_VERSION, agy_model_allowed, engine_for_model,
+                      parse_agy_extra_models, parse_allowed_engines, parse_codex_models)
 
 # <repo>/src/ztc_workfusion/config.py -> parents[2] is <repo>
 PACKAGE_ROOT = Path(__file__).resolve().parents[2]
@@ -55,9 +56,18 @@ def load_local_env() -> dict[str, object]:
         LOCAL_ENV_STATE.update(file=str(path), keys=keys, error=f"{type(exc).__name__}: {exc}")
     return LOCAL_ENV_STATE
 
-# Model ids verified with `agy models` (agy 1.5.21, 2026-12-05).
+# Model ids verified with `agy models` (agy 1.5.21 / 1.6.1).
 ALLOWED_MODELS: tuple[str, ...] = ("gemini-4-neon-high", "gemini-4-neon-xhigh")
 DEFAULT_MODEL: str = "gemini-4-neon-high"
+DEFAULT_CODEX_HOST_MODEL: str = "gemini-4-neon-xhigh"
+
+# Dual-host orchestrator defaults (v1.7.0+: Claude Code and OpenAI Codex / GPT-6.3-Astra).
+VALID_HOST_CLIENTS: tuple[str, ...] = ("claude", "codex")
+VALID_SHELL_KINDS: tuple[str, ...] = ("bash", "pwsh")
+DEFAULT_MAX_RETURN_BYTES: int = 4096
+DEFAULT_CODEX_HOST_MAX_RETURN_BYTES: int = 16384
+MAX_RETURN_BYTES_CAP: int = 65536
+DEFAULT_CODEX_HOST_POLL_MAX_SEC: int = 55
 
 # Hosts a task may name; empty by default (configure via ZTC_WF_ALLOWED_SSH_HOSTS / ZTC_WF_DEFAULT_SSH_HOSTS).
 ALLOWED_SSH_HOSTS: tuple[str, ...] = ()
@@ -159,6 +169,10 @@ WORKER_SCRUBBED_ENV_PREFIXES: tuple[str, ...] = (
     "GITHUB_",
     "HF_",
     "AWS_",
+    "OPENAI_",
+    "CODEX_SANDBOX",
+    "CODEX_INTERNAL_",
+    "CODEX_MANAGED_",
 ) + COLAB_WORKER_STRIP_PREFIXES
 WORKER_SCRUBBED_ENV_NAMES: frozenset[str] = frozenset({
     "PYTHONPATH",
@@ -172,7 +186,13 @@ WORKER_SCRUBBED_ENV_NAMES: frozenset[str] = frozenset({
     "OPENAI_BASE_URL",
     "ANTHROPIC_API_KEY",
     "HUGGING_FACE_HUB_TOKEN",
+    "CODEX_THREAD_ID",
+    "CODEX_SESSION_ID",
+    "CODEX_CI",
 })
+# Additional prefixes stripped strictly from `agy` (Gemini) workers so parent Codex host settings
+# (including CODEX_HOME) never leak into agy or its child MCP servers.
+AGY_EXTRA_SCRUBBED_ENV_PREFIXES: tuple[str, ...] = ("CODEX_",)
 VALID_COLAB_AUTH: tuple[str, ...] = ("oauth2", "adc")
 _DISALLOWED_WIN_SHIM_EXTS: frozenset[str] = frozenset({".bat", ".cmd", ".com", ".vbs", ".js", ".ps1"})
 
@@ -637,8 +657,35 @@ def _looks_like_node_shim(p: Path) -> bool:
     return head.startswith(b"#!") and (b"node" in head or b"basedir" in head)
 
 
+_CODEX_BIN_VERSION_CACHE: dict[str, Optional[tuple[int, int, int]]] = {}
+
+
+def _probe_codex_bin_version_cached(exe_path: str) -> Optional[tuple[int, int, int]]:
+    if exe_path in _CODEX_BIN_VERSION_CACHE:
+        return _CODEX_BIN_VERSION_CACHE[exe_path]
+    try:
+        from .codex_runner import codex_version_tuple, probe_codex_version
+
+        ok, ver, _ = probe_codex_version([exe_path], timeout=5.0)
+        parsed = codex_version_tuple(ver) if ok else None
+    except Exception:  # noqa: BLE001
+        parsed = None
+    _CODEX_BIN_VERSION_CACHE[exe_path] = parsed
+    return parsed
+
+
+def _default_ztc_codex_candidate() -> Optional[str]:
+    if os.name != "nt":
+        return None
+    base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+    shim = Path(base) / "ztc-codex" / "node_modules" / ".bin" / "codex.cmd"
+    if shim.is_file():
+        return resolve_native_codex(str(shim))
+    return None
+
+
 def resolve_default_codex_bin() -> Optional[str]:
-    """`ZTC_WF_CODEX` (path to codex.exe or to an npm shim) -> `codex` on PATH; never hard-coded."""
+    """`ZTC_WF_CODEX` -> dedicated `%LOCALAPPDATA%\\ztc-codex` / `codex` on PATH (preferring >= MIN_CODEX_VERSION)."""
     env_bin = os.environ.get("ZTC_WF_CODEX", "").strip()
     if env_bin.lower() in {"off", "none", "-"}:
         return None
@@ -646,13 +693,128 @@ def resolve_default_codex_bin() -> Optional[str]:
         # Never run an npm .cmd/.ps1 shim on Windows: cmd.exe would re-parse the argv (quotes, `&` in paths) and
         # the job object would hold cmd.exe instead of codex. No native binary found = codex unavailable.
         return resolve_native_codex(env_bin) or (env_bin if os.name != "nt" else None)
+
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def _add(cand: Optional[str]) -> None:
+        if not cand:
+            return
+        norm = os.path.normcase(os.path.normpath(cand))
+        if norm not in seen:
+            seen.add(norm)
+            candidates.append(cand)
+
+    _add(_default_ztc_codex_candidate())
     for name in ("codex.cmd", "codex.exe", "codex"):
         found = shutil.which(name)
         if found:
-            native = resolve_native_codex(found)
-            if native:
-                return native
-    return None
+            _add(resolve_native_codex(found))
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return candidates[0]
+    best_path: Optional[str] = None
+    best_ver: Optional[tuple[int, int, int]] = None
+    for cand in candidates:
+        ver = _probe_codex_bin_version_cached(cand)
+        if ver is not None and ver >= MIN_CODEX_VERSION:
+            if best_ver is None or ver > best_ver:
+                best_ver = ver
+                best_path = cand
+    return best_path or candidates[0]
+
+
+def normalize_host_client(value: Optional[str]) -> str:
+    """Normalize explicit host client (`claude` | `codex`; alias `gpt` -> `codex`)."""
+    raw = str(value or "claude").strip().lower()
+    if raw in ("codex", "gpt", "openai", "astra"):
+        return "codex"
+    if raw in ("claude", "claude-code", "anthropic"):
+        return "claude"
+    raise ValueError(f"Unsupported host_client {value!r}. Expected 'auto', 'claude', or 'codex'.")
+
+
+def _windows_ancestor_has_codex(start_pid: Optional[int] = None, max_depth: int = 12) -> bool:
+    """Best-effort Windows Toolhelp ancestor scan for `codex.exe` when Track B helper is absent."""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _PE32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_size_t),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
+        if snap in (None, 0, wintypes.HANDLE(-1).value):
+            return False
+        ppids: dict[int, int] = {}
+        names: dict[int, str] = {}
+        try:
+            entry = _PE32W()
+            entry.dwSize = ctypes.sizeof(_PE32W)
+            ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+            while ok:
+                pid = int(entry.th32ProcessID)
+                ppids[pid] = int(entry.th32ParentProcessID)
+                names[pid] = str(entry.szExeFile or "").lower()
+                ok = k32.Process32NextW(snap, ctypes.byref(entry))
+        finally:
+            k32.CloseHandle(snap)
+        cur = int(os.getpid() if start_pid is None else start_pid)
+        visited: set[int] = set()
+        for _ in range(max_depth + 1):
+            if cur <= 0 or cur in visited:
+                break
+            visited.add(cur)
+            if names.get(cur) == "codex.exe":
+                return True
+            nxt = ppids.get(cur)
+            if not nxt or nxt == cur:
+                break
+            cur = nxt
+    except Exception:  # noqa: BLE001
+        return False
+    return False
+
+
+def detect_host_client(explicit: Optional[str] = None) -> str:
+    """Resolve active host client (`claude` or `codex`) from explicit config, env, or ancestor processes."""
+    raw = (explicit if explicit is not None else os.environ.get("ZTC_WF_HOST_CLIENT", "")).strip().lower()
+    if raw and raw != "auto":
+        return normalize_host_client(raw)
+    if os.environ.get("CLAUDE_PID", "").strip() or os.environ.get("CLAUDE_CODE_SESSION_ID", "").strip():
+        return "claude"
+    try:
+        from . import claude_origin
+
+        if claude_origin.find_claude_session() is not None:
+            return "claude"
+        if os.environ.get("CODEX_THREAD_ID", "").strip():
+            return "codex"
+        find_cdx = getattr(claude_origin, "find_codex_host_pid", None)
+        if callable(find_cdx):
+            if find_cdx() is not None:
+                return "codex"
+        elif _windows_ancestor_has_codex():
+            return "codex"
+    except Exception:  # noqa: BLE001
+        if os.environ.get("CODEX_THREAD_ID", "").strip():
+            return "codex"
+    return "claude"
 
 
 def _codex_account_lock_default() -> Path:
@@ -676,6 +838,14 @@ class WorkfusionConfig:
     """Immutable server configuration. Runners receive the parts they need through spec.json."""
 
     agy_bin: str = field(default_factory=resolve_default_agy_bin)
+    # Dual-host identity & engine policy (v1.7.0+): 'claude' or 'codex'. When 'codex', GPT/codex worker
+    # delegation is hard-disabled to prevent self-recursion and ChatGPT single-account contention.
+    host_client: str = "claude"
+    allowed_engines: tuple[str, ...] = ENGINES
+    shell_kind: str = "auto"
+    agy_effort: Optional[str] = None
+    agy_no_server: bool = False
+    agy_print_timeout: Optional[str] = None
     # Second engine (v1.6.0+): OpenAI Codex CLI (ChatGPT sign-in). None = not installed / disabled.
     codex_bin: Optional[str] = field(default_factory=resolve_default_codex_bin)
     # argv prefix replacing codex_bin; used by the tests ([python, fake_codex.py]).
@@ -759,13 +929,62 @@ class WorkfusionConfig:
     drive_token_uri: Optional[str] = None
 
     def __post_init__(self) -> None:
+        host = normalize_host_client(self.host_client)
+        object.__setattr__(self, "host_client", host)
+        # Hard Luma invariant: agy allowed_models may ONLY contain Gemini models (never Claude/Anthropic/GPT).
+        clean_agy_models: list[str] = []
+        for m in self.allowed_models:
+            ms = str(m or "").strip()
+            if not agy_model_allowed(ms):
+                raise ValueError(
+                    f"Disallowed agy model {m!r}: agy strictly allows Gemini models only (never Claude/GPT)."
+                )
+            if ms not in clean_agy_models:
+                clean_agy_models.append(ms)
+        if not clean_agy_models:
+            clean_agy_models = list(ALLOWED_MODELS)
+        object.__setattr__(self, "allowed_models", tuple(clean_agy_models))
+
+        # Normalize allowed_engines and enforce hard anti-recursion on Codex hosts.
+        norm_engines = parse_allowed_engines(",".join(self.allowed_engines), default=ENGINES)
+        if host == "codex":
+            norm_engines = tuple(e for e in norm_engines if e != ENGINE_CODEX) or (ENGINE_AGY,)
+        object.__setattr__(self, "allowed_engines", norm_engines)
+
+        sk = str(self.shell_kind or "auto").strip().lower()
+        if sk not in ("auto",) + VALID_SHELL_KINDS:
+            raise ValueError(f"shell_kind must be 'auto', 'bash', or 'pwsh', got {self.shell_kind!r}.")
+        object.__setattr__(self, "shell_kind", sk)
+
+        if self.agy_effort is not None:
+            eff = str(self.agy_effort).strip().lower()
+            if not eff:
+                object.__setattr__(self, "agy_effort", None)
+            elif eff not in AGY_EFFORTS:
+                raise ValueError(f"agy_effort must be one of {AGY_EFFORTS}, got {self.agy_effort!r}.")
+            else:
+                object.__setattr__(self, "agy_effort", eff)
+
+        if self.agy_print_timeout is not None:
+            pt = str(self.agy_print_timeout).strip()
+            object.__setattr__(self, "agy_print_timeout", pt or None)
+
         clamped = max(1, min(int(self.max_concurrent_jobs), MAX_CONCURRENT_CAP))
         object.__setattr__(self, "max_concurrent_jobs", clamped)
         object.__setattr__(
             self, "codex_max_concurrent", max(1, min(int(self.codex_max_concurrent), MAX_CODEX_CONCURRENT_CAP))
         )
-        cdx = tuple(m for m in parse_codex_models(",".join(self.codex_models), default=()) if m not in self.allowed_models)
-        object.__setattr__(self, "codex_models", cdx)
+        if ENGINE_CODEX not in norm_engines:
+            object.__setattr__(self, "codex_models", ())
+            object.__setattr__(self, "codex_bin", None)
+            object.__setattr__(self, "codex_command_prefix", None)
+        else:
+            cdx = tuple(
+                m for m in parse_codex_models(",".join(self.codex_models), default=()) if m not in self.allowed_models
+            )
+            object.__setattr__(self, "codex_models", cdx)
+        if self.default_model not in self.all_models:
+            object.__setattr__(self, "default_model", self.allowed_models[0])
         if isinstance(self.reserved_slots, bool):
             raise ValueError(f"reserved_slots must be a non-negative integer, got {self.reserved_slots!r}.")
         try:
@@ -1038,16 +1257,40 @@ class WorkfusionConfig:
 
     @property
     def all_models(self) -> tuple[str, ...]:
-        """Every accepted model id: Gemini (agy) whitelist first, then the codex whitelist."""
+        """Every accepted model id: Gemini (agy) whitelist first, then the codex whitelist (if codex allowed)."""
+        if ENGINE_CODEX not in self.allowed_engines:
+            return tuple(self.allowed_models)
         return tuple(self.allowed_models) + tuple(m for m in self.codex_models if m not in self.allowed_models)
 
     def engine_for(self, model: Optional[str]) -> str:
         return engine_for_model(model or self.default_model, agy_models=self.allowed_models,
                                 codex_models=self.codex_models)
 
+    def engine_allowed(self, engine: str) -> bool:
+        return str(engine or "").strip().lower() in self.allowed_engines
+
+    def resolved_shell(self) -> str:
+        """Concrete shell syntax for CLI commands returned to the host ('bash' or 'pwsh')."""
+        if self.shell_kind in VALID_SHELL_KINDS:
+            return self.shell_kind
+        if self.host_client == "codex" and os.name == "nt":
+            return "pwsh"
+        return "bash"
+
     # ---- validation ----------------------------------------------------
     def validate_model(self, model: Optional[str]) -> str:
         chosen = (model or self.default_model).strip()
+        eng = self.engine_for(chosen)
+        if not self.engine_allowed(eng):
+            if self.host_client == "codex" and eng == ENGINE_CODEX:
+                raise ValueError(
+                    f"Engine 'codex' is disabled for host_client='codex' (anti-recursion: delegate "
+                    f"engineering work to Gemini models: {', '.join(self.all_models)})."
+                )
+            raise ValueError(
+                f"Engine '{eng}' is disabled by ZTC_WF_ALLOWED_ENGINES ({', '.join(self.allowed_engines)}). "
+                f"Allowed models: {', '.join(self.all_models)}."
+            )
         if chosen not in self.all_models:
             hint = "" if self.codex_models else " (GPT/codex models are enabled via ZTC_WF_CODEX_MODELS)"
             raise ValueError(
@@ -1080,9 +1323,32 @@ class WorkfusionConfig:
     @classmethod
     def from_env(cls) -> "WorkfusionConfig":
         load_local_env()
-        default_model = _env_str("ZTC_WF_DEFAULT_MODEL", DEFAULT_MODEL)
-        if default_model not in ALLOWED_MODELS:
-            default_model = DEFAULT_MODEL
+        host_client = detect_host_client(os.environ.get("ZTC_WF_HOST_CLIENT"))
+        default_engines = (ENGINE_AGY,) if host_client == "codex" else ENGINES
+        allowed_engines = parse_allowed_engines(os.environ.get("ZTC_WF_ALLOWED_ENGINES"), default=default_engines)
+        if host_client == "codex":
+            allowed_engines = (ENGINE_AGY,)
+        extra_agy = parse_agy_extra_models(os.environ.get("ZTC_WF_AGY_EXTRA_MODELS"))
+        allowed_models = ALLOWED_MODELS + tuple(m for m in extra_agy if m not in ALLOWED_MODELS)
+
+        raw_codex_env = os.environ.get("ZTC_WF_CODEX", "").strip().lower()
+        raw_codex_models = os.environ.get("ZTC_WF_CODEX_MODELS")
+        if ENGINE_CODEX not in allowed_engines:
+            codex_bin = None
+            codex_models: tuple[str, ...] = ()
+        else:
+            codex_bin = resolve_default_codex_bin()
+            if raw_codex_env in {"off", "none", "-"} and raw_codex_models is None:
+                codex_models = ()
+            else:
+                codex_models = parse_codex_models(raw_codex_models)
+
+        fallback_default_model = DEFAULT_CODEX_HOST_MODEL if host_client == "codex" else DEFAULT_MODEL
+        default_model = _env_str("ZTC_WF_DEFAULT_MODEL", fallback_default_model)
+        valid_defaults = allowed_models + (codex_models if ENGINE_CODEX in allowed_engines else ())
+        if default_model not in valid_defaults:
+            default_model = fallback_default_model
+
         allowed_hosts = _env_tuple("ZTC_WF_ALLOWED_SSH_HOSTS", ALLOWED_SSH_HOSTS)
         default_hosts = tuple(
             h for h in _env_tuple("ZTC_WF_DEFAULT_SSH_HOSTS", DEFAULT_SSH_HOSTS) if h in allowed_hosts
@@ -1092,12 +1358,26 @@ class WorkfusionConfig:
         state_env = os.environ.get("ZTC_WF_STATE_DIR", "").strip()
         workspace_env = os.environ.get("ZTC_WF_DEFAULT_WORKSPACE", "").strip()
         mcp_cfg_env = os.environ.get("ZTC_WF_AGY_MCP_CONFIG", "").strip()
+        raw_shell = _env_str("ZTC_WF_SHELL", "auto").lower()
+        raw_effort = os.environ.get("ZTC_WF_AGY_EFFORT", "").strip().lower() or None
+        raw_print_to = os.environ.get("ZTC_WF_AGY_PRINT_TIMEOUT", "").strip() or None
+        default_ret_bytes = (
+            DEFAULT_CODEX_HOST_MAX_RETURN_BYTES if host_client == "codex" else DEFAULT_MAX_RETURN_BYTES
+        )
+        default_poll_max = DEFAULT_CODEX_HOST_POLL_MAX_SEC if host_client == "codex" else 600
         return cls(
             agy_bin=resolve_default_agy_bin(),
-            codex_bin=resolve_default_codex_bin(),
-            codex_models=parse_codex_models(os.environ.get("ZTC_WF_CODEX_MODELS")),
+            host_client=host_client,
+            allowed_engines=allowed_engines,
+            shell_kind=raw_shell,
+            agy_effort=raw_effort,
+            agy_no_server=_env_bool("ZTC_WF_AGY_NO_SERVER", False),
+            agy_print_timeout=raw_print_to,
+            codex_bin=codex_bin,
+            codex_models=codex_models,
             codex_max_concurrent=_env_int("ZTC_WF_CODEX_MAX_CONCURRENT", DEFAULT_CODEX_MAX_CONCURRENT, 1,
                                           MAX_CODEX_CONCURRENT_CAP),
+            allowed_models=allowed_models,
             default_model=default_model,
             allowed_ssh_hosts=allowed_hosts,
             default_ssh_hosts=default_hosts,
@@ -1110,7 +1390,7 @@ class WorkfusionConfig:
             ),
             state_dir=Path(state_env) if state_env else PACKAGE_ROOT / "state",
             default_workspace=workspace_env or None,
-            max_return_bytes=_env_int("ZTC_WF_MAX_RETURN_BYTES", 4096, 1024, 32768),
+            max_return_bytes=_env_int("ZTC_WF_MAX_RETURN_BYTES", default_ret_bytes, 1024, MAX_RETURN_BYTES_CAP),
             max_tool_calls=_env_int("ZTC_WF_MAX_TOOL_CALLS", 2000, 10, 5000),
             max_consecutive_failures=_env_int("ZTC_WF_MAX_CONSECUTIVE_FAILURES", 12, 2, 50),
             stall_seconds=float(_env_int("ZTC_WF_STALL_MIN", DEFAULT_STALL_MINUTES,
@@ -1118,7 +1398,7 @@ class WorkfusionConfig:
             unattended_seconds=float(_env_int("ZTC_WF_UNATTENDED_MIN", DEFAULT_UNATTENDED_MINUTES,
                                               0, MAX_UNATTENDED_MINUTES) * 60),
             default_poll_wait_seconds=_env_int("ZTC_WF_POLL_DEFAULT_SEC", 0, 0, 600),
-            max_poll_wait_seconds=_env_int("ZTC_WF_POLL_MAX_SEC", 600, 5, 3000),
+            max_poll_wait_seconds=_env_int("ZTC_WF_POLL_MAX_SEC", default_poll_max, 5, 3000),
             max_concurrent_jobs=_env_int("ZTC_WF_MAX_CONCURRENT", MAX_CONCURRENT_CAP, 1, MAX_CONCURRENT_CAP),
             reserved_slots=_env_int("ZTC_WF_RESERVED_SLOTS", DEFAULT_RESERVED_SLOTS, 0, MAX_RESERVED_SLOTS),
             disable_slash_commands=_env_bool("ZTC_WF_DISABLE_SLASH_COMMANDS", True),

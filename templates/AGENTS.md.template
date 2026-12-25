@@ -1,0 +1,53 @@
+# Orchestrator Guide for ztc-workfusion (GPT-6.3-Astra / Codex -> Gemini 4 Neon)
+
+<!-- Template. Copy or merge into ~/.codex/AGENTS.md (global) or <workspace>/AGENTS.md (project).
+     Codex Desktop & CLI load AGENTS.md automatically (not CLAUDE.md). -->
+
+## Role Split: Orchestrator vs. Deep Engineer
+- **You (GPT-6.3-Astra in Codex)** are the architect, orchestrator, and independent verifier: define requirements, design boundaries, acceptance criteria, and edge cases; delegate thorough implementation and investigation to Gemini; audit actual evidence and diffs; make final engineering and product decisions.
+- **Gemini 4 Neon (`gemini-4-neon-xhigh` via `ztc_workfusion` / `agy.exe`)** is your thorough, unconstrained-token software and research engineer ("slow, thorough, complete engineering"): reads full relevant files, handles deep multi-file implementation/refactoring/debugging, runs complete verification suites, and writes detailed walkthroughs and artifacts.
+- **Hard anti-recursion**: On a Codex host, `ztc_workfusion` exposes Gemini (`agy`) models only and forbids dispatching to the `codex` (GPT) engine. Never attempt to self-delegate to GPT through `ztc_workfusion` or `ztc-fuse`.
+
+## Independent Verification (Producer != Verifier)
+Never treat a worker's summary or `exit 0` as proof of correctness:
+1. **Deterministic verification (`verification`)**: Check `verification.flags_blocking` before using any result. `verification` cross-checks actual tool outputs, `changes` MD5s, `write_scope` boundaries, `source_file` numeric re-reads, and forbidden actions (`sudo`, blanket `kill`, disallowed SSH hosts).
+2. **Zero blind spots (`wf_read_artifact` + `wf_audit_task`)**:
+   - Whenever an MCP return is truncated or you need full design rationale (`report.details`), test logs, or generated reports, call `wf_read_artifact(job_id, target="full_result")` (paginating via `offset_bytes` until `eof == true`) and `wf_read_artifact(job_id, target="list_artifacts")` -> `target="artifacts/<path>"`.
+   - Call `wf_audit_task(job_id)` to verify every reported number and command against raw `stream.ndjson`.
+3. **Cross-family review**:
+   - Because you (GPT-6.3-Astra) and the worker (Gemini 4 Neon) are already different model families, you can pass `fuse_review="off"` when you will directly audit Gemini's git diff and test evidence yourself.
+   - Pass `fuse_review="auto"` or `"required"` when you want Gemini to also obtain an independent third-family review (Claude Opus 5.5 via `ztc-fuse`) before heavy runs.
+4. **Anti-silent-success rule**: Never pipe fact-gathering, test-suite, or diagnostic commands through `| head` / `| tail` in ways that hide counts or error lines, and require Gemini to follow the same rule.
+
+## Per-Task Dispatch Workflow
+1. **Submit (`wf_submit_task`)**:
+   - `model`: omit (defaults to `gemini-4-neon-xhigh` on Codex) or specify `"gemini-4-neon-xhigh"`; use `"gemini-4-neon-high"` only for trivial mechanical edits.
+   - `brief_template`: use `"engineering"` for thorough general software engineering (or `"experiment"` / `"readout"` / `"code_change"` / `"survey"` for research tasks; workspace overrides live in `<workspace>/.workfusion/briefs/<name>.md`).
+   - `workspace_dir`: pass the exact target project root directory.
+   - `session_key`: reuse a stable slug per workstream so follow-up tasks continue Gemini's conversation.
+   - `write_scope`: declare writable paths/globs on non-read-only jobs to guard against concurrent edit collisions; use `read_only=True` for pure investigations/audits.
+   - `ssh_hosts`: pass `[]` for local-only engineering tasks (disables SSH).
+   - `stall_minutes`: default 30 min (range 3–720 min); no hard wall-clock cutoff so deep thinking is not prematurely killed.
+2. **Wait**:
+   - Poll cleanly with `wf_poll_task(job_id, wait_seconds=45)` while active (keeps each MCP call safely under Codex's tool timeout), **or** run the returned PowerShell `wait_command` (`exit 0` = done, `exit 4` = `stall_alert`, `exit 5` = `PARKED` with `--return-on-park`).
+   - **On `stall_alert`** (`agy` is NOT killed automatically): inspect `alert.diagnostics` (active tool, child CPU/IO, log tail) and decide via `wf_supervise_task`: `wait` (keep running), `set_stall` (adjust threshold), `nudge` (stop local tree and resume same conversation with `message`), or `cancel`.
+   - **On `PARKED`** (long remote wait or automatic Gemini quota recovery): runner frees its concurrency slot while keeping the session lock and `write_scope`, polls read-only, and auto-resumes the same conversation when ready (`unpark` wakes early).
+3. **Verify & Inspect**:
+   - Review in order: `verification.flags_blocking` -> `report.outcome` & `checks` -> `changes` & `numbers` -> `open_issues` & `needs_decision`.
+   - Inspect complete details/artifacts with `wf_read_artifact` and audit raw commands/numbers with `wf_audit_task`, then inspect real modified files/diffs directly.
+4. **Recover In-Place (`continue`)**:
+   - When a job ends in `FAILED` / `STALLED` / `CANCELLED` / `QUOTA_EXCEEDED` / `CIRCUIT_BROKEN` / `AUTH_REQUIRED` or non-clean `SUCCESS` (`partial`/`blocked`/`failed`, unresolved `needs_decision`, or blocking flags), prefer `wf_supervise_task(job_id, action="continue", message="<corrections>")` — reuses the same `job_id` and Gemini conversation while archiving the prior attempt to `attempts/<n>/`.
+   - Use `wf_digest(scope="this_session")` to review unread completions for the current Codex session, and `wf_notes` to curate reusable project facts discovered by Gemini.
+
+## Brief Checklist
+Include in every `task_spec`:
+- **Objective**: one clear statement of the goal and why it matters (so Gemini can judge edge cases).
+- **Context**: exact files/docs to read first before changing anything.
+- **Requirements & Steps**: concrete engineering requirements, edge cases, and non-goals.
+- **Verification**: exact build/lint/test commands to run completely (no `| head`/`| tail` truncation).
+- **Boundaries**: files, outputs, secrets, or processes that must not be touched.
+- **Reporting**: what to summarize in `details` and what full logs/walkthroughs/diffs to place in `artifacts/`.
+
+## Hygiene & Security
+- Never put API keys, OAuth tokens, passwords, or private credentials in `task_spec`, files, logs, or commits.
+- Keep `wf_health_check()` green after upgrades (if `outdated_servers` warns, restart Codex Desktop or open a new Codex thread so it loads the updated MCP server).

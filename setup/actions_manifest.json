@@ -1,5 +1,5 @@
 {
-  "schema_version": "1.2",
+  "schema_version": "1.3",
   "project": "ztc-workfusion",
   "project_root": "<this repo>",
   "environment": {
@@ -10,7 +10,9 @@
     "agy_global_mcp_config": "%USERPROFILE%/.gemini/config/mcp_config.json",
     "agy_global_plugins_dir": "%USERPROFILE%/.gemini/config/plugins",
     "agy_global_skills_dir": "%USERPROFILE%/.gemini/config/skills",
-    "claude_skills_dir": "%USERPROFILE%/.claude/skills"
+    "claude_skills_dir": "%USERPROFILE%/.claude/skills",
+    "codex_config": "%USERPROFILE%/.codex/config.toml",
+    "shared_skills_dir": "%USERPROFILE%/.agents/skills"
   },
   "constraints": {
     "allowed_models": [
@@ -18,6 +20,10 @@
       "gemini-4-neon-xhigh"
     ],
     "default_model": "gemini-4-neon-high",
+    "codex_host_default_model": "gemini-4-neon-xhigh",
+    "codex_host_allowed_engines": [
+      "agy"
+    ],
     "forbid_recursion_home": "%USERPROFILE%/.cursor/ztc-fuse/claude-code/home",
     "allowed_ssh_hosts": [
       "<GPU_HOST>",
@@ -27,9 +33,23 @@
   "actions": [
     {
       "id": "register_workfusion_in_claude_code",
-      "description": "Register ztc-workfusion MCP into target CV research project's .mcp.json (recommended project-scope).",
+      "description": "Register ztc-workfusion MCP into target project's .mcp.json (recommended project-scope).",
       "template_file": ".mcp.example.json",
       "verify": "Run `/mcp` in Claude Code and call `wf_health_check`."
+    },
+    {
+      "id": "register_workfusion_in_codex",
+      "description": "Register ztc_workfusion MCP into OpenAI Codex (~/.codex/config.toml) with Windows proxy env_vars forwarding, Codex-safe timeouts, and strict Gemini-only anti-recursion isolation (default gemini-4-neon-xhigh).",
+      "script": "setup/register_workfusion_to_codex.ps1",
+      "server_name": "ztc_workfusion",
+      "verify": "Run `codex mcp get ztc_workfusion --json`, restart Codex Desktop or open a new Codex thread, and call `wf_health_check`."
+    },
+    {
+      "id": "install_codex_skill",
+      "description": "Install shared ztc-workfusion Agent Skill into %USERPROFILE%/.agents/skills/ztc-workfusion/SKILL.md (performed automatically by register_workfusion_to_codex.ps1 unless -SkipSkill is passed).",
+      "template_file": "templates/skills/ztc-workfusion/SKILL.md",
+      "target_file": "%USERPROFILE%/.agents/skills/ztc-workfusion/SKILL.md",
+      "verify": "Confirm %USERPROFILE%/.agents/skills/ztc-workfusion/SKILL.md exists and is discovered by Codex."
     },
     {
       "id": "register_ztc_fuse_in_agy",
@@ -77,9 +97,10 @@
     },
     {
       "id": "deploy_project_rules",
-      "description": "Copy and tailor templates/CLAUDE.md.template and templates/GEMINI.md.template into target CV research workspace.",
+      "description": "Copy and tailor templates/CLAUDE.md.template (Claude Code), templates/AGENTS.md.template (Codex / GPT-6.3-Astra), and templates/GEMINI.md.template (Gemini worker) into the target workspace.",
       "templates": [
         "templates/CLAUDE.md.template",
+        "templates/AGENTS.md.template",
         "templates/GEMINI.md.template"
       ]
     },

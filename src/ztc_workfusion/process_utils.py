@@ -390,6 +390,12 @@ _DROP_FIRST = ("tool_history", "attempts", "usage", "resumed_conversation_id", "
 
 
 _DROP_VER_VERBOSE = ("flag_details", "numbers_on_source", "changes_md5")
+_TRUNCATED_HINT = "Use wf_read_artifact(job_id, target='full_result') to inspect complete untruncated output."
+
+
+def _with_trunc_hint(obj: dict[str, Any], max_bytes: int) -> dict[str, Any]:
+    with_hint = {**obj, "truncated_hint": _TRUNCATED_HINT}
+    return with_hint if utf8_size(with_hint) <= max_bytes else obj
 
 
 def truncate_json_payload(payload: dict[str, Any], max_bytes: int,
@@ -406,18 +412,25 @@ def truncate_json_payload(payload: dict[str, Any], max_bytes: int,
         rest.pop(k, None)
         candidate = {**keep, **rest, "truncated": True}
         if utf8_size(candidate) <= max_bytes:
-            return candidate
+            return _with_trunc_hint(candidate, max_bytes)
+    if isinstance(rest.get("report"), dict) and "details" in rest["report"]:
+        # Full engineering narrative stays intact in full_result.json (read via wf_read_artifact).
+        rep_no_details = {k: v for k, v in rest["report"].items() if k != "details"}
+        rest = {**rest, "report": rep_no_details}
+        candidate = {**keep, **rest, "truncated": True}
+        if utf8_size(candidate) <= max_bytes:
+            return _with_trunc_hint(candidate, max_bytes)
     if isinstance(keep.get("verification"), dict) and any(k in keep["verification"] for k in _DROP_VER_VERBOSE):
         # Full detail lists stay in full_result.json; drop them before shrinking report content.
         keep = dict(keep)
         keep["verification"] = {k: v for k, v in keep["verification"].items() if k not in _DROP_VER_VERBOSE}
         candidate = {**keep, **rest, "truncated": True}
         if utf8_size(candidate) <= max_bytes:
-            return candidate
+            return _with_trunc_hint(candidate, max_bytes)
     for max_str, max_list in _SHRINK_STEPS:
         shrunk = {**keep, **_shrink(rest, max_str, max_list), "truncated": True}
         if utf8_size(shrunk) <= max_bytes:
-            return shrunk
+            return _with_trunc_hint(shrunk, max_bytes)
     report = payload.get("report") if isinstance(payload.get("report"), dict) else {}
     jobs = report.get("server_jobs") if isinstance(report.get("server_jobs"), list) else []
     fallback: dict[str, Any] = {**keep, "truncated": True}
@@ -438,11 +451,11 @@ def truncate_json_payload(payload: dict[str, Any], max_bytes: int,
     for budget in (900, 600, 300, 120, 0):
         fallback["summary_preview"] = _cut(preview, budget) if budget else ""
         if utf8_size(fallback) <= max_bytes:
-            return fallback
+            return _with_trunc_hint(fallback, max_bytes)
     for optional in ("summary_preview", "server_job_ids", "resolution", "job_dir"):
         fallback.pop(optional, None)
         if utf8_size(fallback) <= max_bytes:
-            return fallback
+            return _with_trunc_hint(fallback, max_bytes)
     ver = fallback.get("verification")
     if isinstance(ver, dict):
         counts = {k: ver[k] for k in ("flags_blocking", "flags_info") if k in ver}
@@ -450,13 +463,13 @@ def truncate_json_payload(payload: dict[str, Any], max_bytes: int,
             compact_ver = {k: v for k, v in ver.items() if k not in _DROP_VER_VERBOSE}
             fallback["verification"] = compact_ver
             if utf8_size(fallback) <= max_bytes:
-                return fallback
+                return _with_trunc_hint(fallback, max_bytes)
         flags = [str(f) for f in (ver.get("flags") or [])]
         fallback["verification"] = {"ok": ver.get("ok"), "flags": [_cut(f, 150) for f in flags], **counts}
         if utf8_size(fallback) <= max_bytes:
-            return fallback
+            return _with_trunc_hint(fallback, max_bytes)
         # last resort: keep only the verdict and the number of flags
         fallback["verification"] = {"ok": ver.get("ok"), "flag_count": len(flags), **counts}
         if utf8_size(fallback) <= max_bytes:
-            return fallback
+            return _with_trunc_hint(fallback, max_bytes)
     return {k: _cut(str(v), 200) if isinstance(v, str) else v for k, v in fallback.items()}

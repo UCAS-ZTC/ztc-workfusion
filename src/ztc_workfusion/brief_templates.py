@@ -19,7 +19,7 @@ from typing import Optional
 from .config import PACKAGE_ROOT
 
 BUILTIN_BRIEFS_DIR: Path = PACKAGE_ROOT / "templates" / "briefs"
-BUILTIN_TEMPLATE_NAMES: tuple[str, ...] = ("code_change", "experiment", "readout", "survey")
+BUILTIN_TEMPLATE_NAMES: tuple[str, ...] = ("code_change", "engineering", "experiment", "readout", "survey")
 TASK_SLOT: str = "{{TASK}}"
 MAX_TEMPLATE_BYTES: int = 65_536
 

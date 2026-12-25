@@ -32,8 +32,8 @@ from typing import Any, Iterable, Optional
 import ztc_workfusion
 from . import claude_origin
 from .agy_runner import (AGY_404_RETRY_NOTE, StreamTracker, build_agy_command, build_clean_worker_env,
-                         build_stall_resume_prompt, classify_failure, default_agy_prompt, extract_report,
-                         is_agy_404_not_found, probe_agy_version)
+                         build_effective_agy_settings, build_stall_resume_prompt, classify_failure,
+                         default_agy_prompt, extract_report, is_agy_404_not_found, probe_agy_version)
 from .codex_exec import account_lock_path, describe_lock_owner, try_account_lock
 from .codex_runner import (CODEX_SCRUBBED_ENV_NAMES, CodexEventTranslator, build_codex_command,
                            build_fuse_overrides, build_handover_document, codex_extra_env,
@@ -1015,9 +1015,10 @@ def _spawn_agy(
     strip_prefixes: tuple[str, ...] = (),
     drop_names: Iterable[str] = (),
     stdin_fh: Any = None,
+    engine: Optional[str] = None,
 ) -> subprocess.Popen:
     """Start the engine CLI (agy, or codex with `stdin_fh` = the turn input file) with the scrubbed worker env."""
-    env = build_clean_worker_env()
+    env = build_clean_worker_env(engine=engine)
     if strip_prefixes:
         ups = tuple(p.upper() for p in strip_prefixes)
         env = {k: v for k, v in env.items() if not k.upper().startswith(ups)}
@@ -1235,6 +1236,34 @@ def _first_turn_engine(spec: dict[str, Any], rt: dict[str, Any], continue_state:
     return engine_for_runtime(model, rt)
 
 
+def _engine_policy_error(engine: str, spec: dict[str, Any], rt: dict[str, Any]) -> Optional[str]:
+    """Fail-closed engine authorization check enforced before lock acquisition and before every turn."""
+    eng = str(engine or "").strip().lower()
+    for raw_host in (spec.get("host_client"), rt.get("host_client"), os.environ.get("ZTC_WF_HOST_CLIENT")):
+        norm_h = str(raw_host or "").strip().lower()
+        if norm_h in ("codex", "gpt") and eng == ENGINE_CODEX:
+            return "Engine 'codex' is disabled for host_client='codex' (anti-recursion)."
+    if "allowed_engines" in rt and rt["allowed_engines"] is not None:
+        rt_allowed = rt["allowed_engines"]
+        if not isinstance(rt_allowed, list):
+            return "Invalid runtime.allowed_engines (must be a list); refusing execution."
+        allowed_list = [str(x).strip().lower() for x in rt_allowed if str(x).strip()]
+        if eng not in allowed_list:
+            return (
+                f"Engine '{eng}' is not permitted by runtime.allowed_engines "
+                f"({', '.join(allowed_list) or '<empty>'})."
+            )
+    env_allowed = os.environ.get("ZTC_WF_ALLOWED_ENGINES")
+    if env_allowed is not None:
+        env_list = [p.strip().lower() for p in env_allowed.split(",") if p.strip()]
+        if eng not in env_list:
+            return (
+                f"Engine '{eng}' is not permitted by ZTC_WF_ALLOWED_ENGINES "
+                f"({', '.join(env_list) or '<empty>'})."
+            )
+    return None
+
+
 def run_job(job_dir: Path, *, expected_attempt: Optional[int] = None) -> None:
     files = JobFiles(job_dir)
     spec = read_json(files.spec)
@@ -1338,6 +1367,27 @@ def run_job(job_dir: Path, *, expected_attempt: Optional[int] = None) -> None:
             return
 
         first_engine = _first_turn_engine(spec, rt, continue_state)
+        pre_lock_err = _engine_policy_error(first_engine, spec, rt)
+        if pre_lock_err is not None:
+            _append_runner_log(files, f"refused before lock acquisition: {pre_lock_err}")
+            if continue_state is not None:
+                _remove_continue_state(files)
+            cu_ref = _reap_colab_quiet(spec, rt, files, "job_terminal:FAILED_ENGINE_POLICY")
+            ref_extra: dict[str, Any] = {"colab_cu_spent": cu_ref} if cu_ref is not None else {}
+            fin_att = _finalize_attempts_list(
+                sw.data.get("attempts"), cur_attempt,
+                status=JobStatus.FAILED.value, error=pre_lock_err, executed=False,
+            )
+            if fin_att:
+                ref_extra["attempts"] = fin_att
+            if sw.commit(
+                spec, None, None,
+                status=JobStatus.FAILED.value,
+                error=pre_lock_err,
+                **ref_extra,
+            ):
+                _refresh_workstream_quiet(spec, rt, files)
+            return
         session_lock, slot_lock, cancelled, ext_term = _wait_for_locks(spec, files, sw, engine=first_engine)
         locks.session = session_lock
         locks.slot = slot_lock
@@ -1718,12 +1768,13 @@ def _run_attempt(
                         proc = _spawn_agy(
                             cmd, str(workspace), stderr_fh,
                             extra_env=worker_extra_env, strip_prefixes=worker_strip,
-                            drop_names=drop_names, stdin_fh=in_fh,
+                            drop_names=drop_names, stdin_fh=in_fh, engine=engine,
                         )
                 else:
                     proc = _spawn_agy(
                         cmd, str(workspace), stderr_fh,
                         extra_env=worker_extra_env, strip_prefixes=worker_strip, drop_names=drop_names,
+                        engine=engine,
                     )
             except OSError as exc:
                 return stop, None, f"Could not start {eng_label} ({cmd[0]}): {exc}"
@@ -5233,6 +5284,10 @@ def _execute(
 
         attempt_model = _select_attempt_model()
         turn_engine = engine_for_runtime(attempt_model, rt)
+        eng_err = _engine_policy_error(turn_engine, spec, rt)
+        if eng_err is not None:
+            spawn_error = eng_err
+            break
         if turn_engine != engine_now or pending_handover is not None:
             if not _engine_handover(turn_engine, attempt_model):
                 break
@@ -5310,6 +5365,13 @@ def _execute(
                 usage_baselines=codex_usage_baselines,
             )
         else:
+            base_settings = Path(rt["settings_path"]) if rt.get("settings_path") else None
+            eff_settings = build_effective_agy_settings(
+                base_settings,
+                files.dir,
+                fuse_mode=str(spec.get("fuse_review") or "auto"),
+                fuse_mcp_name=str(rt.get("fuse_mcp_name") or "ztc-fuse"),
+            )
             cmd = build_agy_command(
                 agy_argv=agy_argv,
                 prompt_file=files.prompt,
@@ -5317,13 +5379,16 @@ def _execute(
                 workspace_dir=workspace,
                 job_dir=files.dir,
                 schema_path=Path(rt["schema_path"]) if rt.get("schema_path") else None,
-                settings_path=Path(rt["settings_path"]) if rt.get("settings_path") else None,
+                settings_path=eff_settings,
                 disable_slash_commands=bool(rt["disable_slash_commands"]),
                 skip_permissions=bool(rt["skip_permissions"]),
                 resume_conversation_id=conv_to_resume,
                 prompt_text=prompt_override,
                 read_only=bool(spec.get("read_only")),
                 sandbox_read_only=bool(rt.get("agy_sandbox_read_only", False)),
+                effort=rt.get("agy_effort") if isinstance(rt.get("agy_effort"), str) else None,
+                no_server=bool(rt.get("agy_no_server", False)),
+                print_timeout=rt.get("agy_print_timeout") if isinstance(rt.get("agy_print_timeout"), str) else None,
             )
         if engine_now not in attempt_engines:
             attempt_engines.append(engine_now)
@@ -6320,6 +6385,10 @@ def _execute(
         "current_model": None,
         "parked": None,
     }
+    if tracker.thinking_tokens > 0:
+        commit_fields["thinking_tokens"] = int(tracker.thinking_tokens)
+    if tracker.result_usage:
+        commit_fields["result_usage"] = dict(tracker.result_usage)
     commit_fields.update(_engine_status_fields(_select_attempt_model()))
     if attempts_final:
         commit_fields["attempts"] = normalize_attempts(
@@ -6627,6 +6696,14 @@ def write_full_result(files: JobFiles, spec: dict[str, Any], status: dict[str, A
         cs = spec.get("claude_session")
     if isinstance(cs, dict) and cs.get("session_id"):
         payload["claude_session"] = cs
+    orig_s = status.get("origin_session")
+    if not (isinstance(orig_s, dict) and orig_s.get("session_id")):
+        orig_s = spec.get("origin_session")
+    if isinstance(orig_s, dict) and orig_s.get("session_id"):
+        payload["origin_session"] = orig_s
+    hc_val = status.get("host_client") or spec.get("host_client")
+    if isinstance(hc_val, str) and hc_val.strip():
+        payload["host_client"] = hc_val.strip()
     if verification is not None:
         payload["verification"] = verification  # supervisor's cross-checks: read flags before the report
     if report is not None:
@@ -6694,7 +6771,13 @@ def write_full_result(files: JobFiles, spec: dict[str, Any], status: dict[str, A
             payload["stderr_tail"] = redact_emails(stderr_text)[-800:]
     payload["tool_errors"] = status.get("tool_errors", 0)
     payload["resumed_conversation_id"] = status.get("resumed_conversation_id")
-    payload["usage"] = result.get("usage")
+    usage_val = result.get("usage") or status.get("result_usage")
+    if usage_val is None and tracker and tracker.result_usage:
+        usage_val = dict(tracker.result_usage)
+    payload["usage"] = usage_val
+    think_tok = (tracker.thinking_tokens if tracker and tracker.thinking_tokens else status.get("thinking_tokens"))
+    if isinstance(think_tok, int) and think_tok > 0:
+        payload["thinking_tokens"] = think_tok
     if tracker and tracker.history:
         payload["tool_history"] = tracker.history  # full list; dropped from the compact view first
     payload["job_dir"] = str(files.dir)

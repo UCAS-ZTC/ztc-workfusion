@@ -326,6 +326,30 @@ def run_codex_exec(argv: list[str]) -> int:
             sys.stderr.write("codex-exec: codex executable not found (set ZTC_WF_CODEX)\n")
             return EXIT_NO_CODEX
         return subprocess.call(cx + args)
+
+    # Anti-recursion & engine-isolation guard (v1.7.0): refuse spawning Codex from inside an active
+    # worker job, under a Codex host client, or when ZTC_WF_ALLOWED_ENGINES excludes "codex".
+    if (os.environ.get("ZTC_WF_JOB_ID") or "").strip():
+        sys.stderr.write(
+            "codex-exec: refused (anti-recursion: cannot invoke codex-exec from inside an active "
+            "ztc-workfusion worker process where ZTC_WF_JOB_ID is set)\n"
+        )
+        return EXIT_USAGE
+    host_env = (os.environ.get("ZTC_WF_HOST_CLIENT") or "").strip().lower()
+    if host_env in ("codex", "gpt"):
+        sys.stderr.write(
+            f"codex-exec: refused (anti-recursion: codex engine is disabled when ZTC_WF_HOST_CLIENT={host_env!r})\n"
+        )
+        return EXIT_USAGE
+    allowed_env = os.environ.get("ZTC_WF_ALLOWED_ENGINES")
+    if allowed_env is not None:
+        allowed_set = {p.strip().lower() for p in allowed_env.split(",") if p.strip()}
+        if "codex" not in allowed_set:
+            sys.stderr.write(
+                f"codex-exec: refused (engine 'codex' is not permitted by ZTC_WF_ALLOWED_ENGINES={allowed_env!r})\n"
+            )
+            return EXIT_USAGE
+
     try:
         full = enforce_codex_args(args, cwd=os.getcwd())
     except CodexArgError as exc:
@@ -348,7 +372,7 @@ def run_codex_exec(argv: list[str]) -> int:
         return EXIT_LOCK_TIMEOUT
     job = None
     try:
-        env = build_clean_worker_env(dict(os.environ))
+        env = build_clean_worker_env(dict(os.environ), engine="codex")
         env = {k: v for k, v in env.items() if k.upper() not in CODEX_SCRUBBED_ENV_NAMES}
         env.update(codex_extra_env(codex_argv))
         kwargs: dict[str, Any] = {"env": env}

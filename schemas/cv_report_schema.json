@@ -14,7 +14,11 @@
     },
     "summary": {
       "type": "string",
-      "description": "At most 300 characters: what was done and the key result. No raw logs."
+      "description": "Concise summary (aim for <= 600 characters): what was done and the key result. Put thorough narrative in optional `details` and raw logs/large diffs in `artifacts/`."
+    },
+    "details": {
+      "type": "string",
+      "description": "Optional thorough engineering narrative: design decisions, edge cases verified, root-cause analysis, and verification summary. Put raw multi-MB logs or large diffs in `artifacts/` and list them under `artifacts`."
     },
     "changes": {
       "type": "array",

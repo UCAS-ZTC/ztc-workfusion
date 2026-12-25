@@ -23,7 +23,10 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
-from .config import WORKER_SCRUBBED_ENV_NAMES, WORKER_SCRUBBED_ENV_PREFIXES
+from .config import (AGY_EXTRA_SCRUBBED_ENV_PREFIXES, WORKER_SCRUBBED_ENV_NAMES,
+                     WORKER_SCRUBBED_ENV_PREFIXES)
+from .engines import ENGINE_AGY, agy_model_has_effort_suffix
+from .fsutil import atomic_write_json
 from .models import JobStatus
 from .park import (
     DEFAULT_PARK_HOURS,
@@ -43,11 +46,12 @@ _MCP_ROUTER_TOOLS = frozenset({"call_mcp_tool", "list_resources", "read_resource
 
 
 def probe_agy_version(agy_argv: list[str], timeout: float = 15.0) -> tuple[bool, Optional[str], Optional[str]]:
-    """Run `<agy> --version` with a bounded wait. Returns (ok, version_or_none, error_or_none)."""
+    """Run `<agy> --version` with a bounded wait and scrubbed env. Returns (ok, version_or_none, error_or_none)."""
     cmd = list(agy_argv) + ["--version"]
     try:
         proc = subprocess.Popen(
             cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=build_clean_worker_env(engine=ENGINE_AGY),
             creationflags=_NO_WINDOW if os.name == "nt" else 0,
         )
     except OSError as exc:
@@ -82,18 +86,94 @@ def _under(path: str, root: str) -> bool:
     return p == r or p.startswith(r.rstrip("\\/") + os.sep)
 
 
-def build_clean_worker_env(base_env: Optional[dict[str, str]] = None) -> dict[str, str]:
+def build_clean_worker_env(
+    base_env: Optional[dict[str, str]] = None,
+    *,
+    engine: Optional[str] = None,
+) -> dict[str, str]:
+    """Strip cross-engine secrets and host session vars before spawning a worker.
+
+    When `engine="agy"`, also strips all `CODEX_*` vars (including `CODEX_HOME`) so a Codex host
+    never leaks its environment into Antigravity CLI or `ztc-fuse`. When `engine="codex"` or `None`,
+    `CODEX_HOME` is preserved for ChatGPT login while `CODEX_THREAD_ID`, `CODEX_SANDBOX*`, `CODEX_API_KEY`,
+    and all `OPENAI_*` vars are scrubbed.
+    """
     source = dict(os.environ if base_env is None else base_env)
     venvs = [v for v in {source.get("VIRTUAL_ENV", ""), sys.prefix if sys.prefix != sys.base_prefix else ""} if v]
+    extra_prefixes = AGY_EXTRA_SCRUBBED_ENV_PREFIXES if engine == ENGINE_AGY else ()
+    prefixes = SCRUBBED_ENV_PREFIXES + extra_prefixes
     cleaned = {
         k: v for k, v in source.items()
-        if not k.upper().startswith(SCRUBBED_ENV_PREFIXES) and k.upper() not in SCRUBBED_ENV_NAMES
+        if not k.upper().startswith(prefixes) and k.upper() not in SCRUBBED_ENV_NAMES
     }
     for key in [k for k in cleaned if k.upper() == "PATH"]:
         parts = [p for p in cleaned[key].split(os.pathsep) if p and not any(_under(p, v) for v in venvs)]
         cleaned[key] = os.pathsep.join(parts)
     cleaned["PYTHONUTF8"] = "1"
     return cleaned
+
+
+_SAFE_MCP_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def build_effective_agy_settings(
+    base_settings_path: Optional[Path],
+    job_dir: Path,
+    *,
+    fuse_mode: str = "auto",
+    fuse_mcp_name: str = "ztc-fuse",
+    extra_deny: Iterable[str] = (),
+) -> Optional[Path]:
+    """Return the settings JSON path to pass to `agy --settings`.
+
+    When `fuse_mode == "off"` (or `extra_deny` is non-empty), writes a per-job `<job_dir>/agy_settings.json`
+    merging `permissions.deny` rules (e.g. `mcp(ztc-fuse/*)`, enforced by agy 1.6.1+ even under
+    `always-proceed`) without mutating the repository's base settings file.
+    Fails closed when deny rules are required and the base settings file is missing or malformed.
+    """
+    deny_rules: list[str] = []
+    mode = normalize_fuse_mode(fuse_mode)
+    if mode == "off":
+        clean_mcp = str(fuse_mcp_name or "").strip()
+        if not clean_mcp or not _SAFE_MCP_NAME_RE.match(clean_mcp):
+            raise ValueError(
+                f"Invalid fuse_mcp_name {fuse_mcp_name!r} for permissions.deny rule "
+                "(expected only letters, digits, '.', '_', '-')."
+            )
+        deny_rules.append(f"mcp({clean_mcp}/*)")
+    for rule in extra_deny:
+        rs = str(rule or "").strip()
+        if rs and rs not in deny_rules:
+            deny_rules.append(rs)
+
+    base_p = Path(base_settings_path) if base_settings_path is not None else None
+    if not deny_rules:
+        return base_p
+
+    out: dict[str, Any] = {}
+    if base_p is not None and base_p.is_file():
+        try:
+            loaded = json.loads(base_p.read_text(encoding="utf-8-sig"))
+            if isinstance(loaded, dict):
+                out = dict(loaded)
+        except (OSError, ValueError):
+            out = {}
+
+    perms = dict(out.get("permissions") or {}) if isinstance(out.get("permissions"), dict) else {}
+    raw_deny = perms.get("deny")
+    existing_deny = (
+        [str(x) for x in raw_deny if isinstance(x, str) and x.strip()]
+        if isinstance(raw_deny, list)
+        else []
+    )
+    for r in deny_rules:
+        if r not in existing_deny:
+            existing_deny.append(r)
+    perms["deny"] = existing_deny
+    out["permissions"] = perms
+    dest = Path(job_dir) / "agy_settings.json"
+    atomic_write_json(dest, out)
+    return dest
 
 
 # --------------------------------------------------------------------------------------------
@@ -142,6 +222,7 @@ def build_prompt_document(
     data_drive_remote: Optional[str] = None,
     drive_worker_write: str = "results",
     state_dir: Optional[Path] = None,
+    host_client: str = "claude",
 ) -> str:
     """UTF-8 task brief written to <job_dir>/prompt.md (avoids the Windows command-line limit).
 
@@ -188,7 +269,8 @@ def build_prompt_document(
         fuse_review_focus and fuse_review_focus.strip()) else ""
     how = (
         f"How: tool `delegate` of the `{fuse_mcp_name}` MCP server with backend \"claude\", model "
-        "\"claude-opus-5-5\", timeout_sec 900. The reviewer cannot see this job and cannot reach the server. "
+        "\"claude-opus-5-5\", timeout_sec 900. NEVER invoke `ztc-fuse` with backend \"codex\". "
+        "The reviewer cannot see this job and cannot reach the server. "
         "Preferred: mode \"no-tools\", effort \"xhigh\", with everything pasted into the prompt (one billed call): "
         "goal of the code, the full diff or file (code and configs only, never data), how it will be run (gq "
         "job JSON), and what to check - formulas and losses, tensor shapes and broadcasting, gradient flow "
@@ -250,7 +332,9 @@ def build_prompt_document(
         "sudo or a password, stop and report it under `needs_decision`.",
         "If the same error survives 3 attempts, stop. Report the exact error and your root-cause "
         "hypothesis in `open_issues`; do not keep looping.",
-        "Copy numbers exactly as they appear in result files and give the source path. For every key number "
+        "Copy numbers exactly as they appear in result files and give the source path. Never truncate "
+        "fact-gathering, inventory, or test commands with `| head` / `| tail` in a way that hides counts "
+        "or failures — check exact exit codes AND complete outputs. For every key number "
         "(results, metrics, counts used for decisions), include `source_file` (`<host>:/abs/path` or a local "
         "absolute path) plus exactly one locator: `json_key` (e.g. `metrics.ap50`, `rows[3].val`, or leading "
         "`[N]`/`last` for `.jsonl`), `pattern` (regex with exactly 1 capture group, optional 1-based `line`), "
@@ -264,20 +348,31 @@ def build_prompt_document(
         "the path again next to values a script extracts. Never round, "
         "estimate or invent a number. A number you calculated yourself needs `computed_by` (the script path or "
         "command you ran). If a check was not run, report it as `not_run`. Your report is cross-checked "
-        "automatically against this job's tool calls and outputs and against the servers (md5 of `changes`, "
-        "queue state and log of `server_jobs`, each number's value and source); the coordinator re-reads "
+        "automatically against this job's tool calls and outputs"
+        + (
+            " and against the servers (md5 of `changes`, queue state and log of `server_jobs`, each number's value and source); "
+            if (ssh_hosts or colab) else
+            " (md5 of `changes`, each number's value and source); "
+        )
+        + "the coordinator re-reads "
         "key numbers itself. Mismatches are treated as errors, so report only what you saw. Only this job's "
         "tool outputs count: in a follow-up turn, re-read any number you report again, and count only this "
         "turn's review calls in `fuse_review.calls`.",
-        "Do not wait in the foreground for long jobs. Start them on the server (GPU work only through the "
-        "queue named in the project rules; other work with `nohup ... &` on the server), confirm they really "
-        "started (log exists, process/queue state), report their ids and log paths under `server_jobs`, and "
-        "finish. Every LOCAL process you start (Start-Process, background jobs, ssh tunnels, `ssh host 'cmd &'` "
-        "without nohup) is killed when this job ends.",
-        "Research decisions (what to run, arms, thresholds, test-set use) belong to the coordinator. If the "
+        (
+            "Do not wait in the foreground for long jobs. Start them on the server (GPU work only through the "
+            "queue named in the project rules; other work with `nohup ... &` on the server), confirm they really "
+            "started (log exists, process/queue state), report their ids and log paths under `server_jobs`, and "
+            "finish. Every LOCAL process you start (Start-Process, background jobs, ssh tunnels, `ssh host 'cmd &'` "
+            "without nohup) is killed when this job ends."
+            if (ssh_hosts or colab) else
+            "Run local build, test, and verification commands thoroughly to completion before reporting. "
+            "Every LOCAL background process you start (Start-Process, background jobs) is killed when this job ends."
+        ),
+        "Research and architectural decisions (what to run, arms, thresholds, test-set use) belong to the coordinator. If the "
         "task is ambiguous or blocked, do the safe part and list the open question under `needs_decision`.",
-        f"Final answer: JSON matching the enforced schema. `summary` at most 300 characters. Put long "
-        f"material in files inside `{jd}` and list them under `artifacts`. If you discovered a durable, "
+        f"Final answer: JSON matching the enforced schema. Keep `summary` concise (aim for <= 600 characters); "
+        f"put thorough engineering rationale, edge cases checked, or walkthroughs in optional `details` or in "
+        f"files inside `{jd}` (listed under `artifacts`). If you discovered a durable, "
         "reusable project fact the next engineer would otherwise have to rediscover (a path, a script's "
         "purpose, a tool quirk, an environment trap) — not experiment results or opinions — add an optional "
         "`notes_suggestions` item (`{\"topic\", \"text\", \"evidence\"}`, max 10, each `text` <= 400 chars); "
@@ -487,7 +582,7 @@ def build_prompt_document(
         f"{rules_md}\n"
         f"{park_section}"
         f"{colab_section}\n"
-        "Project rules: follow the workspace GEMINI.md (loaded automatically).\n\n"
+        "Project rules: follow the workspace GEMINI.md (and AGENTS.md if present; loaded automatically).\n\n"
         "## Task\n\n"
         f"{tmpl_override_note}"
         f"{task_body}\n"
@@ -563,6 +658,9 @@ def build_agy_command(
     prompt_text: Optional[str] = None,
     read_only: bool = False,
     sandbox_read_only: bool = False,
+    effort: Optional[str] = None,
+    no_server: bool = False,
+    print_timeout: Optional[str] = None,
 ) -> list[str]:
     short_prompt = prompt_text or default_agy_prompt(prompt_file)
     cmd = list(agy_argv) + [
@@ -572,6 +670,15 @@ def build_agy_command(
         "--output-format", "stream-json",
         "--log-file", str(job_dir / "agy_cli.log"),
     ]
+    # agy 1.6.1 rejects `--effort` when `--model` already encodes an effort suffix (e.g. `-xhigh`).
+    clean_effort = str(effort or "").strip().lower()
+    if clean_effort and not agy_model_has_effort_suffix(model):
+        cmd += ["--effort", clean_effort]
+    if no_server:
+        cmd.append("--no-server")
+    clean_pt = str(print_timeout or "").strip()
+    if clean_pt:
+        cmd += ["--print-timeout", clean_pt]
     if disable_slash_commands:
         cmd.append("--disable-slash-commands")
     if schema_path and schema_path.exists():
@@ -701,6 +808,8 @@ class StreamTracker:
         self.trace: deque[str] = deque(maxlen=trace_len)
         self.last_text = ""
         self.tokens = 0  # model tokens processed so far (input + output + cache reads, summed per response step)
+        self.thinking_tokens = 0  # reasoning/thinking tokens reported by agy 1.6+ usage telemetry
+        self.result_usage: Optional[dict[str, int]] = None
         self.result: Optional[dict[str, Any]] = None
         self.init_model: Optional[str] = None
         self.turn_init_seen: bool = False
@@ -736,6 +845,8 @@ class StreamTracker:
         self.tool_errors = 0
         self.consecutive_failures = 0
         self.tokens = 0
+        self.thinking_tokens = 0
+        self.result_usage = None
         self.last_text = ""
         self.trace.clear()
         self.history.clear()
@@ -755,6 +866,7 @@ class StreamTracker:
             "tool_errors": int(self.tool_errors),
             "consecutive_failures": int(self.consecutive_failures),
             "tokens": int(self.tokens),
+            "thinking_tokens": int(self.thinking_tokens),
             "last_text": redact_emails(str(self.last_text))[-1500:],
             "trace": [redact_emails(x) for x in self.trace],
             "history": [redact_emails(x) for x in self.history[-1000:]],
@@ -770,7 +882,8 @@ class StreamTracker:
             return
         conv = snap.get("conversation_id")
         self.conversation_id = str(conv) if isinstance(conv, str) and conv.strip() else self.conversation_id
-        for attr in ("tool_calls", "tool_errors", "consecutive_failures", "tokens", "fuse_calls", "fuse_failed"):
+        for attr in ("tool_calls", "tool_errors", "consecutive_failures", "tokens", "thinking_tokens",
+                     "fuse_calls", "fuse_failed"):
             raw = snap.get(attr)
             if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
                 setattr(self, attr, raw)
@@ -850,6 +963,17 @@ class StreamTracker:
             self.result = ev.get("result") or {}
             if self.result.get("conversation_id"):
                 self.conversation_id = str(self.result["conversation_id"])
+            raw_u = self.result.get("usage")
+            if isinstance(raw_u, dict):
+                clean_u: dict[str, int] = {}
+                for uk in ("input_tokens", "output_tokens", "thinking_tokens", "cache_read_tokens", "total_tokens"):
+                    val = raw_u.get(uk)
+                    if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                        clean_u[uk] = val
+                if clean_u:
+                    self.result_usage = clean_u
+                    if "thinking_tokens" in clean_u:
+                        self.thinking_tokens = max(self.thinking_tokens, clean_u["thinking_tokens"])
             self._active_tools.clear()
             self._active_tool_meta.clear()
             self._active_mcp.clear()
@@ -880,6 +1004,10 @@ class StreamTracker:
                         self.tokens += int(usage.get(k) or 0)
                     except (TypeError, ValueError):
                         pass
+                try:
+                    self.thinking_tokens += int(usage.get("thinking_tokens") or 0)
+                except (TypeError, ValueError):
+                    pass
             return None
         if stype != "tool":
             return None

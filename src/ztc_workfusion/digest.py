@@ -19,6 +19,7 @@ from .park import count_park_progress, format_utc_iso, summarize_wait_for
 from .verify import _tokens, extract_flag_details
 
 ALL_SCOPE_KEY = "_all"
+CODEX_BUCKET_PREFIX = "codex:"
 DEFAULT_DIGEST_MAX_BYTES = 4000
 MIN_DIGEST_MAX_BYTES = 256
 MAX_DIGEST_MAX_BYTES = 40000
@@ -58,6 +59,127 @@ def short_job_id(job_id: str) -> str:
 
 _WATERMARKS_KEY = "_watermarks"
 _SEEN_ATTEMPTS_KEY = "_seen_attempts"
+_RESERVED_DIGEST_KEYS = frozenset({_WATERMARKS_KEY, _SEEN_ATTEMPTS_KEY})
+
+
+def _normalize_origin_host(host: Optional[str]) -> Optional[str]:
+    if not isinstance(host, str):
+        return None
+    cleaned = host.strip().lower()
+    if not cleaned:
+        return None
+    if cleaned == "gpt":
+        return "codex"
+    return cleaned
+
+
+def digest_bucket_key(session_id: Optional[str], *, host: Optional[str] = None) -> str:
+    """Resolve a host + session id into its `digest_seen.json` bucket key.
+
+    - Claude sessions use raw `session_id` (100% compatible with v1.6.3).
+    - Codex sessions use `"codex:<session_id>"` (without double-prefixing already-prefixed keys).
+    - Missing/blank session id or `"_all"` resolves to `ALL_SCOPE_KEY`.
+    """
+    if not isinstance(session_id, str):
+        return ALL_SCOPE_KEY
+    sid = session_id.strip()
+    if not sid or sid == ALL_SCOPE_KEY or sid in _RESERVED_DIGEST_KEYS:
+        return ALL_SCOPE_KEY
+    norm_host = _normalize_origin_host(host)
+    if norm_host == "codex":
+        return sid if sid.startswith(CODEX_BUCKET_PREFIX) else f"{CODEX_BUCKET_PREFIX}{sid}"
+    if norm_host is None or norm_host == "claude":
+        return sid
+    prefix = f"{norm_host}:"
+    return sid if sid.startswith(prefix) else f"{prefix}{sid}"
+
+
+def digest_scope_label(bucket_key: str) -> str:
+    """Render the compact scope label shown in `DIGEST (<scope_label>)`."""
+    bk = str(bucket_key or "").strip()
+    if not bk or bk == ALL_SCOPE_KEY:
+        return "all"
+    if bk.startswith(CODEX_BUCKET_PREFIX):
+        tail = bk[len(CODEX_BUCKET_PREFIX):]
+        return f"codex:{tail[:20]}"
+    return f"session:{bk[:12]}"
+
+
+def digest_fallback_note(host_client: Optional[str] = None) -> str:
+    """Return the header fallback note when `scope='this_session'` has no detectable session id."""
+    norm = _normalize_origin_host(host_client)
+    if norm is None or norm == "claude":
+        return "no Claude session detected"
+    return "no host session detected"
+
+
+def _extract_origin_from_record(rec: Any) -> Optional[dict[str, Optional[str]]]:
+    if not isinstance(rec, dict):
+        return None
+    cs = rec.get("claude_session")
+    if isinstance(cs, dict):
+        sid = cs.get("session_id")
+        if isinstance(sid, str) and sid.strip():
+            raw_title = cs.get("title")
+            title = raw_title.strip() if isinstance(raw_title, str) and raw_title.strip() else None
+            return {"host": "claude", "session_id": sid.strip(), "title": title}
+    origin = rec.get("origin_session")
+    if isinstance(origin, dict):
+        sid = origin.get("session_id")
+        if isinstance(sid, str) and sid.strip():
+            h = (
+                _normalize_origin_host(origin.get("host"))
+                or _normalize_origin_host(rec.get("host_client"))
+                or "claude"
+            )
+            raw_title = origin.get("title")
+            title = raw_title.strip() if isinstance(raw_title, str) and raw_title.strip() else None
+            return {"host": h, "session_id": sid.strip(), "title": title}
+    return None
+
+
+def extract_job_origin(
+    status: Optional[dict[str, Any]],
+    index_entry: Optional[dict[str, Any]] = None,
+) -> Optional[dict[str, Optional[str]]]:
+    """Extract `{"host", "session_id", "title"}` from `status` or `index_entry`.
+
+    Prefers `claude_session` when present (preserving v1.6.3 Claude behavior), and falls back to
+    `origin_session` when `claude_session` is absent (e.g. Codex-hosted jobs).
+    """
+    return _extract_origin_from_record(status) or _extract_origin_from_record(index_entry)
+
+
+def job_origin_bucket_key(
+    status: Optional[dict[str, Any]],
+    index_entry: Optional[dict[str, Any]] = None,
+) -> Optional[str]:
+    """Return the canonical digest bucket key for a job (`<sid>` for Claude, `codex:<sid>` for Codex), or None."""
+    origin = extract_job_origin(status, index_entry)
+    if origin is None:
+        return None
+    sid = origin.get("session_id")
+    if not sid:
+        return None
+    bk = digest_bucket_key(sid, host=origin.get("host"))
+    return None if bk == ALL_SCOPE_KEY else bk
+
+
+def job_matches_session(
+    status: Optional[dict[str, Any]],
+    target_session_id: Optional[str],
+    *,
+    index_entry: Optional[dict[str, Any]] = None,
+    host: Optional[str] = None,
+) -> bool:
+    """Return True iff the job's `claude_session` (or fallback `origin_session`) matches the target bucket."""
+    if not isinstance(target_session_id, str) or not target_session_id.strip():
+        return False
+    target_bucket = digest_bucket_key(target_session_id, host=host)
+    if target_bucket == ALL_SCOPE_KEY:
+        return False
+    job_bucket = job_origin_bucket_key(status, index_entry)
+    return job_bucket is not None and job_bucket == target_bucket
 
 
 def _safe_float(val: Any) -> Optional[float]:
@@ -151,15 +273,18 @@ def mark_digest_seen(
     clean = [str(j).strip() for j in job_ids if isinstance(j, str) and j.strip()]
     if not clean:
         return
+    bk = str(bucket_key or "").strip()
+    if not bk or bk in _RESERVED_DIGEST_KEYS:
+        raise ValueError(f"Invalid digest bucket key: {bucket_key!r}")
     cap = max(1, int(max_per_key))
     att_map = attempt_by_job or {}
     with FileLock(lock_path):
         seen_map = read_digest_seen(path)
         watermarks = read_digest_watermarks(path)
         seen_attempts = read_digest_seen_attempts(path)
-        wm = watermarks.get(bucket_key)
-        merged = {j for j in seen_map.get(bucket_key, []) if not wm or j > wm}
-        bucket_atts = dict(seen_attempts.get(bucket_key, {}))
+        wm = watermarks.get(bk)
+        merged = {j for j in seen_map.get(bk, []) if not wm or j > wm}
+        bucket_atts = dict(seen_attempts.get(bk, {}))
         for j in clean:
             att = int(att_map.get(j) or 1)
             if att >= 2:
@@ -172,16 +297,16 @@ def mark_digest_seen(
             trimmed = ordered[:-cap]
             ordered = ordered[-cap:]
             new_wm = trimmed[-1]
-            watermarks[bucket_key] = max(wm, new_wm) if wm else new_wm
+            watermarks[bk] = max(wm, new_wm) if wm else new_wm
         if len(bucket_atts) > cap:
             keep_keys = sorted(bucket_atts)[-cap:]
             bucket_atts = {k: bucket_atts[k] for k in keep_keys}
         payload: dict[str, Any] = dict(seen_map)
-        payload[bucket_key] = ordered
+        payload[bk] = ordered
         if watermarks:
             payload[_WATERMARKS_KEY] = watermarks
         if bucket_atts:
-            seen_attempts[bucket_key] = bucket_atts
+            seen_attempts[bk] = bucket_atts
         if seen_attempts:
             payload[_SEEN_ATTEMPTS_KEY] = seen_attempts
         atomic_write_json(path, payload)

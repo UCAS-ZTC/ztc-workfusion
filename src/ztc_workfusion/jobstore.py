@@ -98,6 +98,8 @@ class JobStore:
         claude_session: Optional[dict[str, Any]] = None,
         write_scope: Optional[list[str]] = None,
         session_key: Any = _UNSET,
+        origin_session: Optional[dict[str, Any]] = None,
+        host_client: Optional[str] = None,
     ) -> None:
         entry: dict[str, Any] = {
             "job_id": job_id,
@@ -107,6 +109,10 @@ class JobStore:
         }
         if claude_session is not None:
             entry["claude_session"] = claude_session
+        if origin_session is not None:
+            entry["origin_session"] = origin_session
+        if isinstance(host_client, str) and host_client.strip() and host_client.strip().lower() != "claude":
+            entry["host_client"] = host_client.strip().lower()
         if write_scope is not None:
             entry["write_scope"] = list(write_scope)
         if session_key is not _UNSET:

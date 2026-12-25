@@ -803,9 +803,9 @@ async def test_continue_downstream_readers_and_mcp_tool_count(
     cfg = _make_config(tmp_path)
     mcp, mgr = create_server(cfg)
 
-    # MCP tool count stays exactly 11 and wf_supervise_task exposes continue + new args
+    # MCP tool count is 12 (11 + v1.7 wf_read_artifact) and wf_supervise_task exposes continue + new args
     tools = {t.name: t for t in await mcp.list_tools()}
-    assert len(tools) == 11
+    assert len(tools) == 12
     sup_schema = getattr(tools["wf_supervise_task"], "input_schema", None) or getattr(
         tools["wf_supervise_task"], "inputSchema", {}
     )

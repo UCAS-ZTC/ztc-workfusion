@@ -8,6 +8,7 @@
   python -m ztc_workfusion.cli cancel    <job_id> [--reason TEXT]
   python -m ztc_workfusion.cli resolve   <job_id> [--note TEXT]       # mark a failed terminal job resolved
   python -m ztc_workfusion.cli audit     <job_id> [--reverify] [--max-bytes 16000]  # supervisor's evidence view
+  python -m ztc_workfusion.cli read      <job_id> [--target full_result] [--offset 0] [--max-bytes 16000] [--json]  # read full_result / logs / artifacts/*
   python -m ztc_workfusion.cli flag-fp   <job_id> <code> [--note TEXT]  # mark a verification flag false positive
   python -m ztc_workfusion.cli flag-stats [--json]                      # per-code flag counts and FP rates
   python -m ztc_workfusion.cli reverify  [job_id ...] [--since YYYY-MM-DD] [--workspace DIR] [--codes c1,c2] [--dry-run] [--remote] [--json]
@@ -202,6 +203,15 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_audit.add_argument("job_id")
     p_audit.add_argument("--reverify", action="store_true", help="re-run the cross-checks now (servers too)")
     p_audit.add_argument("--max-bytes", type=int, default=16000)
+    p_read = sub.add_parser("read", help="read full_result, logs, prompt, stream_tail, or artifacts/* safely")
+    p_read.add_argument("job_id")
+    p_read.add_argument(
+        "--target", default="full_result",
+        help="full_result | status | prompt | runner_log | stderr | stream_tail | list_artifacts | artifacts/<relpath>",
+    )
+    p_read.add_argument("--offset", type=int, default=0, help="UTF-8 byte offset (default 0)")
+    p_read.add_argument("--max-bytes", type=int, default=16000, help="max bytes to return (256-32000)")
+    p_read.add_argument("--json", dest="as_json", action="store_true", help="emit JSON envelope instead of raw text")
     p_origins = sub.add_parser("origins")
     p_origins.add_argument("--backfill", action="store_true",
                            help="fill missing claude_session by streaming Claude transcripts")
@@ -440,7 +450,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     pc_reap.add_argument("--json", dest="as_json", action="store_true")
 
     # also accept --state-dir after the subcommand
-    for p in (p_wait, p_supervise, p_status, p_list, p_cancel, p_resolve, p_audit, p_origins,
+    for p in (p_wait, p_supervise, p_status, p_list, p_cancel, p_resolve, p_audit, p_read, p_origins,
               p_flag_fp, p_flag_stats, p_reverify, p_gpu, p_digest, p_recover, p_notes, p_ws, p_servers,
               p_colab, pc_new, pc_exec, pc_up, pc_dl, pc_stop, pc_list, pc_usage, pc_push,
               pc_fetch, pc_cache, pcc_put, pcc_list, pcc_rm, pcc_verify, pcc_gc,
@@ -744,6 +754,27 @@ def main(argv: Optional[list[str]] = None) -> int:
             _print(info)
         else:
             sys.stdout.write(format_servers_table(info))
+            sys.stdout.flush()
+        return 0
+    if args.cmd == "read":
+        ok, pay = mgr.read_artifact(
+            args.job_id,
+            target=args.target,
+            offset_bytes=args.offset,
+            max_bytes=args.max_bytes,
+        )
+        if not ok:
+            if args.as_json:
+                _print(pay)
+            else:
+                sys.stderr.write(str(pay.get("error") or "read failed") + "\n")
+            return 2
+        if args.as_json or args.target == "list_artifacts":
+            _print(pay)
+        else:
+            sys.stdout.write(str(pay.get("content") or ""))
+            if not str(pay.get("content") or "").endswith("\n"):
+                sys.stdout.write("\n")
             sys.stdout.flush()
         return 0
     if args.cmd == "colab":

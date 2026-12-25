@@ -143,8 +143,10 @@ def test_engine_selection_and_whitelist(tmp_path: Path, monkeypatch: pytest.Monk
                               "gpt-6.3-astra-low,gpt-6.3-astra ", default=()) == ("gpt-6.2-sol-high",
                                                                                   "gpt-6.3-astra-xhigh")
     assert WorkfusionConfig.__dataclass_fields__["codex_models"].default == ("gpt-6.3-astra-xhigh",)
-    # Default config refuses gpt-6.3-astra-high with a clear message naming the allowed id.
+    # Default config (with codex enabled) refuses gpt-6.3-astra-high with a clear message naming the allowed id.
+    monkeypatch.setenv("ZTC_WF_CODEX", str(FAKE_CODEX))
     default_cfg = WorkfusionConfig.from_env()
+    monkeypatch.setenv("ZTC_WF_CODEX", "off")
     assert default_cfg.codex_models == ("gpt-6.3-astra-xhigh",)
     assert default_cfg.all_models == ("gemini-4-neon-high", "gemini-4-neon-xhigh", "gpt-6.3-astra-xhigh")
     assert default_cfg.validate_model("gpt-6.3-astra-xhigh") == "gpt-6.3-astra-xhigh"

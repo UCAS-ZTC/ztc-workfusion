@@ -8,6 +8,8 @@
       ],
       "env": {
         "PYTHONUTF8": "1",
+        "PYTHONIOENCODING": "utf-8",
+        "ZTC_WF_HOST_CLIENT": "claude",
         "ZTC_WF_AGY_BIN": "<%LOCALAPPDATA%/agy/bin/agy.exe, written out>",
         "ZTC_WF_DEFAULT_WORKSPACE": "<your project folder, the one with GEMINI.md>",
         "ZTC_WF_DEFAULT_MODEL": "gemini-4-neon-high",

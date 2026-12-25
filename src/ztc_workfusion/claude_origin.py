@@ -31,6 +31,7 @@ _BACKFILL_MAX_LINE_BYTES: int = 2 * 1024 * 1024
 _CACHE_MAX_PATHS: int = 512
 
 _BAD_SESSION_ID_CHARS = frozenset("/\\*?[]\x00")
+_CODEX_IMAGE_NAMES = frozenset({"codex", "codex.exe"})
 _QUEUED_RE = re.compile(rb"\bQUEUED\b")
 _TS_RE = re.compile(rb'"timestamp"\s*:\s*"([^"]{10,64})"')
 
@@ -80,14 +81,14 @@ def claude_config_dir() -> Path:
     return Path.home() / ".claude"
 
 
-def _windows_ppid_map() -> dict[int, int]:
-    """Snapshot `{pid: parent_pid}` via Toolhelp32 on Windows. Returns empty dict on error."""
+def _windows_process_snapshot() -> dict[int, tuple[int, str]]:
+    """Snapshot `{pid: (parent_pid, exe_name)}` via Toolhelp32 on Windows. Empty dict on error."""
     if os.name != "nt":  # pragma: no cover
         return {}
     snap = _k32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
     if snap in (None, 0, _INVALID_HANDLE_VALUE):
         return {}
-    out: dict[int, int] = {}
+    out: dict[int, tuple[int, str]] = {}
     try:
         entry = _PROCESSENTRY32W()
         entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
@@ -96,13 +97,54 @@ def _windows_ppid_map() -> dict[int, int]:
         while True:
             pid = int(entry.th32ProcessID)
             ppid = int(entry.th32ParentProcessID)
-            if pid > 0 and ppid > 0:
-                out[pid] = ppid
+            exe = str(entry.szExeFile or "").strip()
+            if pid > 0:
+                out[pid] = (ppid, exe)
             if not _k32.Process32NextW(snap, ctypes.byref(entry)):
                 break
     finally:
         _k32.CloseHandle(snap)
     return out
+
+
+def _windows_ppid_map() -> dict[int, int]:
+    """Snapshot `{pid: parent_pid}` via Toolhelp32 on Windows. Returns empty dict on error."""
+    return {pid: ppid for pid, (ppid, _) in _windows_process_snapshot().items() if ppid > 0}
+
+
+def _posix_process_name(pid: int) -> Optional[str]:  # pragma: no cover - exercised on POSIX
+    """Read process executable/comm name from `/proc/<pid>/comm` or `ps -o comm= -p <pid>`."""
+    try:
+        comm = Path(f"/proc/{pid}/comm").read_text(encoding="utf-8", errors="replace").strip()
+        if comm:
+            return comm
+    except OSError:
+        pass
+    try:
+        stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        lparen = stat_text.find("(")
+        rparen = stat_text.rfind(")")
+        if lparen != -1 and rparen > lparen:
+            name = stat_text[lparen + 1:rparen].strip()
+            if name:
+                return name
+    except OSError:
+        pass
+    try:
+        res = subprocess.run(
+            ["ps", "-o", "comm=", "-p", str(pid)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
 
 
 def _posix_parent_pid(pid: int) -> Optional[int]:  # pragma: no cover - exercised on POSIX
@@ -832,3 +874,204 @@ def find_job_origins_in_transcripts(
         if winner is not None:
             result[jid] = winner[3]
     return result
+
+
+# ------------------------------------------------------------------------------ Dual-host (Codex / Claude) origin
+
+
+def _positive_int_or_none(value: Any) -> Optional[int]:
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return int(value)
+    return None
+
+
+def _is_codex_image_name(name: Optional[str]) -> bool:
+    if not isinstance(name, str):
+        return False
+    cleaned = name.strip()
+    if not cleaned:
+        return False
+    base = cleaned.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return base in _CODEX_IMAGE_NAMES
+
+
+def _codex_thread_id_from_env() -> Optional[str]:
+    raw = os.environ.get("CODEX_THREAD_ID", "").strip()
+    if raw and _is_safe_session_id(raw):
+        return raw
+    return None
+
+
+def _normalize_host_client(host_client: Optional[str]) -> str:
+    raw = str(host_client or "auto").strip().lower()
+    if raw == "gpt":
+        return "codex"
+    if raw in ("claude", "codex", "auto"):
+        return raw
+    return "auto"
+
+
+def find_codex_host_pid(
+    start_pid: Optional[int] = None,
+    *,
+    get_ppid: Optional[Callable[[int], Optional[int]]] = None,
+    get_image_name: Optional[Callable[[int], Optional[str]]] = None,
+    max_depth: int = DEFAULT_MAX_DEPTH,
+) -> Optional[int]:
+    """Walk up the parent-process chain (max `max_depth` levels) looking for `codex.exe` / `codex`.
+
+    Reuses a single Windows Toolhelp32 snapshot when default probes are used; safe fallback on POSIX.
+    Never raises; returns matching ancestor PID or None.
+    """
+    try:
+        cur: Optional[int] = os.getpid() if start_pid is None else _positive_int_or_none(start_pid)
+        if cur is None or cur <= 0:
+            return None
+        depth_cap = max(0, int(max_depth))
+        ppid_fn = get_ppid
+        img_fn = get_image_name
+        if ppid_fn is None or img_fn is None:
+            if os.name == "nt":
+                snap = _windows_process_snapshot()
+                if ppid_fn is None:
+                    ppid_fn = lambda p, _s=snap: (_s[p][0] if p in _s and _s[p][0] > 0 else None)
+                if img_fn is None:
+                    img_fn = lambda p, _s=snap: (_s[p][1] if p in _s else None)
+            else:  # pragma: no cover
+                if ppid_fn is None:
+                    ppid_fn = _posix_parent_pid
+                if img_fn is None:
+                    img_fn = _posix_process_name
+        visited: set[int] = set()
+        for step in range(depth_cap + 1):
+            if cur is None or cur <= 0 or cur in visited:
+                break
+            visited.add(cur)
+            if _is_codex_image_name(img_fn(cur)):
+                return cur
+            if step >= depth_cap:
+                break
+            nxt = ppid_fn(cur)
+            if nxt is None or isinstance(nxt, bool):
+                break
+            cur = int(nxt)
+        return None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def find_codex_session(
+    start_pid: Optional[int] = None,
+    *,
+    codex_pid: Optional[int] = None,
+    server_pid: Optional[int] = None,
+    get_ppid: Optional[Callable[[int], Optional[int]]] = None,
+    get_image_name: Optional[Callable[[int], Optional[str]]] = None,
+    max_depth: int = DEFAULT_MAX_DEPTH,
+) -> Optional[dict[str, Any]]:
+    """Detect Codex host origin without ever reading `auth.json` or any secret file.
+
+    Checks `CODEX_THREAD_ID` (sanitized via `_is_safe_session_id`) if present; otherwise looks up
+    `codex_pid` via `find_codex_host_pid(start_pid)`. Returns a Codex origin dict when either
+    `CODEX_THREAD_ID`, `codex_pid`, or an explicit `server_pid` is present, else None.
+    Never raises.
+    """
+    try:
+        env_tid = _codex_thread_id_from_env()
+        explicit_server_pid = _positive_int_or_none(server_pid)
+        resolved_codex_pid = _positive_int_or_none(codex_pid)
+        if resolved_codex_pid is None and env_tid is None:
+            resolved_codex_pid = find_codex_host_pid(
+                start_pid=start_pid,
+                get_ppid=get_ppid,
+                get_image_name=get_image_name,
+                max_depth=max_depth,
+            )
+        if env_tid is None and resolved_codex_pid is None and explicit_server_pid is None:
+            return None
+        eff_server_pid = explicit_server_pid if explicit_server_pid is not None else os.getpid()
+        sid = env_tid if env_tid is not None else f"codex-srv-{eff_server_pid}"
+        title = f"Codex (pid {resolved_codex_pid})" if resolved_codex_pid is not None else "Codex"
+        return {
+            "host": "codex",
+            "session_id": sid,
+            "pid": resolved_codex_pid,
+            "server_pid": eff_server_pid,
+            "thread_id": env_tid,
+            "cwd": None,
+            "title": title,
+        }
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def find_host_origin(
+    *,
+    host_client: str = "auto",
+    start_pid: Optional[int] = None,
+    server_pid: Optional[int] = None,
+    config_dir: Optional[Path] = None,
+    get_ppid: Optional[Callable[[int], Optional[int]]] = None,
+    get_image_name: Optional[Callable[[int], Optional[str]]] = None,
+    max_depth: int = DEFAULT_MAX_DEPTH,
+) -> Optional[dict[str, Any]]:
+    """Detect the calling host origin (Claude Code or Codex) safely and read-only.
+
+    - `host_client="codex"`: returns `find_codex_session(start_pid=start_pid, server_pid=server_pid or os.getpid())`
+      (guaranteed non-None with a stable `codex-srv-<pid>` session_id when `CODEX_THREAD_ID` is absent).
+    - `host_client="claude"`: returns `{"host": "claude", **info, "title": ...}` or None.
+    - `host_client="auto"`: checks Claude first; if none, checks `CODEX_THREAD_ID` / `find_codex_host_pid()`;
+      returns Codex origin dict if detected, else None.
+    Never raises.
+    """
+    try:
+        mode = _normalize_host_client(host_client)
+        if mode == "codex":
+            eff_server_pid = _positive_int_or_none(server_pid) or os.getpid()
+            return find_codex_session(
+                start_pid=start_pid,
+                server_pid=eff_server_pid,
+                get_ppid=get_ppid,
+                get_image_name=get_image_name,
+                max_depth=max_depth,
+            )
+
+        claude_info = find_claude_session(
+            start_pid=start_pid,
+            config_dir=config_dir,
+            get_ppid=get_ppid,
+            max_depth=max_depth,
+        )
+        if isinstance(claude_info, dict):
+            sid = claude_info.get("session_id")
+            if isinstance(sid, str) and sid.strip():
+                try:
+                    title = session_title(sid.strip(), config_dir=config_dir)
+                except Exception:  # noqa: BLE001
+                    title = None
+                return {"host": "claude", **claude_info, "title": title}
+
+        if mode == "claude":
+            return None
+
+        env_tid = _codex_thread_id_from_env()
+        codex_pid = (
+            None
+            if env_tid is not None
+            else find_codex_host_pid(
+                start_pid=start_pid,
+                get_ppid=get_ppid,
+                get_image_name=get_image_name,
+                max_depth=max_depth,
+            )
+        )
+        if env_tid is None and codex_pid is None:
+            return None
+        eff_server_pid = _positive_int_or_none(server_pid) or os.getpid()
+        return find_codex_session(
+            start_pid=start_pid,
+            codex_pid=codex_pid,
+            server_pid=eff_server_pid,
+        )
+    except Exception:  # noqa: BLE001
+        return None

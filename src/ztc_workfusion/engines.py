@@ -38,6 +38,18 @@ DEFAULT_CODEX_EFFORT: str = "xhigh"
 MIN_CODEX_VERSION: tuple[int, int, int] = (0, 177, 0)
 
 CODEX_EFFORTS: tuple[str, ...] = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+# Antigravity CLI (`agy`) effort levels and opt-in extra Gemini models (verified on agy 1.6.1).
+# Anthropic / Claude models are strictly forbidden in agy (Luma residential fence invariant).
+AGY_EFFORTS: tuple[str, ...] = ("none", "low", "medium", "high", "xhigh", "max")
+AGY_EXTRA_ALLOWED_MODELS: tuple[str, ...] = (
+    "gemini-4-hydrogen-high",
+    "gemini-4-hydrogen-xhigh",
+    "gemini-helium-high",
+    "gemini-helium-xhigh",
+    "gemini-pro-orchestrator-neon",
+    "gemini-pro-orchestrator",
+)
+_AGY_FORBIDDEN_SUBSTRINGS: tuple[str, ...] = ("claude", "opus", "sonnet", "anthropic", "gpt", "codex")
 # The ChatGPT quota is small: codex never runs concurrently (pool of 1 + the machine-wide account lock).
 DEFAULT_CODEX_MAX_CONCURRENT: int = 1
 MAX_CODEX_CONCURRENT_CAP: int = 1
@@ -47,6 +59,59 @@ _MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$")
 
 def valid_model_id(model: Any) -> bool:
     return isinstance(model, str) and bool(_MODEL_ID_RE.match(model.strip()))
+
+
+def agy_model_allowed(model: Any) -> bool:
+    """True iff `model` is a safe Gemini-only model id for agy (never Claude/Anthropic/GPT)."""
+    if not valid_model_id(model):
+        return False
+    low = str(model).strip().lower()
+    if not low.startswith("gemini-"):
+        return False
+    return not any(bad in low for bad in _AGY_FORBIDDEN_SUBSTRINGS)
+
+
+def agy_model_has_effort_suffix(model: Any) -> bool:
+    """True when a Gemini model slug already encodes its effort (`-low`, `-medium`, `-high`, `-xhigh`, etc.).
+
+    `agy 1.6.1` exits non-zero when `--effort` is passed alongside a model slug that already carries
+    an effort suffix; callers must omit `--effort` whenever this returns True.
+    """
+    m = str(model or "").strip().lower()
+    if not m:
+        return False
+    return any(m.endswith(f"-{eff}") and len(m) > len(eff) + 1 for eff in AGY_EFFORTS)
+
+
+def parse_agy_extra_models(raw: Optional[str]) -> tuple[str, ...]:
+    """Comma list of opt-in extra Gemini model ids -> de-duplicated tuple restricted to AGY_EXTRA_ALLOWED_MODELS."""
+    if raw is None or not str(raw).strip():
+        return ()
+    out: list[str] = []
+    for part in str(raw).split(","):
+        it = part.strip()
+        if it and agy_model_allowed(it) and it in AGY_EXTRA_ALLOWED_MODELS and it not in out:
+            out.append(it)
+    return tuple(out)
+
+
+def parse_allowed_engines(raw: Optional[str], *, default: Iterable[str] = ENGINES) -> tuple[str, ...]:
+    """Parse `ZTC_WF_ALLOWED_ENGINES` into a non-empty de-duplicated tuple of valid engine ids."""
+    if raw is None or not str(raw).strip():
+        items = list(default)
+    else:
+        items = [p.strip().lower() for p in str(raw).split(",") if p.strip()]
+        bad = [it for it in items if it not in ENGINES]
+        if bad:
+            raise ValueError(f"Unsupported engine(s) in ZTC_WF_ALLOWED_ENGINES: {', '.join(bad)}. "
+                             f"Allowed: {', '.join(ENGINES)}.")
+    out: list[str] = []
+    for it in items:
+        if it in ENGINES and it not in out:
+            out.append(it)
+    if not out:
+        raise ValueError(f"allowed_engines must contain at least one of {ENGINES}.")
+    return tuple(out)
 
 
 def codex_model_allowed(model: Any) -> bool:
