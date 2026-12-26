@@ -190,6 +190,7 @@ def build_codex_command(
     fuse_overrides: Iterable[str] = (),
     read_only: bool = False,
     bypass_sandbox: bool = True,
+    omit_model_args: bool = False,
 ) -> list[str]:
     """`codex exec --json ... -` (new thread) or `codex exec resume --json ... <thread_id> -`; prompt on stdin.
 
@@ -215,10 +216,13 @@ def build_codex_command(
     """
     if resume_thread_id is not None and not is_codex_thread_id(resume_thread_id):
         raise ValueError(f"refusing to resume codex thread with a non-UUID id: {resume_thread_id!r}")
-    if not codex_model_allowed(model):
-        raise ValueError(f"codex model {model!r} is below the model floor (gpt-6.3-astra / gpt-6.2-sol, effort "
-                         "high / xhigh)")
-    base_model, effort = split_codex_model(model)
+    if not omit_model_args:
+        if not codex_model_allowed(model):
+            raise ValueError(f"codex model {model!r} is below the model floor (gpt-6.3-astra / gpt-6.2-sol, effort "
+                             "high / xhigh)")
+        base_model, effort = split_codex_model(model)
+    else:
+        base_model, effort = "", None
     cmd = list(codex_argv) + ["exec"]
     if resume_thread_id:
         cmd.append("resume")
@@ -246,9 +250,10 @@ def build_codex_command(
         else:
             cmd += ["-s", "workspace-write"]
         cmd += ["-c", f"approval_policy={toml_str('never')}"]
-    cmd += ["-m", base_model]
-    if effort:
-        cmd += ["-c", f"model_reasoning_effort={toml_str(effort)}"]
+    if not omit_model_args:
+        cmd += ["-m", base_model]
+        if effort:
+            cmd += ["-c", f"model_reasoning_effort={toml_str(effort)}"]
     cmd += [
         "-c", f"project_doc_fallback_filenames={toml_value(['GEMINI.md'])}",
         "-c", "shell_environment_policy.ignore_default_excludes=false",

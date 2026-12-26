@@ -54,9 +54,11 @@ from .config import (AGY_DEFAULT_MCP_TIMEOUT_S, ALLOWED_MODELS, BACKSTOP_CPU_THR
                      effective_reserved_slots, effective_unattended_seconds,
                      mcp_timeout_from_servers, normalize_priority_safe, read_mcp_servers)
 from .diagnostics import ProcessActivityTracker, collect_diagnostics
-from .engines import (DEFAULT_CODEX_MAX_CONCURRENT, ENGINE_AGY, ENGINE_CODEX, MAX_CODEX_CONCURRENT_CAP,
-                      RECOMMENDED_CODEX_MODEL, codex_model_allowed, engine_for_runtime, normalize_attempts,
-                      parse_codex_models)
+from .engines import (DEFAULT_CODEX_MAX_CONCURRENT, DEFAULT_GEMINI_WEB_MAX_CONCURRENT, ENGINE_AGY, ENGINE_CODEX,
+                      ENGINE_GEMINI_WEB, MAX_CODEX_CONCURRENT_CAP, MAX_GEMINI_WEB_CONCURRENT_CAP,
+                      RECOMMENDED_CODEX_MODEL, codex_model_allowed, engine_for_runtime, gemini_web_model_allowed,
+                      normalize_attempts, parse_codex_models, uses_codex_protocol)
+from .gemini_web_runner import (DEFAULT_GWB_BASE_URL, build_gemini_web_command, gemini_web_env)
 from .fsutil import FileLock, atomic_write_json, read_json
 from .jobstore import (FAILED_REPORT_OUTCOMES, SUCCEEDED_REPORT_OUTCOMES, SUPERVISOR_ACTIONS,
                        JobFiles, JobStore, append_supervisor_decision, has_active_park_state,
@@ -216,7 +218,30 @@ def _rt_engine_models(rt: dict[str, Any], *, codex_models_override: Optional[Ite
         raw_cdx = rt.get("codex_models")
         if isinstance(raw_cdx, list):  # the model floor also applies to whitelists frozen by older versions
             out |= {str(m).strip() for m in raw_cdx if isinstance(m, str) and codex_model_allowed(m)}
+    raw_gwb = rt.get("gemini_web_models")
+    if isinstance(raw_gwb, list):
+        out |= {str(m).strip() for m in raw_gwb if isinstance(m, str) and gemini_web_model_allowed(m)}
     return out
+
+
+def _gwb_cap(rt: dict[str, Any]) -> int:
+    raw = rt.get("gemini_web_max_concurrent")
+    try:
+        cap = int(raw) if raw is not None and not isinstance(raw, bool) else DEFAULT_GEMINI_WEB_MAX_CONCURRENT
+    except (TypeError, ValueError):
+        cap = DEFAULT_GEMINI_WEB_MAX_CONCURRENT
+    return max(1, min(cap, MAX_GEMINI_WEB_CONCURRENT_CAP))
+
+
+def _slot_pool_of(slot: Any) -> str:
+    if isinstance(slot, _CodexSlot):
+        return ENGINE_CODEX
+    if slot is None:
+        return ""
+    name = getattr(getattr(slot, "path", None), "name", "")
+    if str(name).startswith("gemini_web_slot_"):
+        return ENGINE_GEMINI_WEB
+    return ENGINE_AGY
 
 
 def _codex_cap(rt: dict[str, Any]) -> int:
@@ -853,15 +878,23 @@ def _acquire_slot_lock(
     reserved = effective_reserved_slots(rt.get("reserved_slots", 0))
     priority = normalize_priority_safe(spec.get("priority"))
     acct_path: Optional[Path] = None
-    pool_name = "codex" if engine == ENGINE_CODEX else "agy"
     if engine == ENGINE_CODEX:
+        pool_name = "codex"
         c_cap = _codex_cap(rt)
         slots: list[tuple[int, bool, FileLock]] = [
             (i, False, FileLock(locks_dir / f"codex_slot_{i}.lock")) for i in range(c_cap)
         ]
         msg = wait_label or f"a free codex slot (max {c_cap} concurrent codex jobs)"
         acct_path = _codex_account_path(rt)
+    elif engine == ENGINE_GEMINI_WEB:
+        pool_name = "gemini_web"
+        g_cap = _gwb_cap(rt)
+        slots = [
+            (i, False, FileLock(locks_dir / f"gemini_web_slot_{i}.lock")) for i in range(g_cap)
+        ]
+        msg = wait_label or f"a free gemini_web slot (max {g_cap} concurrent Gemini Web jobs)"
     else:
+        pool_name = "agy"
         slot_indices = allowed_slot_indices(cap, reserved, priority)
         slots = [
             (i, i >= cap, FileLock(locks_dir / f"slot_{i}.lock")) for i in slot_indices
@@ -1243,6 +1276,8 @@ def _engine_policy_error(engine: str, spec: dict[str, Any], rt: dict[str, Any]) 
         norm_h = str(raw_host or "").strip().lower()
         if norm_h in ("codex", "gpt") and eng == ENGINE_CODEX:
             return "Engine 'codex' is disabled for host_client='codex' (anti-recursion)."
+        if norm_h in ("agy", "antigravity") and eng == ENGINE_AGY:
+            return "Engine 'agy' is disabled for host_client='agy' (anti-recursion)."
     if "allowed_engines" in rt and rt["allowed_engines"] is not None:
         rt_allowed = rt["allowed_engines"]
         if not isinstance(rt_allowed, list):
@@ -1716,7 +1751,7 @@ def _run_attempt(
     # Per-attempt tailer, process tracker, and MCP config snapshot. codex writes no agy_cli.log: its stall
     # diagnostics tail the job's stderr file (codex prints its own warnings/errors there in --json mode).
     tailer = AgyLogTailer(files.agy_log)
-    diag_log_path = files.stderr if engine == ENGINE_CODEX else files.agy_log
+    diag_log_path = files.stderr if uses_codex_protocol(engine) else files.agy_log
     use_job_acct = _sample_job_processes is sample_job_processes
     proc_tracker = ProcessActivityTracker(
         sampler=lambda j: _sample_job_processes(j),
@@ -1761,7 +1796,18 @@ def _run_attempt(
             if engine == ENGINE_CODEX:
                 worker_extra_env = dict(worker_extra_env or {})
                 worker_extra_env.update(codex_extra_env(cmd))
-            eng_label = "codex" if engine == ENGINE_CODEX else "agy"
+            elif engine == ENGINE_GEMINI_WEB:
+                rt_g = spec.get("runtime") if isinstance(spec, dict) and isinstance(spec.get("runtime"), dict) else {}
+                worker_extra_env = dict(worker_extra_env or {})
+                worker_extra_env.update(gemini_web_env(
+                    bridge_dir=str(rt_g.get("gemini_web_bridge_dir") or ""),
+                    base_url=str(rt_g.get("gemini_web_base_url") or DEFAULT_GWB_BASE_URL),
+                    model=str(active_model or ""),
+                ))
+            eng_label = (
+                "codex" if engine == ENGINE_CODEX
+                else ("gemini_web" if engine == ENGINE_GEMINI_WEB else "agy")
+            )
             try:
                 if stdin_path is not None:
                     with open(stdin_path, "rb") as in_fh:
@@ -4275,7 +4321,7 @@ def _execute(
         expected_conv = sessions.get_conversation_id(spec.get("session_key"))
         conversations = session_conversations(sess_entry)
         initial_resume_id = conversations.get(spec_engine)
-        if spec_engine == ENGINE_CODEX and initial_resume_id and not is_codex_thread_id(initial_resume_id):
+        if uses_codex_protocol(spec_engine) and initial_resume_id and not is_codex_thread_id(initial_resume_id):
             initial_resume_id = None
         s_eng = session_engine(sess_entry)
         if s_eng is not None and s_eng != spec_engine and isinstance(sess_entry, dict):
@@ -4349,7 +4395,11 @@ def _execute(
         wait_msg = (
             f"a free codex slot (max {_codex_cap(rt)} concurrent codex jobs) to resume from park ({wake_reason})"
             if wake_engine == ENGINE_CODEX
-            else _slot_wait_message(cap, reserved, priority, suffix=f"to resume from park ({wake_reason})")
+            else (
+                f"a free gemini_web slot (max {_gwb_cap(rt)} concurrent Gemini Web jobs) to resume from park ({wake_reason})"
+                if wake_engine == ENGINE_GEMINI_WEB
+                else _slot_wait_message(cap, reserved, priority, suffix=f"to resume from park ({wake_reason})")
+            )
         )
         _safe_sw_update(
             sw, force=True, status=JobStatus.PARKED.value,
@@ -4574,7 +4624,11 @@ def _execute(
             wait_msg = (
                 f"a free codex slot (max {_codex_cap(rt)} concurrent codex jobs) to resume after quota wait ({wake_reason})"
                 if q_engine == ENGINE_CODEX
-                else _slot_wait_message(cap, reserved, priority, suffix=f"to resume after quota wait ({wake_reason})")
+                else (
+                    f"a free gemini_web slot (max {_gwb_cap(rt)} concurrent Gemini Web jobs) to resume after quota wait ({wake_reason})"
+                    if q_engine == ENGINE_GEMINI_WEB
+                    else _slot_wait_message(cap, reserved, priority, suffix=f"to resume after quota wait ({wake_reason})")
+                )
             )
             _safe_sw_update(
                 sw, force=True, status=JobStatus.PARKED.value,
@@ -4846,7 +4900,7 @@ def _execute(
             new_conv = conversations.get(to_engine)
         else:  # catch-up note after the session ran on the other engine: resume this engine's own conversation
             new_conv = tracker.conversation_id or initial_resume_id or conversations.get(to_engine)
-        if to_engine == ENGINE_CODEX and new_conv and not is_codex_thread_id(new_conv):
+        if uses_codex_protocol(to_engine) and new_conv and not is_codex_thread_id(new_conv):
             new_conv = None
         handover_count += 1
         coord_msg: Optional[str] = None
@@ -4881,7 +4935,7 @@ def _execute(
             tracker.result = None
             park_abort_error = f"Could not write {ho_file.name} for the engine handover: {exc}"
             return False
-        if to_engine == ENGINE_CODEX:
+        if uses_codex_protocol(to_engine):
             prompt_override = (f"Engine handover #{handover_count}: read the handover note `{ho_file.as_posix()}` "
                                "(included below) and continue this job.")
         else:
@@ -5013,7 +5067,7 @@ def _execute(
 
             now_ep = _now()
             turn_dur = time.monotonic() - turn_started_mono
-            is_codex_q = engine_now == ENGINE_CODEX
+            is_codex_q = uses_codex_protocol(engine_now)
             if is_codex_q:
                 quota_contradictions = 0  # codex has no usage probe that could contradict the error
             elif turn_dur >= QUOTA_PROGRESS_RESET_S:
@@ -5293,7 +5347,7 @@ def _execute(
                 break
         # The slot must belong to the pool of the engine that runs this turn (a codex turn also needs the
         # machine-wide ChatGPT account lock): swap it when the engine changed inside this runner.
-        if (engine_now == ENGINE_CODEX) != isinstance(locks.slot, _CodexSlot):
+        if _slot_pool_of(locks.slot) != engine_now:
             locks.release_slot()
             sw_slot, sw_cancel, sw_ext, sw_note = _acquire_slot_lock(spec, files, sw, engine=engine_now)
             if sw_ext:
@@ -5305,7 +5359,7 @@ def _execute(
                 break
             locks.slot = sw_slot
         conv_to_resume = tracker.conversation_id or initial_resume_id
-        if engine_now == ENGINE_CODEX and conv_to_resume and not is_codex_thread_id(conv_to_resume):
+        if uses_codex_protocol(engine_now) and conv_to_resume and not is_codex_thread_id(conv_to_resume):
             _append_runner_log(files, f"ignoring non-codex conversation id {conv_to_resume!r} for a codex turn")
             conv_to_resume = None
             tracker.conversation_id = None
@@ -5354,6 +5408,44 @@ def _execute(
                 cmd = build_codex_command(
                     codex_argv=codex_argv, model=attempt_model, workspace_dir=workspace,
                     resume_thread_id=conv_to_resume, fuse_overrides=fuse_ovr,
+                    read_only=bool(spec.get("read_only")),
+                    bypass_sandbox=bool(rt.get("codex_bypass_sandbox", True)),
+                )
+            except ValueError as exc:
+                spawn_error = str(exc)
+                break
+            translator = CodexEventTranslator(
+                requested_model=attempt_model, workspace_dir=workspace, resume_thread_id=conv_to_resume,
+                usage_baselines=codex_usage_baselines,
+            )
+        elif engine_now == ENGINE_GEMINI_WEB:
+            gwb_node = str(rt.get("gemini_web_node") or "").strip()
+            gwb_dir = str(rt.get("gemini_web_bridge_dir") or "").strip()
+            gwb_codex = str(rt.get("gemini_web_codex_bin") or "").strip()
+            if not gwb_node or not gwb_dir or not gwb_codex:
+                spawn_error = (
+                    "gemini_web engine is missing node24, gemini-web-bridge directory, or native codex.exe; "
+                    "check ZTC_WF_GWB_NODE / ZTC_WF_GWB_DIR / ZTC_WF_CODEX"
+                )
+                if _restore_failed_switch(spawn_error):
+                    spawn_error = None
+                    continue
+                break
+            stdin_path = files.dir / _CODEX_INPUT_FILE
+            try:
+                stdin_path.write_text(
+                    _codex_turn_input(prompt_override, fresh=not conv_to_resume), encoding="utf-8", newline="\n",
+                )
+            except OSError as exc:
+                spawn_error = f"Could not write {stdin_path.name}: {exc}"
+                break
+            try:
+                cmd = build_gemini_web_command(
+                    node_exe=gwb_node,
+                    codex_exe=gwb_codex,
+                    workspace_dir=workspace,
+                    resume_thread_id=conv_to_resume,
+                    fuse_overrides=[],
                     read_only=bool(spec.get("read_only")),
                     bypass_sandbox=bool(rt.get("codex_bypass_sandbox", True)),
                 )
@@ -5433,7 +5525,7 @@ def _execute(
             engine=engine_now,
             translator=translator,
             stdin_path=stdin_path,
-            usage_sink=token_usage if engine_now == ENGINE_CODEX else None,
+            usage_sink=token_usage if uses_codex_protocol(engine_now) else None,
             extra_status=_engine_status_fields(attempt_model),
         )
         if sw.externally_terminated:
@@ -5870,7 +5962,7 @@ def _execute(
             )
 
         # codex has no enforced output schema: one repair turn when its final message is not the JSON report.
-        if (engine_now == ENGINE_CODEX and res_status == "SUCCESS" and stop_kind is None and not codex_repair_done
+        if (uses_codex_protocol(engine_now) and res_status == "SUCCESS" and stop_kind is None and not codex_repair_done
                 and tracker.conversation_id
                 and not isinstance((tracker.result or {}).get("structured_output"), dict)):
             codex_repair_done = True

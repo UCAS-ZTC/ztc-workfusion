@@ -1136,6 +1136,10 @@ def classify_failure(text: str, engine: Optional[str] = None) -> Optional[tuple[
         from .codex_runner import classify_codex_failure
 
         return classify_codex_failure(text)
+    if engine == "gemini_web":
+        from .gemini_web_runner import classify_gemini_web_failure
+
+        return classify_gemini_web_failure(text)
     scrubbed = redact_emails(text or "")
     lower = scrubbed.lower()
     if any(p in lower for p in _AUTH_PATTERNS):

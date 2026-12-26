@@ -26,7 +26,13 @@ from .config import (
     MIN_STALL_MINUTES,
     WorkfusionConfig,
 )
-from .engines import ENGINE_CODEX, RECOMMENDED_CODEX_MODEL
+from .engines import (
+    ENGINE_CODEX,
+    ENGINE_GEMINI_WEB,
+    GEMINI_WEB_SPECIALTY_MODELS,
+    RECOMMENDED_CODEX_MODEL,
+    RECOMMENDED_GEMINI_WEB_MODEL,
+)
 from .gpu_status import gpu_poll_loop
 from .job_manager import JobManager
 from .server_registry import (
@@ -68,6 +74,26 @@ def _host_slot_summary(cfg: WorkfusionConfig) -> tuple[str, str]:
 
 def build_instructions(cfg: WorkfusionConfig) -> str:
     host_part, slot_part = _host_slot_summary(cfg)
+    gwb_part = (
+        f"Gemini Web engine (via local gemini-web-bridge): models {', '.join(repr(m) for m in cfg.gemini_web_models)} "
+        "(default & recommended: 'gemini-web-neon-task-high' with high thinking; also 'gemini-web-carbon-task-high' / "
+        "'gemini-web-helium-task-high') run on the user's Gemini Web Ultra quota through "
+        f"{cfg.gemini_web_base_url} (must be running). Full local access is enabled by default (read_only=false; "
+        "do NOT pass read_only=true on Windows because Codex's read-only sandbox blocks pwsh/cmd). Uses an isolated "
+        f"concurrency pool (max {cfg.gemini_web_max_concurrent}) and does not consume Antigravity or ChatGPT quotas. "
+        "Specialty generation models (image/deep-research/video/music/gif) are exposed via `wf_gemini_web_generate`. "
+        if (cfg.gemini_web_models and cfg.engine_allowed(ENGINE_GEMINI_WEB)) else ""
+    )
+    if cfg.host_client == "agy":
+        return (
+            f"ztc-workfusion (Gemini Web delegate mode for Antigravity): delegates jobs to Gemini Web Ultra models "
+            f"({', '.join(repr(m) for m in cfg.gemini_web_models)}) via local gemini-web-bridge ({cfg.gemini_web_base_url}). "
+            "`agy` self-delegation is disabled on agy hosts (anti-recursion). "
+            f"Default model: '{cfg.default_model}'. {gwb_part}"
+            "Call `wf_submit_task`, wait with `wf_poll_task(job_id, wait_seconds=45)`, and inspect complete outputs "
+            "via `wf_read_artifact` and `wf_audit_task`. For images, deep research, video, music, or GIFs, call "
+            "`wf_gemini_web_generate` directly."
+        )
     if cfg.host_client == "codex":
         return (
             f"ztc-workfusion delegates thorough engineering work (code edits, refactors, scripts, tests, {host_part}) "
@@ -75,7 +101,7 @@ def build_instructions(cfg: WorkfusionConfig) -> str:
             "Role split (Producer != Verifier): you (GPT-6.3-Astra) are the architect, orchestrator, and independent "
             "verifier; Gemini is the engineer. GPT/codex worker delegation is disabled on Codex hosts (anti-recursion). "
             f"Models: default '{cfg.default_model}' (use 'gemini-4-neon-xhigh' for deep, thorough engineering; "
-            "'gemini-4-neon-high' for small mechanical edits). No wall-clock timeout; default "
+            f"'gemini-4-neon-high' for small mechanical edits). {gwb_part}No wall-clock timeout; default "
             f"{DEFAULT_STALL_MINUTES}-minute stall alert ({MIN_STALL_MINUTES}-{MAX_STALL_MINUTES} min via "
             f"`stall_minutes` or live `set_stall`). Concurrency: {slot_part}. "
             "Protocol: (1) Call `wf_submit_task` with a self-contained brief (use `brief_template='engineering'` for "
@@ -128,6 +154,7 @@ def build_instructions(cfg: WorkfusionConfig) -> str:
         )
     else:
         codex_part = ""
+    codex_part = codex_part + gwb_part
     return (
         f"ztc-workfusion runs engineering work (code edits, scripts, smoke tests, {host_part}, "
         "log/metric collection) on Gemini 4 Neon through the unmodified Antigravity CLI, so it does not use the "
@@ -360,10 +387,17 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
     mcp = MCPServer(name="ztc-workfusion", instructions=build_instructions(cfg), lifespan=_lifespan)
 
     codex_enabled = bool(cfg.codex_models and cfg.engine_allowed(ENGINE_CODEX))
+    gwb_enabled = bool(cfg.gemini_web_models and cfg.engine_allowed(ENGINE_GEMINI_WEB))
     codex_submit_note = (
         f" Or pass GPT model {RECOMMENDED_CODEX_MODEL!r} (codex engine; 1 concurrent job machine-wide)."
         if codex_enabled else ""
     )
+    gwb_submit_note = (
+        f" Or pass Gemini Web Ultra model such as {RECOMMENDED_GEMINI_WEB_MODEL!r} "
+        f"({', '.join(cfg.gemini_web_models[:4])}; gemini_web engine via local bridge)."
+        if gwb_enabled else ""
+    )
+    codex_submit_note = codex_submit_note + gwb_submit_note
     codex_supervise_note = (
         f" `continue` with model={RECOMMENDED_CODEX_MODEL!r} (or Gemini id) performs cross-engine handover "
         "(including from quota-PARKED)."
@@ -413,6 +447,34 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
         "(total cap + reserved <= 5)."
     )
     mcp.tool()(_bind_model_annotations(wf_submit_task, model_id_type))
+
+    if gwb_enabled:
+        @mcp.tool()
+        async def wf_gemini_web_generate(
+            prompt: Annotated[str, Field(description="Prompt for image, deep research, video, music, or GIF generation.")],
+            model: Annotated[str, Field(description="Specialty Gemini Web model ID (default: 'gemini-3.1-flash-image'). Allowed: gemini-3.1-flash-image, gemini-neon-deep-research, gemini-carbon-deep-research, gemini-helium-deep-research, gemini-auto-deep-research, gemini-deep-research, gemini-video, gemini-music, gemini-gif, gemini-video-gif.")] = "gemini-3.1-flash-image",
+            thinking: Annotated[Optional[Literal["low", "medium", "high"]], Field(description="Thinking level for reasoning deep-research models (default: 'high').")] = None,
+            output_dir: Annotated[Optional[str], Field(description="Optional local directory to save generated media/report files.")] = None,
+            timeout_seconds: Annotated[Optional[float], Field(description="Optional request timeout in seconds (10-1800).")] = None,
+        ) -> dict[str, Any]:
+            """Generate images, deep-research reports, videos, music, or GIFs using the local Gemini Web Ultra backend."""
+            from pathlib import Path as _Path
+            from .gemini_web_runner import run_gemini_web_generate
+
+            try:
+                out_path = _Path(output_dir) if output_dir else None
+                return await asyncio.to_thread(
+                    run_gemini_web_generate,
+                    prompt=prompt,
+                    model=model,
+                    base_url=cfg.gemini_web_base_url,
+                    output_dir=out_path,
+                    state_dir=cfg.state_dir,
+                    thinking=thinking,
+                    timeout_seconds=timeout_seconds,
+                )
+            except (ValueError, RuntimeError, OSError) as exc:
+                return _error_result({"error": str(exc)})  # type: ignore[return-value]
 
     @mcp.tool(structured_output=False)
     async def wf_audit_task(

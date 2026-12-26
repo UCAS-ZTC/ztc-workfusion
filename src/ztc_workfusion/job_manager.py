@@ -25,7 +25,9 @@ import ztc_workfusion
 from . import claude_origin
 from .agy_runner import build_clean_worker_env, build_prompt_document, normalize_fuse_mode, probe_agy_version
 from .codex_runner import codex_version_tuple, probe_codex_login, probe_codex_version
-from .engines import ENGINE_AGY, ENGINE_CODEX, MIN_CODEX_VERSION, RECOMMENDED_CODEX_MODEL, normalize_attempts, status_models
+from .engines import (ENGINE_AGY, ENGINE_CODEX, ENGINE_GEMINI_WEB, MIN_CODEX_VERSION, RECOMMENDED_CODEX_MODEL,
+                      normalize_attempts, status_models)
+from .gemini_web_runner import probe_gemini_web_health
 from .brief_templates import expand_brief_template
 from .colab import (
     _GOOGLE_TOKEN_RE,
@@ -1015,6 +1017,13 @@ class JobManager:
             "codex_models": list(c.codex_models),
             "codex_max_concurrent": c.codex_max_concurrent,
             "codex_account_lock": str(c.codex_account_lock),
+            # Opt-in third engine (Gemini Web Ultra via gemini-web-bridge).
+            "gemini_web_node": c.gemini_web_node,
+            "gemini_web_bridge_dir": c.gemini_web_bridge_dir,
+            "gemini_web_base_url": c.gemini_web_base_url,
+            "gemini_web_codex_bin": c.gemini_web_codex_bin,
+            "gemini_web_models": list(c.gemini_web_models),
+            "gemini_web_max_concurrent": c.gemini_web_max_concurrent,
             # v1.7 dual-host & deep-engineering policy.
             "host_client": c.host_client,
             "allowed_engines": list(c.allowed_engines),
@@ -1053,6 +1062,37 @@ class JobManager:
         if login.get("logged_in") is False:
             return "codex is not signed in: the user must run `codex login` (ChatGPT account) in a terminal"
         return None
+
+    async def _gemini_web_preflight(self) -> Optional[str]:
+        h = await asyncio.to_thread(
+            probe_gemini_web_health,
+            node_exe=self.config.gemini_web_node,
+            bridge_dir=self.config.gemini_web_bridge_dir,
+            codex_exe=self.config.gemini_web_codex_bin,
+            base_url=self.config.gemini_web_base_url,
+            timeout=2.5,
+        )
+        if not h.get("available"):
+            return str(h.get("error") or "gemini_web prerequisites missing")
+        if not h.get("backend_reachable"):
+            return str(h.get("error") or "Gemini-Web2API backend unreachable")
+        return None
+
+    async def _gemini_web_health(self) -> dict[str, Any]:
+        h = await asyncio.to_thread(
+            probe_gemini_web_health,
+            node_exe=self.config.gemini_web_node,
+            bridge_dir=self.config.gemini_web_bridge_dir,
+            codex_exe=self.config.gemini_web_codex_bin,
+            base_url=self.config.gemini_web_base_url,
+            timeout=2.5,
+        )
+        return {
+            "enabled": True,
+            "models": list(self.config.gemini_web_models),
+            "max_concurrent": self.config.gemini_web_max_concurrent,
+            **h,
+        }
 
     def _spawn_runner_for_attempt(self, job_dir: Path, attempt: int = 1) -> bool:
         """Call `_spawn_runner` with `--attempt` when > 1 while staying compatible with 1-arg test monkeypatches."""
@@ -1162,6 +1202,10 @@ class JobManager:
             cdx_problem = await self._codex_preflight()
             if cdx_problem:
                 raise ValueError(cdx_problem)
+        elif engine == ENGINE_GEMINI_WEB:
+            gwb_problem = await self._gemini_web_preflight()
+            if gwb_problem:
+                raise ValueError(gwb_problem)
         chosen_priority = normalize_priority(priority, default=DEFAULT_PRIORITY)
         if not isinstance(colab, bool):
             raise ValueError(f"colab must be a boolean, got {colab!r}.")
@@ -2343,6 +2387,10 @@ class JobManager:
             cdx_problem = await self._codex_preflight()
             if cdx_problem:
                 return False, {"job_id": job_id, "status": st_pre.get("status"), "error": cdx_problem}
+        elif target_engine == ENGINE_GEMINI_WEB:
+            gwb_problem = await self._gemini_web_preflight()
+            if gwb_problem:
+                return False, {"job_id": job_id, "status": st_pre.get("status"), "error": gwb_problem}
         quota_handover = False
         if job_effectively_parked(files, st_pre):
             pst_pre = read_json(files.park_state, default=None)
@@ -2799,10 +2847,15 @@ class JobManager:
                         # The runner validates the continue model against spec.json's frozen runtime: a job
                         # submitted before codex was configured (e.g. under v1.5) or before codex_models changed
                         # (e.g. v1.6.2 -> v1.6.3) gets the current codex settings.
-                        if chosen_model or target_engine == ENGINE_CODEX:
+                        if chosen_model or target_engine in (ENGINE_CODEX, ENGINE_GEMINI_WEB):
                             rt_old = spec.get("runtime") if isinstance(spec.get("runtime"), dict) else {}
                             cur_cdx = list(self.config.codex_models)
-                            frozen_models = set(rt_old.get("allowed_models") or []) | set(rt_old.get("codex_models") or [])
+                            cur_gwb = list(self.config.gemini_web_models)
+                            frozen_models = (
+                                set(rt_old.get("allowed_models") or [])
+                                | set(rt_old.get("codex_models") or [])
+                                | set(rt_old.get("gemini_web_models") or [])
+                            )
                             needs_rt = (
                                 (bool(chosen_model) and chosen_model not in frozen_models)
                                 or (target_engine == ENGINE_CODEX and (
@@ -2810,16 +2863,24 @@ class JobManager:
                                     or rt_old.get("codex_models") != cur_cdx
                                     or not rt_old.get("codex_models_version")
                                 ))
+                                or (target_engine == ENGINE_GEMINI_WEB and (
+                                    not rt_old.get("gemini_web_node")
+                                    or rt_old.get("gemini_web_models") != cur_gwb
+                                ))
                             )
                             if needs_rt:
                                 cur_rt = self._runtime()
                                 rt_new = dict(rt_old)
                                 for rk in ("codex_argv", "codex_models", "codex_max_concurrent",
-                                           "codex_account_lock"):
+                                           "codex_account_lock", "gemini_web_node", "gemini_web_bridge_dir",
+                                           "gemini_web_base_url", "gemini_web_codex_bin", "gemini_web_models",
+                                           "gemini_web_max_concurrent"):
                                     rt_new[rk] = cur_rt.get(rk)
                                 rt_new["codex_models_version"] = ztc_workfusion.__version__
-                                if chosen_model and target_engine != ENGINE_CODEX and chosen_model not in (
-                                    set(rt_new.get("allowed_models") or []) | set(rt_new.get("codex_models") or [])
+                                if chosen_model and target_engine not in (ENGINE_CODEX, ENGINE_GEMINI_WEB) and chosen_model not in (
+                                    set(rt_new.get("allowed_models") or [])
+                                    | set(rt_new.get("codex_models") or [])
+                                    | set(rt_new.get("gemini_web_models") or [])
                                 ):
                                     rt_new["allowed_models"] = list(cur_rt.get("allowed_models") or [])
                                 atomic_write_json(files.spec, {**spec, "runtime": rt_new})
@@ -4500,15 +4561,25 @@ class JobManager:
                 "note": f"disabled for host_client='{self.config.host_client}' (anti-recursion)",
             }
 
+        async def _disabled_gwb() -> dict[str, Any]:
+            return {
+                "enabled": False,
+                "available": False,
+                "ready": False,
+                "models": [],
+                "max_concurrent": self.config.gemini_web_max_concurrent,
+            }
+
         agy_probe_t = asyncio.to_thread(probe_agy_version, argv, 15.0)
         srv_info_t = asyncio.to_thread(self.list_servers)
         drive_t = asyncio.to_thread(check_data_drive_health, self.config, timeout=12.0)
         cs_t = asyncio.to_thread(_probe_claude_session_health)
         orig_t = asyncio.to_thread(_detect_host_origin_record, self.config.host_client)
         cdx_t = self._codex_health() if self.config.engine_allowed(ENGINE_CODEX) else _disabled_codex()
+        gwb_t = self._gemini_web_health() if self.config.engine_allowed(ENGINE_GEMINI_WEB) else _disabled_gwb()
 
-        (agy_ok, agy_ver, agy_err), srv_info, drive_health, cs_health, orig_health, cdx_health = await asyncio.gather(
-            agy_probe_t, srv_info_t, drive_t, cs_t, orig_t, cdx_t
+        (agy_ok, agy_ver, agy_err), srv_info, drive_health, cs_health, orig_health, cdx_health, gwb_health = await asyncio.gather(
+            agy_probe_t, srv_info_t, drive_t, cs_t, orig_t, cdx_t, gwb_t
         )
         fuse_reg = (await self._fuse_registered()) if agy_ok else None
 
@@ -4634,6 +4705,12 @@ class JobManager:
             warnings.append(f"Colab runtime warning: {c_sum['error']}")
         if isinstance(res.get("codex"), dict) and res["codex"].get("warning") and self.config.codex_models:
             warnings.append(str(res["codex"]["warning"]))
+        res["gemini_web"] = gwb_health
+        if gwb_health.get("enabled"):
+            if gwb_health.get("error"):
+                warnings.append(f"gemini_web: {gwb_health['error']}")
+            elif gwb_health.get("warning"):
+                warnings.append(f"gemini_web: {gwb_health['warning']}")
         if warnings:
             res["warnings"] = warnings
         return res

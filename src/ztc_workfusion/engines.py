@@ -21,7 +21,51 @@ from typing import Any, Iterable, Optional
 
 ENGINE_AGY = "agy"
 ENGINE_CODEX = "codex"
-ENGINES: tuple[str, ...] = (ENGINE_AGY, ENGINE_CODEX)
+ENGINE_GEMINI_WEB = "gemini_web"
+DEFAULT_ENGINES: tuple[str, ...] = (ENGINE_AGY, ENGINE_CODEX)
+ENGINES: tuple[str, ...] = (ENGINE_AGY, ENGINE_CODEX, ENGINE_GEMINI_WEB)
+
+# Opt-in third engine: Gemini Web Ultra quota via local `gemini-web-bridge` + `Gemini-Web2API`.
+# Uses the explicit `gemini-web-*` prefix so slugs never collide with `agy` (`gemini-4-neon-*`, etc.).
+GEMINI_WEB_ALLOWED_BASES: tuple[str, ...] = (
+    "gemini-neon-task",
+    "gemini-carbon-task",
+    "gemini-helium-task",
+    "gemini-3.5-flash-lite",
+    "gemini-auto",
+)
+GEMINI_WEB_EFFORTS: tuple[str, ...] = ("low", "medium", "high")
+GEMINI_WEB_NON_THINKING_BASES: tuple[str, ...] = ("gemini-3.5-flash-lite", "gemini-auto")
+DEFAULT_GEMINI_WEB_MODELS: tuple[str, ...] = (
+    "gemini-web-neon-task-low",
+    "gemini-web-neon-task-high",
+    "gemini-web-carbon-task-low",
+    "gemini-web-carbon-task-high",
+    "gemini-web-helium-task-low",
+    "gemini-web-helium-task-high",
+    "gemini-web-3.5-flash-lite",
+)
+RECOMMENDED_GEMINI_WEB_MODEL: str = "gemini-web-neon-task-high"
+GEMINI_WEB_SPECIALTY_MODELS: tuple[str, ...] = (
+    "gemini-3.1-flash-image",
+    "gemini-neon-deep-research",
+    "gemini-carbon-deep-research",
+    "gemini-helium-deep-research",
+    "gemini-auto-deep-research",
+    "gemini-deep-research",
+    "gemini-video",
+    "gemini-music",
+    "gemini-gif",
+    "gemini-video-gif",
+)
+GEMINI_WEB_REASONING_SPECIALTY_MODELS: frozenset[str] = frozenset({
+    "gemini-neon-deep-research",
+    "gemini-carbon-deep-research",
+    "gemini-helium-deep-research",
+    "gemini-deep-research",
+})
+DEFAULT_GEMINI_WEB_MAX_CONCURRENT: int = 1
+MAX_GEMINI_WEB_CONCURRENT_CAP: int = 2
 
 # User rule (2026-12-18): by default, the GPT (codex) engine allows and defaults to ONLY `gpt-6.3-astra-xhigh`
 # (`DEFAULT_CODEX_EFFORT = "xhigh"`). The hard model floor (nothing weaker than `gpt-6.2-sol-high`) remains
@@ -95,7 +139,51 @@ def parse_agy_extra_models(raw: Optional[str]) -> tuple[str, ...]:
     return tuple(out)
 
 
-def parse_allowed_engines(raw: Optional[str], *, default: Iterable[str] = ENGINES) -> tuple[str, ...]:
+def uses_codex_protocol(engine: Optional[str]) -> bool:
+    """True for engines driven through `codex exec --json` and `CodexEventTranslator`."""
+    return engine in (ENGINE_CODEX, ENGINE_GEMINI_WEB)
+
+
+def split_gemini_web_model(model: str) -> tuple[str, Optional[str]]:
+    """`gemini-web-neon-task-high` -> (`gemini-neon-task`, `high`); `gemini-web-3.5-flash-lite` -> (`gemini-3.5-flash-lite`, None)."""
+    m = str(model or "").strip()
+    body = "gemini-" + m[len("gemini-web-"):] if m.lower().startswith("gemini-web-") else m
+    for eff in sorted(GEMINI_WEB_EFFORTS, key=len, reverse=True):
+        suffix = f"-{eff}"
+        if body.lower().endswith(suffix) and len(body) > len(suffix):
+            base = body[: -len(suffix)]
+            if base in GEMINI_WEB_ALLOWED_BASES:
+                return base, eff
+    return body, None
+
+
+def gemini_web_model_allowed(model: Any) -> bool:
+    if not valid_model_id(model):
+        return False
+    m = str(model).strip()
+    if not m.lower().startswith("gemini-web-"):
+        return False
+    base, eff = split_gemini_web_model(m)
+    if base not in GEMINI_WEB_ALLOWED_BASES:
+        return False
+    if base in GEMINI_WEB_NON_THINKING_BASES:
+        return eff is None
+    return eff in GEMINI_WEB_EFFORTS
+
+
+def parse_gemini_web_models(raw: Optional[str], default: Iterable[str] = DEFAULT_GEMINI_WEB_MODELS) -> tuple[str, ...]:
+    if raw is None or not str(raw).strip():
+        items = list(default)
+    else:
+        items = [p.strip() for p in str(raw).split(",")]
+    out: list[str] = []
+    for it in items:
+        if it and gemini_web_model_allowed(it) and it not in out:
+            out.append(it)
+    return tuple(out)
+
+
+def parse_allowed_engines(raw: Optional[str], *, default: Iterable[str] = DEFAULT_ENGINES) -> tuple[str, ...]:
     """Parse `ZTC_WF_ALLOWED_ENGINES` into a non-empty de-duplicated tuple of valid engine ids."""
     if raw is None or not str(raw).strip():
         items = list(default)
@@ -150,17 +238,22 @@ def engine_for_model(
     *,
     agy_models: Iterable[str] = (),
     codex_models: Iterable[str] = (),
+    gemini_web_models: Iterable[str] = (),
     default: str = ENGINE_AGY,
 ) -> str:
-    """Engine that runs `model`. Explicit whitelists win; otherwise Gemini-looking ids -> agy, other ids -> codex."""
+    """Engine that runs `model`. Explicit whitelists win; otherwise prefix-based fallback."""
     m = str(model or "").strip()
     if not m:
         return default
+    if m in set(gemini_web_models):
+        return ENGINE_GEMINI_WEB
     if m in set(agy_models):
         return ENGINE_AGY
     if m in set(codex_models):
         return ENGINE_CODEX
     low = m.lower()
+    if low.startswith("gemini-web-"):
+        return ENGINE_GEMINI_WEB
     if low.startswith("gemini") or "neon" in low:
         return ENGINE_AGY
     if low.startswith(("gpt", "codex", "o1", "o3", "o4", "o5")):
@@ -173,11 +266,16 @@ def engine_for_runtime(model: Optional[str], rt: Optional[dict[str, Any]]) -> st
     rt = rt if isinstance(rt, dict) else {}
     agy = rt.get("allowed_models") if isinstance(rt.get("allowed_models"), list) else ()
     cdx = rt.get("codex_models") if isinstance(rt.get("codex_models"), list) else ()
-    return engine_for_model(model, agy_models=agy or (), codex_models=cdx or ())
+    gwb = rt.get("gemini_web_models") if isinstance(rt.get("gemini_web_models"), list) else ()
+    return engine_for_model(model, agy_models=agy or (), codex_models=cdx or (), gemini_web_models=gwb or ())
 
 
 def engine_label(engine: Optional[str]) -> str:
-    return "GPT (codex)" if engine == ENGINE_CODEX else "Gemini (agy)"
+    if engine == ENGINE_CODEX:
+        return "GPT (codex)"
+    if engine == ENGINE_GEMINI_WEB:
+        return "Gemini Web (bridge)"
+    return "Gemini (agy)"
 
 
 def normalize_attempts(

@@ -12,9 +12,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
-from .engines import (AGY_EFFORTS, DEFAULT_CODEX_MAX_CONCURRENT, DEFAULT_CODEX_MODELS, ENGINE_AGY, ENGINE_CODEX,
-                      ENGINES, MAX_CODEX_CONCURRENT_CAP, MIN_CODEX_VERSION, agy_model_allowed, engine_for_model,
-                      parse_agy_extra_models, parse_allowed_engines, parse_codex_models)
+from .engines import (AGY_EFFORTS, DEFAULT_CODEX_MAX_CONCURRENT, DEFAULT_CODEX_MODELS, DEFAULT_ENGINES,
+                      DEFAULT_GEMINI_WEB_MAX_CONCURRENT, DEFAULT_GEMINI_WEB_MODELS, ENGINE_AGY, ENGINE_CODEX,
+                      ENGINE_GEMINI_WEB, ENGINES, MAX_CODEX_CONCURRENT_CAP, MAX_GEMINI_WEB_CONCURRENT_CAP,
+                      MIN_CODEX_VERSION, agy_model_allowed, engine_for_model, parse_agy_extra_models,
+                      parse_allowed_engines, parse_codex_models, parse_gemini_web_models)
 
 # <repo>/src/ztc_workfusion/config.py -> parents[2] is <repo>
 PACKAGE_ROOT = Path(__file__).resolve().parents[2]
@@ -61,8 +63,8 @@ ALLOWED_MODELS: tuple[str, ...] = ("gemini-4-neon-high", "gemini-4-neon-xhigh")
 DEFAULT_MODEL: str = "gemini-4-neon-high"
 DEFAULT_CODEX_HOST_MODEL: str = "gemini-4-neon-xhigh"
 
-# Dual-host orchestrator defaults (v1.7.0+: Claude Code and OpenAI Codex / GPT-6.3-Astra).
-VALID_HOST_CLIENTS: tuple[str, ...] = ("claude", "codex")
+# Multi-host orchestrator defaults (v1.7.0+: Claude Code, OpenAI Codex, and Antigravity `agy`).
+VALID_HOST_CLIENTS: tuple[str, ...] = ("claude", "codex", "agy")
 VALID_SHELL_KINDS: tuple[str, ...] = ("bash", "pwsh")
 DEFAULT_MAX_RETURN_BYTES: int = 4096
 DEFAULT_CODEX_HOST_MAX_RETURN_BYTES: int = 16384
@@ -726,13 +728,15 @@ def resolve_default_codex_bin() -> Optional[str]:
 
 
 def normalize_host_client(value: Optional[str]) -> str:
-    """Normalize explicit host client (`claude` | `codex`; alias `gpt` -> `codex`)."""
+    """Normalize explicit host client (`claude` | `codex` | `agy`; alias `gpt` -> `codex`)."""
     raw = str(value or "claude").strip().lower()
     if raw in ("codex", "gpt", "openai", "astra"):
         return "codex"
     if raw in ("claude", "claude-code", "anthropic"):
         return "claude"
-    raise ValueError(f"Unsupported host_client {value!r}. Expected 'auto', 'claude', or 'codex'.")
+    if raw in ("agy", "antigravity"):
+        return "agy"
+    raise ValueError(f"Unsupported host_client {value!r}. Expected 'auto', 'claude', 'codex', or 'agy'.")
 
 
 def _windows_ancestor_has_codex(start_pid: Optional[int] = None, max_depth: int = 12) -> bool:
@@ -854,6 +858,13 @@ class WorkfusionConfig:
     codex_max_concurrent: int = DEFAULT_CODEX_MAX_CONCURRENT
     # Machine-wide ChatGPT account lock shared with other tools (ztc-fuse via `ztc-wf codex-exec`).
     codex_account_lock: Path = field(default_factory=lambda: _codex_account_lock_default())
+    # Third engine (opt-in): Gemini Web Ultra via local `gemini-web-bridge` + `Gemini-Web2API`.
+    gemini_web_node: Optional[str] = None
+    gemini_web_bridge_dir: Optional[str] = None
+    gemini_web_base_url: str = "http://127.0.0.1:8007/v1"
+    gemini_web_codex_bin: Optional[str] = None
+    gemini_web_models: tuple[str, ...] = ()
+    gemini_web_max_concurrent: int = DEFAULT_GEMINI_WEB_MAX_CONCURRENT
     # argv prefix replacing agy_bin; used by the tests ([python, fake_agy.py]).
     agy_command_prefix: Optional[tuple[str, ...]] = None
     # Interpreter for detached runners and the `wait` CLI (the venv python when launched by uv).
@@ -945,10 +956,12 @@ class WorkfusionConfig:
             clean_agy_models = list(ALLOWED_MODELS)
         object.__setattr__(self, "allowed_models", tuple(clean_agy_models))
 
-        # Normalize allowed_engines and enforce hard anti-recursion on Codex hosts.
-        norm_engines = parse_allowed_engines(",".join(self.allowed_engines), default=ENGINES)
+        # Normalize allowed_engines and enforce hard anti-recursion per host.
+        norm_engines = parse_allowed_engines(",".join(self.allowed_engines), default=DEFAULT_ENGINES)
         if host == "codex":
             norm_engines = tuple(e for e in norm_engines if e != ENGINE_CODEX) or (ENGINE_AGY,)
+        elif host == "agy":
+            norm_engines = tuple(e for e in norm_engines if e != ENGINE_AGY) or (ENGINE_GEMINI_WEB,)
         object.__setattr__(self, "allowed_engines", norm_engines)
 
         sk = str(self.shell_kind or "auto").strip().lower()
@@ -983,8 +996,26 @@ class WorkfusionConfig:
                 m for m in parse_codex_models(",".join(self.codex_models), default=()) if m not in self.allowed_models
             )
             object.__setattr__(self, "codex_models", cdx)
+        object.__setattr__(
+            self, "gemini_web_max_concurrent",
+            max(1, min(int(self.gemini_web_max_concurrent), MAX_GEMINI_WEB_CONCURRENT_CAP)),
+        )
+        if ENGINE_GEMINI_WEB not in norm_engines:
+            object.__setattr__(self, "gemini_web_models", ())
+            object.__setattr__(self, "gemini_web_node", None)
+            object.__setattr__(self, "gemini_web_bridge_dir", None)
+            object.__setattr__(self, "gemini_web_codex_bin", None)
+        else:
+            gwb_m = tuple(
+                m for m in parse_gemini_web_models(",".join(self.gemini_web_models), default=())
+                if m not in self.allowed_models
+            )
+            object.__setattr__(self, "gemini_web_models", gwb_m)
         if self.default_model not in self.all_models:
-            object.__setattr__(self, "default_model", self.allowed_models[0])
+            if ENGINE_AGY in norm_engines:
+                object.__setattr__(self, "default_model", self.allowed_models[0])
+            elif self.all_models:
+                object.__setattr__(self, "default_model", self.all_models[0])
         if isinstance(self.reserved_slots, bool):
             raise ValueError(f"reserved_slots must be a non-negative integer, got {self.reserved_slots!r}.")
         try:
@@ -1257,14 +1288,23 @@ class WorkfusionConfig:
 
     @property
     def all_models(self) -> tuple[str, ...]:
-        """Every accepted model id: Gemini (agy) whitelist first, then the codex whitelist (if codex allowed)."""
-        if ENGINE_CODEX not in self.allowed_engines:
-            return tuple(self.allowed_models)
-        return tuple(self.allowed_models) + tuple(m for m in self.codex_models if m not in self.allowed_models)
+        """Every accepted model id across currently allowed engines."""
+        out: list[str] = []
+        if ENGINE_AGY in self.allowed_engines:
+            out.extend(self.allowed_models)
+        if ENGINE_CODEX in self.allowed_engines:
+            out.extend(m for m in self.codex_models if m not in out)
+        if ENGINE_GEMINI_WEB in self.allowed_engines:
+            out.extend(m for m in self.gemini_web_models if m not in out)
+        return tuple(out)
 
     def engine_for(self, model: Optional[str]) -> str:
-        return engine_for_model(model or self.default_model, agy_models=self.allowed_models,
-                                codex_models=self.codex_models)
+        return engine_for_model(
+            model or self.default_model,
+            agy_models=self.allowed_models,
+            codex_models=self.codex_models,
+            gemini_web_models=self.gemini_web_models,
+        )
 
     def engine_allowed(self, engine: str) -> bool:
         return str(engine or "").strip().lower() in self.allowed_engines
@@ -1286,6 +1326,11 @@ class WorkfusionConfig:
                 raise ValueError(
                     f"Engine 'codex' is disabled for host_client='codex' (anti-recursion: delegate "
                     f"engineering work to Gemini models: {', '.join(self.all_models)})."
+                )
+            if self.host_client == "agy" and eng == ENGINE_AGY:
+                raise ValueError(
+                    f"Engine 'agy' is disabled for host_client='agy' (anti-recursion: delegate "
+                    f"work to allowed models: {', '.join(self.all_models)})."
                 )
             raise ValueError(
                 f"Engine '{eng}' is disabled by ZTC_WF_ALLOWED_ENGINES ({', '.join(self.allowed_engines)}). "
@@ -1324,10 +1369,16 @@ class WorkfusionConfig:
     def from_env(cls) -> "WorkfusionConfig":
         load_local_env()
         host_client = detect_host_client(os.environ.get("ZTC_WF_HOST_CLIENT"))
-        default_engines = (ENGINE_AGY,) if host_client == "codex" else ENGINES
+        default_engines = (
+            (ENGINE_AGY,) if host_client == "codex"
+            else (ENGINE_GEMINI_WEB,) if host_client == "agy"
+            else DEFAULT_ENGINES
+        )
         allowed_engines = parse_allowed_engines(os.environ.get("ZTC_WF_ALLOWED_ENGINES"), default=default_engines)
         if host_client == "codex":
-            allowed_engines = (ENGINE_AGY,)
+            allowed_engines = tuple(e for e in allowed_engines if e != ENGINE_CODEX) or (ENGINE_AGY,)
+        elif host_client == "agy":
+            allowed_engines = tuple(e for e in allowed_engines if e != ENGINE_AGY) or (ENGINE_GEMINI_WEB,)
         extra_agy = parse_agy_extra_models(os.environ.get("ZTC_WF_AGY_EXTRA_MODELS"))
         allowed_models = ALLOWED_MODELS + tuple(m for m in extra_agy if m not in ALLOWED_MODELS)
 
@@ -1343,11 +1394,36 @@ class WorkfusionConfig:
             else:
                 codex_models = parse_codex_models(raw_codex_models)
 
-        fallback_default_model = DEFAULT_CODEX_HOST_MODEL if host_client == "codex" else DEFAULT_MODEL
+        if ENGINE_GEMINI_WEB in allowed_engines:
+            from .gemini_web_runner import (
+                DEFAULT_GWB_BASE_URL, normalize_gwb_base_url, resolve_default_gwb_bridge_dir,
+                resolve_default_gwb_node,
+            )
+            gemini_web_node = resolve_default_gwb_node()
+            gemini_web_bridge_dir = resolve_default_gwb_bridge_dir()
+            raw_gwb_url = os.environ.get("ZTC_WF_GWB_BASE_URL", DEFAULT_GWB_BASE_URL).strip()
+            gemini_web_base_url = normalize_gwb_base_url(raw_gwb_url)
+            gemini_web_codex_bin = resolve_default_codex_bin()
+            gemini_web_models = parse_gemini_web_models(os.environ.get("ZTC_WF_GEMINI_WEB_MODELS"))
+        else:
+            gemini_web_node = None
+            gemini_web_bridge_dir = None
+            gemini_web_base_url = "http://127.0.0.1:8007/v1"
+            gemini_web_codex_bin = None
+            gemini_web_models = ()
+
+        fallback_default_model = (
+            DEFAULT_CODEX_HOST_MODEL if host_client == "codex"
+            else (gemini_web_models[0] if host_client == "agy" and gemini_web_models else DEFAULT_MODEL)
+        )
         default_model = _env_str("ZTC_WF_DEFAULT_MODEL", fallback_default_model)
-        valid_defaults = allowed_models + (codex_models if ENGINE_CODEX in allowed_engines else ())
-        if default_model not in valid_defaults:
-            default_model = fallback_default_model
+        valid_defaults = (
+            (allowed_models if ENGINE_AGY in allowed_engines else ())
+            + (codex_models if ENGINE_CODEX in allowed_engines else ())
+            + (gemini_web_models if ENGINE_GEMINI_WEB in allowed_engines else ())
+        )
+        if valid_defaults and default_model not in valid_defaults:
+            default_model = fallback_default_model if fallback_default_model in valid_defaults else valid_defaults[0]
 
         allowed_hosts = _env_tuple("ZTC_WF_ALLOWED_SSH_HOSTS", ALLOWED_SSH_HOSTS)
         default_hosts = tuple(
@@ -1377,6 +1453,13 @@ class WorkfusionConfig:
             codex_models=codex_models,
             codex_max_concurrent=_env_int("ZTC_WF_CODEX_MAX_CONCURRENT", DEFAULT_CODEX_MAX_CONCURRENT, 1,
                                           MAX_CODEX_CONCURRENT_CAP),
+            gemini_web_node=gemini_web_node,
+            gemini_web_bridge_dir=gemini_web_bridge_dir,
+            gemini_web_base_url=gemini_web_base_url,
+            gemini_web_codex_bin=gemini_web_codex_bin,
+            gemini_web_models=gemini_web_models,
+            gemini_web_max_concurrent=_env_int("ZTC_WF_GWB_MAX_CONCURRENT", DEFAULT_GEMINI_WEB_MAX_CONCURRENT, 1,
+                                               MAX_GEMINI_WEB_CONCURRENT_CAP),
             allowed_models=allowed_models,
             default_model=default_model,
             allowed_ssh_hosts=allowed_hosts,
