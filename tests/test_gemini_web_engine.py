@@ -133,3 +133,35 @@ def test_extract_data_uris_and_generate_validation(tmp_path: Path, monkeypatch: 
     monkeypatch.setenv("ZTC_WF_LOCAL_ENV", "off")
     srv = create_server(WorkfusionConfig.from_env())
     assert srv is not None
+
+
+def test_ensure_gemini_web_backend_autostart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import ztc_workfusion.gemini_web_runner as gwr
+
+    fake_exe = tmp_path / "backend" / "gemini-web2api-v0.2.4" / "gemini-web2api.exe"
+    fake_exe.parent.mkdir(parents=True, exist_ok=True)
+    fake_exe.write_bytes(b"fake")
+    monkeypatch.setenv("ZTC_WF_GWB_BACKEND_BIN", str(fake_exe))
+    monkeypatch.setenv("ZTC_WF_GWB_AUTOSTART", "1")
+
+    calls = {"probe": 0, "spawn": 0}
+
+    def fake_fetch(url: str, timeout: float = 2.0) -> list[str]:
+        calls["probe"] += 1
+        if calls["spawn"] == 0:
+            raise OSError("connection refused")
+        return ["gemini-neon-task", "gemini-3.5-flash-lite"]
+
+    def fake_spawn(exe: Path, host: str, port: int) -> None:
+        calls["spawn"] += 1
+        assert exe == fake_exe
+        assert host == "127.0.0.1"
+        assert port == 8007
+
+    monkeypatch.setattr(gwr, "_fetch_backend_models", fake_fetch)
+    monkeypatch.setattr(gwr, "_spawn_detached_backend", fake_spawn)
+    res = gwr.ensure_gemini_web_backend(base_url="http://127.0.0.1:8007/v1", state_dir=tmp_path / "state")
+    assert res["reachable"] is True
+    assert res["auto_started"] is True
+    assert calls["spawn"] == 1
+    assert "gemini-neon-task" in res["models"]

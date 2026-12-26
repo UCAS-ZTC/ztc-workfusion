@@ -78,7 +78,7 @@ def build_instructions(cfg: WorkfusionConfig) -> str:
         f"Gemini Web engine (via local gemini-web-bridge): models {', '.join(repr(m) for m in cfg.gemini_web_models)} "
         "(default & recommended: 'gemini-web-neon-task-high' with high thinking; also 'gemini-web-carbon-task-high' / "
         "'gemini-web-helium-task-high') run on the user's Gemini Web Ultra quota through "
-        f"{cfg.gemini_web_base_url} (must be running). Full local access is enabled by default (read_only=false; "
+        f"{cfg.gemini_web_base_url} (auto-started automatically if stopped). Full local access is enabled by default (read_only=false; "
         "do NOT pass read_only=true on Windows because Codex's read-only sandbox blocks pwsh/cmd). Uses an isolated "
         f"concurrency pool (max {cfg.gemini_web_max_concurrent}) and does not consume Antigravity or ChatGPT quotas. "
         "Specialty generation models (image/deep-research/video/music/gif) are exposed via `wf_gemini_web_generate`. "
@@ -468,6 +468,7 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
                     prompt=prompt,
                     model=model,
                     base_url=cfg.gemini_web_base_url,
+                    bridge_dir=cfg.gemini_web_bridge_dir,
                     output_dir=out_path,
                     state_dir=cfg.state_dir,
                     thinking=thinking,

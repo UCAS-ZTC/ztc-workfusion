@@ -27,7 +27,7 @@ from .agy_runner import build_clean_worker_env, build_prompt_document, normalize
 from .codex_runner import codex_version_tuple, probe_codex_login, probe_codex_version
 from .engines import (ENGINE_AGY, ENGINE_CODEX, ENGINE_GEMINI_WEB, MIN_CODEX_VERSION, RECOMMENDED_CODEX_MODEL,
                       normalize_attempts, status_models)
-from .gemini_web_runner import probe_gemini_web_health
+from .gemini_web_runner import ensure_gemini_web_backend, probe_gemini_web_health
 from .brief_templates import expand_brief_template
 from .colab import (
     _GOOGLE_TOKEN_RE,
@@ -1075,7 +1075,14 @@ class JobManager:
         if not h.get("available"):
             return str(h.get("error") or "gemini_web prerequisites missing")
         if not h.get("backend_reachable"):
-            return str(h.get("error") or "Gemini-Web2API backend unreachable")
+            ensured = await asyncio.to_thread(
+                ensure_gemini_web_backend,
+                base_url=self.config.gemini_web_base_url,
+                bridge_dir=self.config.gemini_web_bridge_dir,
+                state_dir=self.config.state_dir,
+            )
+            if not ensured.get("reachable"):
+                return str(ensured.get("error") or h.get("error") or "Gemini-Web2API backend unreachable")
         return None
 
     async def _gemini_web_health(self) -> dict[str, Any]:

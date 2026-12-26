@@ -12,6 +12,7 @@ import base64
 import json
 import os
 import re
+import subprocess
 import time
 import urllib.error
 import urllib.parse
@@ -26,6 +27,7 @@ from .engines import (
     GEMINI_WEB_SPECIALTY_MODELS,
     split_gemini_web_model,
 )
+from .fsutil import FileLock
 from .models import JobStatus
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[2]
@@ -121,6 +123,184 @@ def gemini_web_env(
     return env
 
 
+def resolve_default_gwb_backend_exe(bridge_dir: Optional[str] = None) -> Optional[Path]:
+    """Locate the local `gemini-web2api` binary (env override, sibling of `bridge_dir`, or default root)."""
+    env_val = os.environ.get("ZTC_WF_GWB_BACKEND_BIN", "").strip()
+    if env_val.lower() in {"off", "none", "-"}:
+        return None
+    if env_val:
+        p = Path(env_val).expanduser()
+        return p if p.is_file() else None
+    roots: list[Path] = []
+    if bridge_dir:
+        roots.append(Path(bridge_dir).expanduser().parent)
+    if DEFAULT_GWB_ROOT not in roots:
+        roots.append(DEFAULT_GWB_ROOT)
+    exe_name = "gemini-web2api.exe" if os.name == "nt" else "gemini-web2api"
+    for root in roots:
+        be_dir = root / "backend"
+        if not be_dir.is_dir():
+            continue
+        direct = be_dir / exe_name
+        if direct.is_file():
+            return direct
+        matches = sorted(be_dir.glob(f"*/{exe_name}"), reverse=True)
+        if matches:
+            return matches[0]
+    return None
+
+
+def _autostart_enabled() -> bool:
+    raw = os.environ.get("ZTC_WF_GWB_AUTOSTART", "1").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def _fetch_backend_models(norm_url: str, timeout: float = 2.0) -> list[str]:
+    req = urllib.request.Request(f"{norm_url}/models", method="GET")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+    data = json.loads(raw)
+    items = data.get("data") if isinstance(data, dict) else None
+    return [
+        str(it["id"]) for it in (items or [])
+        if isinstance(it, dict) and isinstance(it.get("id"), str) and it["id"].strip()
+    ]
+
+
+def _spawn_detached_backend(exe: Path, host: str, port: int) -> None:
+    env = os.environ.copy()
+    env.setdefault("GEMINI_CONTINUE_SESSION", "true")
+    cmd = [str(exe), "--listen", f"{host}:{port}", "--task-thinking"]
+    kwargs: dict[str, Any] = {
+        "cwd": str(exe.parent),
+        "env": env,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        detached = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+        new_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        kwargs["creationflags"] = detached | new_group | no_window
+    else:
+        kwargs["start_new_session"] = True
+    subprocess.Popen(cmd, **kwargs)
+
+
+def ensure_gemini_web_backend(
+    *,
+    base_url: str = DEFAULT_GWB_BASE_URL,
+    bridge_dir: Optional[str] = None,
+    state_dir: Optional[Path] = None,
+    startup_timeout: float = 20.0,
+) -> dict[str, Any]:
+    """Ensure the loopback `Gemini-Web2API` backend is listening; auto-start it once if stopped."""
+    norm_url = normalize_gwb_base_url(base_url)
+    try:
+        models = _fetch_backend_models(norm_url, timeout=1.5)
+        return {"reachable": True, "auto_started": False, "base_url": norm_url, "models": models}
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        pass
+
+    if not _autostart_enabled():
+        return {
+            "reachable": False,
+            "auto_started": False,
+            "base_url": norm_url,
+            "error": f"Gemini-Web2API backend unreachable at {norm_url} (auto-start disabled).",
+        }
+
+    exe = resolve_default_gwb_backend_exe(bridge_dir)
+    if exe is None:
+        return {
+            "reachable": False,
+            "auto_started": False,
+            "base_url": norm_url,
+            "error": (
+                f"Gemini-Web2API backend unreachable at {norm_url} and no local binary found under "
+                f"{DEFAULT_GWB_ROOT / 'backend'} (set ZTC_WF_GWB_BACKEND_BIN or start it manually)."
+            ),
+        }
+
+    parsed = urllib.parse.urlparse(norm_url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    if ":" in host:
+        host = f"[{host}]"
+
+    lock_root = (Path(state_dir) if state_dir else (PACKAGE_ROOT / "state")) / "locks"
+    lock_root.mkdir(parents=True, exist_ok=True)
+    lock = FileLock(lock_root / f"gwb_autostart_{port}.lock")
+    acquired = False
+    for _ in range(40):
+        if lock.try_acquire():
+            acquired = True
+            break
+        try:
+            models = _fetch_backend_models(norm_url, timeout=1.0)
+            return {"reachable": True, "auto_started": False, "base_url": norm_url, "models": models}
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+            time.sleep(0.5)
+
+    try:
+        try:
+            models = _fetch_backend_models(norm_url, timeout=1.5)
+            return {"reachable": True, "auto_started": False, "base_url": norm_url, "models": models}
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+            pass
+
+        try:
+            _spawn_detached_backend(exe, host, port)
+        except OSError as exc:
+            return {
+                "reachable": False,
+                "auto_started": False,
+                "base_url": norm_url,
+                "error": f"Failed to auto-start {exe}: {exc}",
+            }
+
+        deadline = time.monotonic() + max(3.0, float(startup_timeout))
+        last_models: list[str] = []
+        reached_at: Optional[float] = None
+        while time.monotonic() < deadline:
+            time.sleep(0.5)
+            try:
+                last_models = _fetch_backend_models(norm_url, timeout=1.5)
+            except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+                continue
+            if reached_at is None:
+                reached_at = time.monotonic()
+            # Give account initialization a short grace window so `*-task` models finish loading.
+            if any(m.endswith("-task") for m in last_models) or (time.monotonic() - reached_at) >= 4.0:
+                return {
+                    "reachable": True,
+                    "auto_started": True,
+                    "base_url": norm_url,
+                    "models": last_models,
+                    "executable": str(exe),
+                }
+        if reached_at is not None:
+            return {
+                "reachable": True,
+                "auto_started": True,
+                "base_url": norm_url,
+                "models": last_models,
+                "executable": str(exe),
+            }
+        return {
+            "reachable": False,
+            "auto_started": False,
+            "base_url": norm_url,
+            "error": f"Auto-started {exe} for {norm_url}, but backend did not become ready within {startup_timeout:.0f}s.",
+        }
+    finally:
+        if acquired:
+            lock.release()
+
+
 def probe_gemini_web_health(
     *,
     node_exe: Optional[str],
@@ -152,18 +332,10 @@ def probe_gemini_web_health(
         return out
     out["base_url"] = norm_url
     out["available"] = True
+    out["autostart_available"] = bool(_autostart_enabled() and resolve_default_gwb_backend_exe(bridge_dir) is not None)
 
-    req = urllib.request.Request(f"{norm_url}/models", method="GET")
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with opener.open(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-        data = json.loads(raw)
-        items = data.get("data") if isinstance(data, dict) else None
-        model_ids = [
-            str(it["id"]) for it in (items or [])
-            if isinstance(it, dict) and isinstance(it.get("id"), str) and it["id"].strip()
-        ]
+        model_ids = _fetch_backend_models(norm_url, timeout=timeout)
         out["backend_reachable"] = True
         out["backend_models"] = model_ids
         out["ready"] = any(m.endswith("-task") for m in model_ids) or bool(model_ids)
@@ -176,7 +348,11 @@ def probe_gemini_web_health(
         starter = DEFAULT_GWB_ROOT / "start-backend.cmd"
         out["error"] = (
             f"Gemini-Web2API backend unreachable at {norm_url} ({exc}). "
-            f"Start {starter} (or your local Gemini-Web2API backend) first."
+            + (
+                "Auto-start is available and will launch it automatically on the next job/generation call."
+                if out["autostart_available"]
+                else f"Start {starter} (or your local Gemini-Web2API backend) first."
+            )
         )
     return out
 
@@ -236,6 +412,7 @@ def run_gemini_web_generate(
     prompt: str,
     model: str = "gemini-3.1-flash-image",
     base_url: str = DEFAULT_GWB_BASE_URL,
+    bridge_dir: Optional[str] = None,
     output_dir: Optional[Path] = None,
     state_dir: Optional[Path] = None,
     thinking: Optional[str] = None,
@@ -256,6 +433,9 @@ def run_gemini_web_generate(
             f"Allowed: {', '.join(GEMINI_WEB_SPECIALTY_MODELS)}."
         )
     norm_url = normalize_gwb_base_url(base_url)
+    ensured = ensure_gemini_web_backend(base_url=norm_url, bridge_dir=bridge_dir, state_dir=state_dir)
+    if not ensured.get("reachable"):
+        raise RuntimeError(str(ensured.get("error") or f"Gemini-Web2API backend unreachable at {norm_url}."))
 
     eff: Optional[str] = None
     if thinking is not None and str(thinking).strip():
