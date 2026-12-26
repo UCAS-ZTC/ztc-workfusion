@@ -809,6 +809,9 @@ CODEX_ENGINE_NOTES = (
     "engine. If `GEMINI.md` was not loaded into your context automatically, read it now.\n"
     "- Where the brief names the independent reviewer, it is the MCP server `ztc-fuse`, tool `delegate` "
     "(available only when the brief says the reviewer is not OFF).\n"
+    "- User MCP servers (such as Keenable) are disabled in this isolated session; read shared skills directly from "
+    "`~/.agents/skills/<name>/SKILL.md` (or `~/.gemini/config/skills/<name>/SKILL.md`) and use the `keenable` CLI "
+    "from PowerShell for live web search / page fetch / X (`x.com`) scouting when on PATH.\n"
 )
 
 
