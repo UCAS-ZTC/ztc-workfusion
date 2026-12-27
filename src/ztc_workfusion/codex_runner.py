@@ -812,6 +812,9 @@ CODEX_ENGINE_NOTES = (
     "- User MCP servers (such as Keenable) are disabled in this isolated session; read shared skills directly from "
     "`~/.agents/skills/<name>/SKILL.md` (or `~/.gemini/config/skills/<name>/SKILL.md`) and use the `keenable` CLI "
     "from PowerShell for live web search / page fetch / X (`x.com`) scouting when on PATH.\n"
+    "- If the brief enables GPU remote build offload (`gpu_build`), follow its `## GPU remote build backend` "
+    "section (and read `~/.gemini/config/skills/gpu-remote-build/SKILL.md` when needed); always call the full "
+    "`ztc-build` path on non-interactive SSH.\n"
 )
 
 

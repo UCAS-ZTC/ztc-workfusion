@@ -6847,6 +6847,12 @@ def write_full_result(files: JobFiles, spec: dict[str, Any], status: dict[str, A
                 payload["colab_runtimes"] = rts
     if status.get("colab_cu_spent") is not None:
         payload["colab_cu_spent"] = status["colab_cu_spent"]
+    if spec.get("gpu_build") is True:
+        payload["gpu_build"] = True
+        if spec.get("gpu_build_host"):
+            payload["gpu_build_host"] = spec["gpu_build_host"]
+        if spec.get("gpu_build_root"):
+            payload["gpu_build_root"] = spec["gpu_build_root"]
     sv = spec.get("server_version") or status.get("server_version")
     if isinstance(sv, str) and sv.strip():
         payload["server_version"] = sv.strip()

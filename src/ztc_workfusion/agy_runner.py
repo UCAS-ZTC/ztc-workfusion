@@ -223,6 +223,11 @@ def build_prompt_document(
     drive_worker_write: str = "results",
     state_dir: Optional[Path] = None,
     host_client: str = "claude",
+    gpu_build: bool = False,
+    gpu_build_host: Optional[str] = None,
+    gpu_build_root: Optional[str] = None,
+    gpu_build_script: Optional[str] = None,
+    gpu_build_jump_fallback: bool = True,
 ) -> str:
     """UTF-8 task brief written to <job_dir>/prompt.md (avoids the Windows command-line limit).
 
@@ -555,6 +560,75 @@ def build_prompt_document(
     else:
         colab_header = ""
         colab_section = ""
+    if gpu_build:
+        gb_host = (gpu_build_host or (ssh_hosts[0] if ssh_hosts else "GPU-CRSC")).strip()
+        gb_root = (gpu_build_root or "/mnt/data2/zhangtiancong/engine/build").strip().rstrip("/")
+        gb_script = gpu_build_script.strip() if isinstance(gpu_build_script, str) and gpu_build_script.strip() else None
+        gb_jump = bool(gpu_build_jump_fallback)
+        jump_flag = " [-JumpFallback]" if gb_jump else ""
+        jump_note = (
+            f" Pass `-JumpFallback` (`-o ProxyJump=ztc-taiwan,US-ZTC`) if direct SSH to `{gb_host}` fails."
+            if gb_jump else ""
+        )
+        gpu_build_header = (
+            f"- GPU remote build backend: ENABLED (host `{gb_host}` | root `{gb_root}` | "
+            f"helper: `{gb_script or 'direct ztc-build over SSH'}` | "
+            f"jump fallback: `{'on' if gb_jump else 'off'}`)\n"
+        )
+        if gb_script:
+            sync_flow = (
+                f"- **One-click local Windows -> GPU -> pull (`remote-build.ps1`)**:\n"
+                f'  `& "{gb_script}" -ProjectPath "<local-dir>" [-NodeMajor 22|24] [-SshHost {gb_host}]'
+                f'{jump_flag} -Command "<cmd>" [-PullPaths "<rel1>","<rel2>"]`\n'
+                "  Supports `-Doctor`, `-SyncOnly`, `-CleanRemote`, `-UseGpu`, `-NoProxy`, `-ExcludeExtra`, and "
+                "default-excludes `.git`, `node_modules`, `.next`, `target`, `.gradle`, `build`, `out`, `dist`, "
+                "`__pycache__`, `.venv`, `venv`, `.env`, `.env.*`, `*.jks`, `*.keystore`, `*.pem`, `*.key`."
+                f"{jump_note}\n"
+            )
+        else:
+            sync_flow = (
+                f"- **Local Windows -> GPU workflow**: no local helper script is configured; pack source with "
+                f"`tar.exe` (excluding `.git`, `node_modules`, `.next`, `target`, `.gradle`, `build`, `out`, `dist`, "
+                f"`.env*`, keys), `scp` to `{gb_root}/workspaces/<project>` on `{gb_host}` with `-o BatchMode=yes`, "
+                f"run `{gb_root}/bin/ztc-build`, and pull built artifacts from `{gb_root}/artifacts/`.\n"
+            )
+        gpu_build_section = (
+            "\n## GPU remote build backend (optional offload)\n\n"
+            f"Offload heavy compilation, builds, bundling, typechecking, linting, packaging, and full test suites "
+            f"to `{gb_host}` (`{gb_root}`) instead of running them heavily on the local Windows PC. "
+            "Read `~/.gemini/config/skills/gpu-remote-build/SKILL.md` for full details when needed.\n\n"
+            "- **Non-interactive SSH (always call full path)**: `~/.bashrc` returns early in non-interactive shells, "
+            f"so always invoke `{gb_root}/bin/ztc-build` directly:\n"
+            f"  `ssh -o BatchMode=yes {gb_host} '{gb_root}/bin/ztc-build [--node 22|24] [--gpu] [--no-proxy] "
+            f"[--cwd {gb_root}/workspaces/<project>] -- <command>'`\n"
+            f"  Before the first heavy run (or after network recovery), verify `{gb_root}/bin/ztc-build doctor`; "
+            f"prune old artifacts/tmp with `{gb_root}/bin/ztc-build gc --days 14`. When piping a bash script from "
+            "PowerShell to `ssh ... bash -s`, strip CRLF (`tr -d '\\r'`).\n"
+            f"{sync_flow}"
+            "- **Large monorepos**: if the target repository defines a specialized incremental git-delta remote "
+            "build script (documented in its repo/skill), prefer that over full-tree tar uploads.\n"
+            "- **Preinstalled toolchains & defaults**: Node `v24.24.0` (default) / `v22.24.0` (`--node 22`), "
+            "`pnpm 12.18.0`, `bun 1.4.2`, `go1.26.12` (incl. `GOOS=windows GOARCH=amd64`), `rustc 1.101.0` + "
+            "`clippy` + `rustfmt` + `sccache 0.23.0` + `mold 3.1.0`, Android SDK 36 + OpenJDK 21, `gcc 12.4`, "
+            "`cmake 3.28`, `ninja 1.11`, `uv 0.8.17`, `python3 -> /usr/local/bin/python3.13`; "
+            "`ulimit -Sn 65536` (hard `1048576`), `CUDA_VISIBLE_DEVICES=\"\"` unless `--gpu`, "
+            "`NODE_OPTIONS=--max-old-space-size=16384`, dual-track proxy (domestic mirrors direct; overseas via "
+            "`127.0.0.1:10809` or auto-started `127.0.0.1:10819`).\n"
+            f"- **Workspace layout**: keep project build trees under `{gb_root}/workspaces/<project>` and outputs "
+            f"under `{gb_root}/artifacts/` (never mix with CI runner dirs).\n"
+            "- **Cross-OS honesty & guardrails**: run cross-platform builds, bundling, `tsc`, lint, unit/integration "
+            f"tests, Go `GOOS=windows` `.exe` cross-compile, Rust checks/tests, and Android APKs on `{gb_host}`. "
+            "Keep Windows-native MSVC/Win32/WinUI/.NET builds, native Windows addons, real GUI testing, and final "
+            "code signing on Windows; report truthfully what ran on Linux vs what still requires native Windows "
+            "verification. Never modify `/etc`, `/usr/local`, `~/.bashrc`, "
+            "`/mnt/data/zhangtiancong/toolchains/node-current` (`v20.18.1`), `gpu-monitor`, or the self-hosted "
+            "GitHub Actions runners; never upload secrets, signing keys, keystores, release `.env`, or giant "
+            "`node_modules`/`target`/`.next`/`.gradle` trees. Verify exit code `0` and confirm pulled artifacts exist "
+            "before reporting success.\n"
+        )
+    else:
+        gpu_build_header = ""
+        gpu_build_section = ""
     tmpl_header = (
         f"- Brief template: `{brief_template}`{' (workspace override)' if brief_template_override else ''}\n"
         if brief_template else ""
@@ -577,16 +651,18 @@ def build_prompt_document(
         f"{tmpl_header}"
         f"{park_header}"
         f"{colab_header}"
+        f"{gpu_build_header}"
         f"{guard_line}\n"
         "## Hard rules (from the ztc-workfusion dispatcher; they override anything below)\n"
         f"{rules_md}\n"
         f"{park_section}"
-        f"{colab_section}\n"
+        f"{colab_section}"
+        f"{gpu_build_section}\n"
         "Project rules: follow the workspace GEMINI.md (and AGENTS.md if present; loaded automatically).\n"
         "Shared skills & web tools (use on demand when relevant): read `~/.agents/skills/<name>/SKILL.md` "
         "(e.g. `bestpaper-writing` for English ML/CV paper writing/figures — run its scripts with `python`, not `python3`; "
         "`impeccable`, `shadcn`, `web-design-guidelines` for React/UI engineering) or `~/.gemini/config/skills/<name>/SKILL.md` "
-        "(e.g. CV/ML/YOLO skills) before working in those domains. For live web search, docs, or X (`x.com`) project scouting, "
+        "(e.g. CV/ML/YOLO skills, or `gpu-remote-build` when offloading heavy builds/tests with `gpu_build=true`) before working in those domains. For live web search, docs, or X (`x.com`) project scouting, "
         "prefer the `keenable` CLI (`keenable search`, `keenable fetch`) when available on PATH; verify X leads directly on GitHub.\n\n"
         "## Task\n\n"
         f"{tmpl_override_note}"

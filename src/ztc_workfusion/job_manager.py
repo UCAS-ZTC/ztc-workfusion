@@ -15,6 +15,7 @@ import logging
 import math
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import time
@@ -1181,6 +1182,7 @@ class JobManager:
         park_resume_model: Optional[str] = None,
         colab: bool = False,
         colab_budget_cu: float = DEFAULT_COLAB_BUDGET_CU,
+        gpu_build: bool = False,
     ) -> dict[str, Any]:
         if os.environ.get("ZTC_WF_JOB_ID", "").strip():
             raise ValueError(
@@ -1221,9 +1223,32 @@ class JobManager:
             validate_colab_budget_cu(colab_budget_cu, default=DEFAULT_COLAB_BUDGET_CU)
             if colab_enabled else None
         )
+        if not isinstance(gpu_build, bool):
+            raise ValueError(f"gpu_build must be a boolean, got {gpu_build!r}.")
+        gpu_build_enabled = gpu_build
         fuse_mode = normalize_fuse_mode(fuse_review)
         policy = normalize_park_policy(park_policy, default="auto")
         hosts = self.config.validate_ssh_hosts(ssh_hosts)
+        gpu_build_host: Optional[str] = None
+        if gpu_build_enabled:
+            target_host = self.config.gpu_build_host
+            if target_host not in self.config.allowed_ssh_hosts:
+                allowed_txt = ", ".join(self.config.allowed_ssh_hosts) or "(none configured)"
+                raise ValueError(
+                    f"gpu_build=True requires SSH host '{target_host}' in ZTC_WF_ALLOWED_SSH_HOSTS "
+                    f"(allowed: {allowed_txt}). Add it or change ZTC_WF_GPU_BUILD_HOST."
+                )
+            if ssh_hosts is not None:
+                if target_host not in hosts:
+                    raise ValueError(
+                        f"gpu_build=True requires '{target_host}' in ssh_hosts "
+                        "(pass ssh_hosts=None to auto-include it, or omit gpu_build=True for local-only jobs)."
+                    )
+            elif target_host not in hosts:
+                hosts = hosts + (target_host,)
+            gpu_build_host = target_host
+        gpu_build_script_path = self.config.gpu_build_script
+        gpu_build_script_ok = bool(gpu_build_script_path and Path(gpu_build_script_path).is_file())
         ws = self._resolve_workspace(workspace_dir)
         resolved_tmpl = (
             expand_brief_template(
@@ -1363,6 +1388,14 @@ class JobManager:
                         drive_worker_write=eff_dww,
                         state_dir=self.config.state_dir,
                     )
+                if gpu_build_enabled:
+                    prompt_kwargs.update(
+                        gpu_build=True,
+                        gpu_build_host=gpu_build_host,
+                        gpu_build_root=self.config.gpu_build_root,
+                        gpu_build_script=gpu_build_script_path if gpu_build_script_ok else None,
+                        gpu_build_jump_fallback=self.config.gpu_build_jump_fallback,
+                    )
                 jfiles.prompt.write_text(
                     build_prompt_document(**prompt_kwargs),
                     encoding="utf-8", newline="\n",
@@ -1387,6 +1420,10 @@ class JobManager:
                 if colab_enabled:
                     jspec["colab"] = True
                     jspec["colab_budget_cu"] = chosen_colab_budget
+                if gpu_build_enabled:
+                    jspec["gpu_build"] = True
+                    jspec["gpu_build_host"] = gpu_build_host
+                    jspec["gpu_build_root"] = self.config.gpu_build_root
                 atomic_write_json(jfiles.spec, jspec)
                 st_init: dict[str, Any] = {
                     "job_id": jid, "status": JobStatus.QUEUED.value, "title": jspec["task_title"],
@@ -1407,6 +1444,9 @@ class JobManager:
                     st_init["colab"] = True
                     st_init["colab_budget_cu"] = chosen_colab_budget
                     st_init["colab_cu_spent"] = 0.0
+                if gpu_build_enabled:
+                    st_init["gpu_build"] = True
+                    st_init["gpu_build_host"] = gpu_build_host
                 if tmpl_name is not None:
                     st_init["brief_template"] = tmpl_name
                 if chosen_park_resume_model is not None:
@@ -1527,6 +1567,15 @@ class JobManager:
                 warnings.append(
                     "Colab CLI (`colab`) was not found on PATH (or is a disallowed shim). "
                     "Install `google-colab-cli` or set ZTC_WF_COLAB_CLI."
+                )
+        if gpu_build_enabled:
+            res["gpu_build"] = True
+            res["gpu_build_host"] = gpu_build_host
+            res["gpu_build_root"] = self.config.gpu_build_root
+            if gpu_build_script_path and not gpu_build_script_ok:
+                warnings.append(
+                    f"GPU build helper script not found ({gpu_build_script_path}); "
+                    "worker will use direct ztc-build over SSH."
                 )
         if warnings:
             res["warnings"] = warnings
@@ -1657,7 +1706,8 @@ class JobManager:
                     full["tool_version"] = tv
             for pk in ("park_count", "park_resumes", "parked_seconds_total", "park_rejection",
                        "park_resume_model", "park_resume_models", "quota_resumes", "quota_seconds_total",
-                       "auto_retries", "colab", "colab_budget_cu", "colab_cu_spent"):
+                       "auto_retries", "colab", "colab_budget_cu", "colab_cu_spent",
+                       "gpu_build", "gpu_build_host", "gpu_build_root"):
                 if pk not in full and st.get(pk) is not None:
                     full[pk] = st[pk]
             if st.get("colab") is True or full.get("colab") is True:
@@ -1750,6 +1800,10 @@ class JobManager:
             if st.get("colab_budget_cu") is not None:
                 compact["colab_budget_cu"] = st["colab_budget_cu"]
             compact["colab_cu_spent"] = job_cu_spent(self.config.state_dir, job_id)
+        if st.get("gpu_build") is True:
+            compact["gpu_build"] = True
+            if st.get("gpu_build_host"):
+                compact["gpu_build_host"] = st["gpu_build_host"]
         if eff_parked:
             parked_obj = self._parked_dict_for(files, st)
             if parked_obj is not None:
@@ -2958,7 +3012,8 @@ class JobManager:
                             "claude_session", "origin_session", "host_client",
                             "stall_minutes_changed_at", "park_resume_model",
                             "write_scope", "brief_template", "server_version", "colab",
-                            "colab_budget_cu", "colab_cu_spent", "supervisor_log", "last_stall",
+                            "colab_budget_cu", "colab_cu_spent", "gpu_build", "gpu_build_host",
+                            "supervisor_log", "last_stall",
                             "park_count", "park_resumes", "parked_seconds_total", "park_resume_models",
                             "quota_resumes", "quota_seconds_total", "auto_retries",
                             "engine", "conversations", "engine_switches", "handovers", "token_usage",
@@ -3291,6 +3346,10 @@ class JobManager:
                 row["colab_cu_spent"] = round(
                     max(float(st.get("colab_cu_spent") or 0.0), job_cu_spent(self.config.state_dir, jid)), 4
                 )
+            if st.get("gpu_build") is True:
+                row["gpu_build"] = True
+                if st.get("gpu_build_host"):
+                    row["gpu_build_host"] = st["gpu_build_host"]
             ws_scope = self._write_scope_for(jid, st)
             if ws_scope is not None:
                 row["write_scope"] = ws_scope
@@ -4662,6 +4721,17 @@ class JobManager:
         res["colab_poll_seconds"] = self.config.colab_poll_seconds
         c_sum = colab_status_summary(self.config.colab_status_file)
         res["colab_status"] = c_sum
+        gb_script = self.config.gpu_build_script
+        gb_allowed = self.config.gpu_build_host in self.config.allowed_ssh_hosts
+        gb_info: dict[str, Any] = {
+            "host": self.config.gpu_build_host,
+            "root": self.config.gpu_build_root,
+            "host_allowed": gb_allowed,
+            "script_path": gb_script,
+            "script_available": bool(gb_script and Path(gb_script).is_file()),
+            "jump_fallback": self.config.gpu_build_jump_fallback,
+        }
+        res["gpu_build"] = gb_info
         res["data_drive"] = drive_health
         res["claude_session"] = cs_health
         res["origin_session"] = orig_health
@@ -4682,6 +4752,19 @@ class JobManager:
                     ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, "hostname"], 40)
                 ssh[host] = out.strip() if rc == 0 else f"FAILED: {(err or out).strip()[-200:]}"
             res["ssh"] = ssh
+            if gb_allowed:
+                ztc_bin = shlex.quote(f"{self.config.gpu_build_root}/bin/ztc-build")
+                gb_rc, gb_out, gb_err = await self._run(
+                    [
+                        "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+                        self.config.gpu_build_host,
+                        f"test -x {ztc_bin} && echo READY || echo MISSING",
+                    ],
+                    25,
+                )
+                gb_text = (gb_out or gb_err).strip()
+                gb_info["ztc_build_ready"] = (gb_rc == 0 and gb_text.splitlines()[-1].strip() == "READY") if gb_text else False
+                gb_info["probe"] = gb_text[-200:] if gb_rc == 0 else f"FAILED: {gb_text[-200:]}"
         warnings: list[str] = []
         if client_mismatch_warning:
             warnings.append(client_mismatch_warning)

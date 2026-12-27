@@ -90,7 +90,8 @@ def build_instructions(cfg: WorkfusionConfig) -> str:
             f"({', '.join(repr(m) for m in cfg.gemini_web_models)}) via local gemini-web-bridge ({cfg.gemini_web_base_url}). "
             "`agy` self-delegation is disabled on agy hosts (anti-recursion). "
             f"Default model: '{cfg.default_model}'. {gwb_part}"
-            "Call `wf_submit_task`, wait with `wf_poll_task(job_id, wait_seconds=45)`, and inspect complete outputs "
+            "Call `wf_submit_task` (pass `gpu_build=true` to offload heavy builds/tests to "
+            f"{cfg.gpu_build_host}), wait with `wf_poll_task(job_id, wait_seconds=45)`, and inspect complete outputs "
             "via `wf_read_artifact` and `wf_audit_task`. For images, deep research, video, music, or GIFs, call "
             "`wf_gemini_web_generate` directly."
         )
@@ -106,7 +107,8 @@ def build_instructions(cfg: WorkfusionConfig) -> str:
             f"`stall_minutes` or live `set_stall`). Concurrency: {slot_part}. "
             "Protocol: (1) Call `wf_submit_task` with a self-contained brief (use `brief_template='engineering'` for "
             "thorough software tasks, `session_key` per workstream, `write_scope` for write jobs, `ssh_hosts=[]` for "
-            "local-only jobs; use `fuse_review='off'` when you review Gemini's diff yourself, or `'auto'`/`'required'` "
+            "local-only jobs; pass `gpu_build=true` to offload heavy builds/tests to "
+            f"{cfg.gpu_build_host}; use `fuse_review='off'` when you review Gemini's diff yourself, or `'auto'`/`'required'` "
             "for Opus 5.5 review). "
             "(2) Wait safely using `wf_poll_task(job_id, wait_seconds=45)` (repeat while QUEUED/RUNNING/PARKED; max "
             f"capped at {cfg.max_poll_wait_seconds}s for Codex client timeout safety) or run the PowerShell "
@@ -167,7 +169,8 @@ def build_instructions(cfg: WorkfusionConfig) -> str:
         "for an eligible slot. If you need more parallel work, use your own subagents instead of queueing more Gemini jobs. "
         f"{codex_part}"
         "Protocol: (1) wf_submit_task with a self-contained brief (goal, exact paths, acceptance checks, what not "
-        "to touch) and a session_key per workstream (pass ssh_hosts=[] for a local-only job with no SSH); "
+        "to touch) and a session_key per workstream (pass ssh_hosts=[] for a local-only job with no SSH; "
+        f"pass gpu_build=true to offload heavy builds/tests to {cfg.gpu_build_host}); "
         "(2) run the returned wait_command with Bash "
         "run_in_background=true and continue or end the turn: you are notified with the compact result when the "
         "job ends (exit 0) or when a stall alert opens (exit 4); never poll in a loop. "
@@ -424,6 +427,7 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
         park_resume_model: Annotated[Optional[ModelId], Field(description="Optional same-engine model ID to use on turns resumed after PARKED waits.")] = None,
         colab: Annotated[bool, Field(description="Enable Google Colab supplementary GPU backend via ztc-wf colab (default: false).")] = False,
         colab_budget_cu: Annotated[float, Field(description="Per-job Colab compute-unit cap when colab=true (default: 20).")] = DEFAULT_COLAB_BUDGET_CU,
+        gpu_build: Annotated[bool, Field(description="Enable optional GPU-CRSC remote build offload (default: false).")] = False,
     ) -> dict[str, Any]:
         try:
             return await manager.submit_task(
@@ -433,7 +437,7 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
                 write_scope=write_scope, allow_scope_overlap=allow_scope_overlap,
                 stall_minutes=stall_minutes, park_policy=park_policy, replace_parked=replace_parked,
                 brief_template=brief_template, priority=priority, park_resume_model=park_resume_model,
-                colab=colab, colab_budget_cu=colab_budget_cu)
+                colab=colab, colab_budget_cu=colab_budget_cu, gpu_build=gpu_build)
         except (ValueError, OSError) as exc:
             return _error_result({"error": str(exc)})  # type: ignore[return-value]
 
@@ -649,7 +653,7 @@ def create_server(config: Optional[WorkfusionConfig] = None) -> tuple[MCPServer,
         deep: Annotated[bool, Field(description="Also probe `agy models` and SSH hostname on default hosts (default: false).")] = False,
         ctx: Optional[Context] = None,
     ) -> dict[str, Any]:
-        """Fast parallel self-check (no Gemini tokens): server version, host_client, allowed_engines, agy/fuse/codex/Colab health, slots, and active jobs."""
+        """Fast parallel self-check (no Gemini tokens): server version, host_client, allowed_engines, agy/fuse/codex/Colab/gpu_build health, slots, and active jobs."""
         mismatch = _detect_client_mismatch(ctx, cfg)
         return await manager.health_check(deep=deep, client_mismatch_warning=mismatch)
 

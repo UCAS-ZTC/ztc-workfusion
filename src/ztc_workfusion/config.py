@@ -150,6 +150,12 @@ DEFAULT_PUSH_MAX_GB: float = 0.0  # 0 = unlimited
 MAX_PUSH_MAX_GB: float = 100000.0
 DEFAULT_PUSH_STALL_SECONDS: float = 600.0
 MAX_PUSH_STALL_SECONDS: float = 86400.0
+# Optional GPU-CRSC remote build offload backend (opt-in via wf_submit_task(gpu_build=True)).
+DEFAULT_GPU_BUILD_HOST: str = "GPU-CRSC"
+DEFAULT_GPU_BUILD_ROOT: str = "/mnt/data2/zhangtiancong/engine/build"
+DEFAULT_GPU_BUILD_SCRIPT: Path = Path(r"D:\Desktop\ztc-服务器管理\project\tools\remote-build.ps1")
+GPU_BUILD_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+GPU_BUILD_ROOT_RE = re.compile(r"^/[A-Za-z0-9._/-]+$")
 COLAB_WORKER_STRIP_PREFIXES: tuple[str, ...] = (
     "ZTC_WF_COLAB_",
     "ZTC_WF_DRIVE_",
@@ -543,6 +549,38 @@ def _data_drive_remote_from_env() -> Optional[str]:
     return s if DATA_DRIVE_REMOTE_RE.match(s) else None
 
 
+def normalize_gpu_build_host(raw: str) -> str:
+    """Validate an SSH host alias used for optional GPU remote build offload."""
+    s = str(raw or "").strip()
+    if not s or not GPU_BUILD_HOST_RE.match(s):
+        raise ValueError(
+            f"Invalid gpu_build_host {raw!r}: must match {GPU_BUILD_HOST_RE.pattern}."
+        )
+    return s
+
+
+def normalize_gpu_build_root(raw: str) -> str:
+    """Validate an absolute POSIX path used as the remote GPU build root."""
+    s = str(raw or "").strip().rstrip("/")
+    if not s or ".." in s.split("/") or not GPU_BUILD_ROOT_RE.match(s):
+        raise ValueError(
+            f"Invalid gpu_build_root {raw!r}: must be an absolute POSIX path matching "
+            f"{GPU_BUILD_ROOT_RE.pattern} without '..'."
+        )
+    return s
+
+
+def resolve_default_gpu_build_script() -> Optional[str]:
+    """Resolve optional local helper script for GPU remote builds (ZTC_WF_GPU_BUILD_SCRIPT)."""
+    raw = os.environ.get("ZTC_WF_GPU_BUILD_SCRIPT")
+    if raw is not None:
+        s = raw.strip()
+        if not s or s.lower() in {"off", "none", "-"}:
+            return None
+        return s
+    return str(DEFAULT_GPU_BUILD_SCRIPT) if DEFAULT_GPU_BUILD_SCRIPT.is_file() else None
+
+
 def normalize_drive_worker_write(
     value: object, *, default: str = DEFAULT_DRIVE_WORKER_WRITE
 ) -> str:
@@ -934,6 +972,11 @@ class WorkfusionConfig:
     drive_deny_globs: tuple[str, ...] = ()
     push_max_gb: float = DEFAULT_PUSH_MAX_GB
     push_stall_seconds: float = DEFAULT_PUSH_STALL_SECONDS
+    # Optional GPU-CRSC remote build offload backend (ZTC_WF_GPU_BUILD_*).
+    gpu_build_host: str = DEFAULT_GPU_BUILD_HOST
+    gpu_build_root: str = DEFAULT_GPU_BUILD_ROOT
+    gpu_build_script: Optional[str] = field(default_factory=resolve_default_gpu_build_script)
+    gpu_build_jump_fallback: bool = True
     # Test-only Drive endpoint overrides (dataclass-only, never read from env).
     drive_api_base: Optional[str] = None
     drive_upload_base: Optional[str] = None
@@ -1058,6 +1101,15 @@ class WorkfusionConfig:
                 f"colab_resume_grace_min must be a finite number (negative = idle limit), got {self.colab_resume_grace_min!r}."
             )
         object.__setattr__(self, "colab_resume_grace_min", -1.0 if cg < 0.0 else min(cg, MAX_COLAB_IDLE_MIN))
+        object.__setattr__(self, "gpu_build_host", normalize_gpu_build_host(self.gpu_build_host))
+        object.__setattr__(self, "gpu_build_root", normalize_gpu_build_root(self.gpu_build_root))
+        if self.gpu_build_script is not None:
+            gbs = str(self.gpu_build_script).strip()
+            object.__setattr__(self, "gpu_build_script", gbs or None)
+        if not isinstance(self.gpu_build_jump_fallback, bool):
+            raise ValueError(
+                f"gpu_build_jump_fallback must be a boolean, got {self.gpu_build_jump_fallback!r}."
+            )
         cp = int(self.colab_poll_seconds)
         if isinstance(self.colab_poll_seconds, bool) or cp < 0:
             raise ValueError(
@@ -1533,4 +1585,8 @@ class WorkfusionConfig:
             push_stall_seconds=_env_float(
                 "ZTC_WF_PUSH_STALL_S", DEFAULT_PUSH_STALL_SECONDS, 0.0, MAX_PUSH_STALL_SECONDS
             ),
+            gpu_build_host=_env_str("ZTC_WF_GPU_BUILD_HOST", DEFAULT_GPU_BUILD_HOST),
+            gpu_build_root=_env_str("ZTC_WF_GPU_BUILD_ROOT", DEFAULT_GPU_BUILD_ROOT),
+            gpu_build_script=resolve_default_gpu_build_script(),
+            gpu_build_jump_fallback=_env_bool("ZTC_WF_GPU_BUILD_JUMP_FALLBACK", True),
         )

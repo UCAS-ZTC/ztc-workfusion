@@ -45,6 +45,7 @@ Key tools:
 - **`session_key`**: reuse one stable slug per workstream (e.g. `"auth-refactor"`, `"bugfix-parser"`) so follow-up turns resume Gemini's existing conversation.
 - **`write_scope`**: declare writable paths/globs on every non-read-only task (e.g. `["src/pkg/**", "tests/**"]`) to prevent parallel jobs from stepping on each other; pass `read_only=True` for pure audits/investigations.
 - **`ssh_hosts`**: pass `[]` for pure local engineering tasks (disables SSH).
+- **`gpu_build`**: optional boolean (default `false`), available on every calling harness (`agy`, `codex`, `claude`, `cursor`, CLI). Pass `true` to offload heavy compilation, builds, bundling, typechecking, linting, packaging, and full test suites to `GPU-CRSC` (`/mnt/data2/zhangtiancong/engine/build`) via `ztc-build` / `remote-build.ps1`. Leave `ssh_hosts` unset or include `GPU-CRSC` (combining `gpu_build=true` with `ssh_hosts=[]` is rejected). Keep Windows-native MSVC/Win32/WinUI/.NET builds, native addons, real GUI testing, and final code signing on Windows, and report Linux vs Windows-native boundaries truthfully.
 - **`fuse_review`**:
   - Pass `"off"` when **you (GPT-6.3-Astra) are the independent cross-family verifier** reviewing Gemini's diffs directly (also hard-denies `ztc-fuse` in Gemini's session permissions).
   - Pass `"auto"` or `"required"` only when you want Gemini to also invoke a third-family Claude Opus 5.5 code review via `ztc-fuse`.
